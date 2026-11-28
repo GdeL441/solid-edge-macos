@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Baut Wines d2d1.dll (Wine 11.21) als native x86_64-DLL mit mingw-w64 – ohne Wine-Buildsystem.
+# Builds Wine's d2d1.dll (Wine 11.21) as a native x86_64 DLL with mingw-w64 – without the Wine build system.
 # Patches:
-#   0001  SVG-Dokumente mit nanosvg (JustNotesa/solid-edge-wine-fixes, liegt in downloads/se-wine-fixes/)
-#   0002  ein geteiltes D3D-Gerät je Thread statt je Factory, Shader nur einmal übersetzen,
-#         Freigabe-Reihenfolge im WIC-Render-Target (ersetzt patches/patch-d2d1.py), Statistik (+d2dstat)
+#   0001  SVG documents with nanosvg (JustNotesa/solid-edge-wine-fixes, located in downloads/se-wine-fixes/)
+#   0002  one shared D3D device per thread instead of per factory, compile shaders only once,
+#         release order in WIC render target (replaces patches/patch-d2d1.py), statistics (+d2dstat)
 #         → docs/threads-und-haenger.md
 #
-#   ./build.sh             baut out/d2d1.dll
-#   ./build.sh --install   baut und kopiert nach prefix/…/system32/d2d1.dll (Solid Edge vorher beenden)
+#   ./build.sh             builds out/d2d1.dll
+#   ./build.sh --install   builds and copies to prefix/…/system32/d2d1.dll (close Solid Edge first)
 #
-# Voraussetzungen: brew install mingw-w64 (gcc + widl), python3. Lädt einmalig die Wine-Quellen
-# (wine-11.21.tar.xz, ~47 MB) nach downloads/.
+# Prerequisites: brew install mingw-w64 (gcc + widl), python3. Downloads the Wine sources once
+# (wine-11.21.tar.xz, ~47 MB) into downloads/.
 set -euo pipefail
 
 HIER="$(cd "$(dirname "$0")" && pwd)"
@@ -27,16 +27,16 @@ NIEDRIG="$HOME/.claude/tools/niedrig.sh"
 [ -x "$NIEDRIG" ] || NIEDRIG=""
 
 for t in $CC $WIDL x86_64-w64-mingw32-dlltool; do
-  command -v $t >/dev/null || { echo "$t fehlt – erst: brew install mingw-w64" >&2; exit 1; }
+  command -v $t >/dev/null || { echo "$t missing – first run: brew install mingw-w64" >&2; exit 1; }
 done
 
-# 1. Quellen
+# 1. Sources
 if [ ! -f "$TARBALL" ]; then
   mkdir -p "$(dirname "$TARBALL")"
   curl -fL -o "$TARBALL.part" "https://dl.winehq.org/wine/source/11.x/wine-$WINE_VER.tar.xz"
   mv "$TARBALL.part" "$TARBALL"
 fi
-echo "$TARBALL_SHA256  $TARBALL" | shasum -a 256 -c - >/dev/null || { echo "Prüfsumme von $TARBALL falsch" >&2; exit 1; }
+echo "$TARBALL_SHA256  $TARBALL" | shasum -a 256 -c - >/dev/null || { echo "Checksum mismatch for $TARBALL" >&2; exit 1; }
 
 NANOSVG="$FIXES/third_party/nanosvg"
 if [ ! -f "$NANOSVG/nanosvg.h" ] || [ ! -f "$NANOSVG/nanosvgrast.h" ]; then
@@ -52,7 +52,7 @@ tar -xJf "$TARBALL" -C "$ARBEIT" "wine-$WINE_VER/include" "wine-$WINE_VER/dlls/d
   "wine-$WINE_VER/libs/dxguid"
 W="$ARBEIT/wine-$WINE_VER"
 
-# 2. Patches (0001 aus JustNotesa/solid-edge-wine-fixes, wird bei Bedarf geladen)
+# 2. Patches (0001 from JustNotesa/solid-edge-wine-fixes, downloaded on demand)
 if [ ! -f "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch" ]; then
   mkdir -p "$FIXES"
   curl -fsSL -o "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch" \
@@ -62,20 +62,20 @@ fi
           && patch -p1 -s < "$HIER/patches/0002-d2d1-geteiltes-d3d-geraet.patch" )
 cp "$NANOSVG/nanosvg.h" "$NANOSVG/nanosvgrast.h" "$W/dlls/d2d1/"
 
-# 3. Header aus den IDL-Dateien (einige IDL-Fragmente lassen sich allein nicht übersetzen – egal)
-echo "Erzeuge Header …"
+# 3. Headers from IDL files (some IDL fragments cannot be compiled standalone – harmless)
+echo "Generating headers …"
 ( cd "$W/include" && for f in *.idl; do
     $NIEDRIG $WIDL --nostdinc -I. -D__WINESRC__ -h -o "${f%.idl}.h" "$f" >/dev/null 2>&1 || true
   done )
 
-# 4. Übersetzen (Wines eigene CRT-Header, gelinkt gegen ucrtbase wie Wines PE-Builds)
+# 4. Compile (Wine's own CRT headers, linked against ucrtbase like Wine's PE builds)
 CFLAGS="-O2 -nostdinc -I$W/include/msvcrt -I$W/include -I$W/dlls/d2d1 -D__WINESRC__ -D_UCRT -fno-builtin
   -fshort-wchar -fno-strict-aliasing -fno-omit-frame-pointer -Wall -Wno-attributes -Wno-unused -Wno-format
   -ffile-prefix-map=$W=wine-$WINE_VER"
-# -ffile-prefix-map: __FILE__ (assert-Meldungen, Namen der Critical Sections) enthielte sonst den absoluten
-# Bau-Pfad samt Mac-Benutzernamen → wird zu wine-11.21/dlls/d2d1/….c. Debuginfo entfernt das -s beim Linken.
+# -ffile-prefix-map: __FILE__ (assert messages, critical section names) would otherwise contain the absolute
+# build path including the Mac username → becomes wine-11.21/dlls/d2d1/….c. Debug info is stripped by -s when linking.
 OBJ="$ARBEIT/obj"; mkdir -p "$OBJ"
-echo "Übersetze …"
+echo "Compiling …"
 for f in "$W"/dlls/d2d1/*.c; do
   $NIEDRIG $CC $CFLAGS -c "$f" -o "$OBJ/$(basename "${f%.c}").o"
 done
@@ -83,8 +83,8 @@ for f in "$W"/libs/uuid/*.c "$W"/libs/dxguid/*.c; do
   $NIEDRIG $CC $CFLAGS -c "$f" -o "$OBJ/lib_$(basename "${f%.c}").o"
 done
 
-# 5. Linken: Exporte mit Wines Ordinalzahlen (Solid Edge importiert D2D1CreateFactory über Ordinal 1!),
-#    Importbibliotheken für Wines Debug-Funktionen (ntdll) und d3d10_1 fehlen in mingw → selbst erzeugen.
+# 5. Link: exports with Wine's ordinals (Solid Edge imports D2D1CreateFactory by ordinal 1!),
+#    import libraries for Wine's debug functions (ntdll) and d3d10_1 are missing in mingw → generate them ourselves.
 { echo "LIBRARY d2d1.dll"; echo "EXPORTS"
   grep '^@' "$W/dlls/d2d1/d2d1.spec" | awk '{sub(/\(.*/,"",$3); print "    " $3 " @" NR}'; } > "$OBJ/d2d1.def"
 printf 'LIBRARY ntdll.dll\nEXPORTS\n__wine_dbg_get_channel_flags\n__wine_dbg_header\n__wine_dbg_output\n__wine_dbg_strdup\n' \
@@ -95,17 +95,17 @@ x86_64-w64-mingw32-dlltool -d "$OBJ/d3d10_1.def" -l "$OBJ/libd3d10_1.a"
 $NIEDRIG $CC -shared -s -o "$AUS/d2d1.dll" "$OBJ"/*.o "$OBJ/d2d1.def" -L"$OBJ" -lwinedbg -ld3d10_1 \
   -lgdi32 -luser32 -ladvapi32 -ld3dcompiler_47 -ldwrite -lxmllite -lole32 -lkernel32 -lucrtbase -static-libgcc
 rm -rf "$ARBEIT"
-# Keine lokalen Pfade/Benutzernamen in der verteilten DLL (LC_ALL=C + /usr/bin/grep: ugrep zählt Binärdateien falsch)
+# No local paths/usernames in the distributed DLL (LC_ALL=C + /usr/bin/grep: ugrep counts binary files incorrectly)
 if LC_ALL=C /usr/bin/grep -a -q -e "$HOME" -e "$SE_ROOT" -e '/Users/' "$AUS/d2d1.dll"; then
-  echo "Fehler: $AUS/d2d1.dll enthält lokale Pfade" >&2; exit 1
+  echo "Error: $AUS/d2d1.dll contains local paths" >&2; exit 1
 fi
-echo "Fertig: $AUS/d2d1.dll"
+echo "Done: $AUS/d2d1.dll"
 
 if [ "${1:-}" = "--install" ]; then
   source "$SE_ROOT/env.sh"
   ZIEL="$WINEPREFIX/drive_c/windows/system32/d2d1.dll"
-  if pgrep -qf 'Program/Edge\.exe'; then echo "Solid Edge läuft – erst beenden (./mesa-test.sh stopp)." >&2; exit 1; fi
+  if pgrep -qf 'Program/Edge\.exe'; then echo "Solid Edge is running – close it first (./mesa-test.sh stopp)." >&2; exit 1; fi
   [ -f "$ZIEL" ] && [ ! -f "$ZIEL.vor-geteilt" ] && cp "$ZIEL" "$ZIEL.vor-geteilt"
   cp "$AUS/d2d1.dll" "$ZIEL"
-  echo "Installiert: $ZIEL (vorherige Datei: $ZIEL.vor-geteilt)"
+  echo "Installed: $ZIEL (previous file: $ZIEL.vor-geteilt)"
 fi

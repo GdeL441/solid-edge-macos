@@ -1,24 +1,24 @@
-/* Fensterbild von Solid Edge aus dem eigenen Prozess heraus (unter Wine liegt die Fensteroberfläche pro Prozess,
- * ein fremder Prozess bekommt per BitBlt/PrintWindow nur leere Bilder).
+/* Window capture of Solid Edge from within its own process (under Wine, window surfaces are per-process;
+ * an external process only gets blank images via BitBlt/PrintWindow).
  *
- * Wird per secapture-inject.exe (CreateRemoteThread + LoadLibraryW) in Edge.exe geladen. In jedem anderen Prozess
- * tut die DLL nichts. In Edge.exe pollt ein Hintergrund-Thread alle 100 ms die Anforderungsdatei
- * C:\secapture\anforderung-v<PROTOKOLL> (UTF-8, eine Angabe pro Zeile) und löscht sie als Quittung:
+ * Loaded into Edge.exe via secapture-inject.exe (CreateRemoteThread + LoadLibraryW). In any other process
+ * the DLL does nothing. In Edge.exe, a background thread polls the request file
+ * C:\secapture\anforderung-v<PROTOKOLL> (UTF-8, one entry per line) every 100 ms and deletes it as acknowledgment:
  *
- *   bild                     Hauptfenster samt aller sichtbaren Top-Level-Fenster des Prozesses (Popups, Menüs,
- *   bitblt | print           Dialoge, Tooltips) als 32-Bit-BMP schreiben (erst .tmp, dann umbenannt);
- *   <Zielpfad.bmp>           bei Fehlern entsteht <Zielpfad>.err.
+ *   bild                     Write main window plus all visible top-level windows of the process (popups, menus,
+ *   bitblt | print           dialogs, tooltips) as a 32-bit BMP (first .tmp, then renamed);
+ *   <target_path.bmp>        on errors, <target_path>.err is created.
  *
- *   eingabe                  Maus-/Tastatureingaben ausführen; Koordinaten relativ zur linken oberen Ecke des
- *   sendinput | post         Hauptfensters (wie im Fensterbild). Protokoll und „ok“/„fehler: …“ in <Ergebnisdatei>.
- *   <Ergebnisdatei>          Aktionen: move x y | click x y [left|right|middle] | dblclick x y [taste] |
- *   <Aktion> …               down x y [taste] | up x y [taste] | drag x1 y1 x2 y2 [taste] | key strg+z |
- *                            text <Zeichen> | wait <ms>
+ *   eingabe                  Execute mouse/keyboard input; coordinates relative to the top-left corner of the
+ *   sendinput | post         main window (as in the window image). Log and "ok"/"error: ..." written to <result_file>.
+ *   <result_file>            Actions: move x y | click x y [left|right|middle] | dblclick x y [button] |
+ *   <action> ...             down x y [button] | up x y [button] | drag x1 y1 x2 y2 [button] | key strg+z |
+ *                            text <chars> | wait <ms>
  *
- * Die Protokollversion steckt im DLL- und im Dateinamen: eine geladene DLL lässt sich nicht ersetzen, eine neue
- * Version wird daneben geladen und nutzt ihre eigene Anforderungsdatei.
+ * The protocol version is embedded in the DLL and file name: a loaded DLL cannot be replaced; a new
+ * version is loaded alongside it and uses its own request file.
  *
- * Bauen: x86_64-w64-mingw32-gcc -shared -O2 -s -o secapture.dll secapture.c -lgdi32 -luser32
+ * Build: x86_64-w64-mingw32-gcc -shared -O2 -s -o secapture.dll secapture.c -lgdi32 -luser32
  */
 #include <windows.h>
 #include <wchar.h>
@@ -47,7 +47,7 @@ struct fenster_liste {
     HWND haupt;
     LONGLONG haupt_flaeche;
     BOOL haupt_titel;
-    HWND f[MAX_FENSTER];   /* in Z-Reihenfolge, oberstes zuerst (wie EnumWindows) */
+    HWND f[MAX_FENSTER];   /* in Z-order, topmost first (as EnumWindows) */
     int n;
 };
 
@@ -65,7 +65,7 @@ static BOOL CALLBACK sammeln(HWND h, LPARAM lp)
     if (r.right <= r.left || r.bottom <= r.top) return TRUE;
     if (l->n < MAX_FENSTER) l->f[l->n++] = h;
 
-    /* Hauptfenster: Titel beginnt mit „Solid Edge“, sonst das größte Fenster */
+    /* Main window: title starts with "Solid Edge", otherwise the largest window */
     flaeche = (LONGLONG)(r.right - r.left) * (r.bottom - r.top);
     titel[0] = 0;
     GetWindowTextW(h, titel, 64);
@@ -97,7 +97,7 @@ static void fehler_schreiben(const wchar_t *ziel, const char *text)
     CloseHandle(f);
 }
 
-/* Ein Fenster in den Speicher-DC an seine Position relativ zum Bildursprung kopieren. */
+/* Copy a window into the memory DC at its position relative to the image origin. */
 static void fenster_kopieren(HDC ziel_dc, HWND h, int ox, int oy, BOOL print)
 {
     RECT r;
@@ -106,7 +106,7 @@ static void fenster_kopieren(HDC ziel_dc, HWND h, int ox, int oy, BOOL print)
     w = r.right - r.left;
     hh = r.bottom - r.top;
     if (print) {
-        /* WM_PRINT-Weg: das Fenster zeichnet sich selbst in einen eigenen DC */
+        /* WM_PRINT path: let the window draw itself into its own DC */
         HDC dc = CreateCompatibleDC(ziel_dc);
         HBITMAP bm = CreateCompatibleBitmap(ziel_dc, w, hh);
         HGDIOBJ alt = SelectObject(dc, bm);
@@ -140,7 +140,7 @@ static void aufnehmen(const wchar_t *ziel, BOOL print)
     DWORD geschrieben;
 
     fenster_suchen(&l);
-    if (!l.haupt) { fehler_schreiben(ziel, "kein sichtbares Fenster in Edge.exe"); return; }
+    if (!l.haupt) { fehler_schreiben(ziel, "no visible window in Edge.exe"); return; }
     GetWindowRect(l.haupt, &rc);
     w = rc.right - rc.left;
     h = rc.bottom - rc.top;
@@ -148,7 +148,7 @@ static void aufnehmen(const wchar_t *ziel, BOOL print)
     ZeroMemory(&bi, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = h;   /* positiv = Zeilen von unten nach oben, wie es jede BMP-Software erwartet */
+    bi.bmiHeader.biHeight = h;   /* positive = rows bottom-to-top, as expected by any BMP software */
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -157,11 +157,11 @@ static void aufnehmen(const wchar_t *ziel, BOOL print)
     mem = CreateCompatibleDC(scr);
     dib = CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
     ReleaseDC(NULL, scr);
-    if (!dib || !bits) { DeleteDC(mem); fehler_schreiben(ziel, "CreateDIBSection fehlgeschlagen"); return; }
+    if (!dib || !bits) { DeleteDC(mem); fehler_schreiben(ziel, "CreateDIBSection failed"); return; }
     alt = SelectObject(mem, dib);
     PatBlt(mem, 0, 0, w, h, BLACKNESS);
 
-    /* von unten nach oben zeichnen; das Hauptfenster zuerst, damit Popups/Dialoge darüber liegen */
+    /* draw from bottom to top; main window first so popups/dialogs sit on top */
     fenster_kopieren(mem, l.haupt, rc.left, rc.top, print);
     for (i = l.n - 1; i >= 0; i--) {
         if (l.f[i] == l.haupt) continue;
@@ -171,7 +171,7 @@ static void aufnehmen(const wchar_t *ziel, BOOL print)
     }
     GdiFlush();
 
-    /* Alpha auf deckend setzen (GDI lässt es oft 0) */
+    /* set alpha to opaque (GDI often leaves it at 0) */
     for (y = 0; y < w * h; y++) ((BYTE *)bits)[y * 4 + 3] = 255;
 
     ZeroMemory(&fh, sizeof(fh));
@@ -181,7 +181,7 @@ static void aufnehmen(const wchar_t *ziel, BOOL print)
     wsprintfW(tmp, L"%s.tmp", ziel);
     f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) {
-        fehler_schreiben(ziel, "Zieldatei nicht beschreibbar");
+        fehler_schreiben(ziel, "target file not writable");
     } else {
         WriteFile(f, &fh, sizeof(fh), &geschrieben, NULL);
         WriteFile(f, &bi.bmiHeader, sizeof(BITMAPINFOHEADER), &geschrieben, NULL);
@@ -194,7 +194,7 @@ static void aufnehmen(const wchar_t *ziel, BOOL print)
     DeleteDC(mem);
 }
 
-/* ---------------------------------------------------------------- Eingabe */
+/* ---------------------------------------------------------------- Input */
 
 struct protokoll { char text[8192]; int n; };
 
@@ -237,7 +237,7 @@ static WORD taste_vk(const char *t)
 
 struct ziel_info { HWND haupt; RECT rc; DWORD gui_thread; };
 
-/* Fenster unter einem Bildschirmpunkt (tiefstes sichtbares Kind) */
+/* Window under a screen point (deepest visible child) */
 static HWND fenster_unter(POINT pt)
 {
     HWND h = WindowFromPoint(pt), k;
@@ -256,11 +256,11 @@ static void maus_post(struct protokoll *p, POINT pt, UINT msg, WPARAM wp)
     HWND h = fenster_unter(pt);
     POINT c = pt;
     char klasse[64] = "";
-    if (!h) { notiz(p, "  post: kein Fenster bei %d,%d", pt.x, pt.y); return; }
+    if (!h) { notiz(p, "  post: no window at %d,%d", pt.x, pt.y); return; }
     ScreenToClient(h, &c);
     GetClassNameA(h, klasse, sizeof(klasse));
     PostMessageW(h, msg, wp, MAKELPARAM(c.x, c.y));
-    notiz(p, "  post 0x%04x an %p (%s) client %d,%d", msg, (void *)h, klasse, c.x, c.y);
+    notiz(p, "  post 0x%04x to %p (%s) client %d,%d", msg, (void *)h, klasse, c.x, c.y);
 }
 
 static void maus_sendinput(struct protokoll *p, POINT pt, DWORD flags)
@@ -275,7 +275,7 @@ static void maus_sendinput(struct protokoll *p, POINT pt, DWORD flags)
     in.mi.dy = MulDiv(pt.y - vy, 65535, vh > 1 ? vh - 1 : 1);
     in.mi.dwFlags = flags | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     n = SendInput(1, &in, sizeof(INPUT));
-    if (n != 1) notiz(p, "  SendInput fehlgeschlagen (%lu)", GetLastError());
+    if (n != 1) notiz(p, "  SendInput failed (%lu)", GetLastError());
 }
 
 static void maus(struct protokoll *p, BOOL post, POINT pt, const char *was, const char *taste)
@@ -298,9 +298,9 @@ static void maus(struct protokoll *p, BOOL post, POINT pt, const char *was, cons
         maus(p, post, pt, "move", taste); Sleep(30);
         maus(p, post, pt, "down", taste); Sleep(60);
         maus(p, post, pt, "up", taste);
-        if (post && t == 1) {   /* DefWindowProc erzeugt WM_CONTEXTMENU nur bei echter Eingabe sicher */
+        if (post && t == 1) {   /* DefWindowProc only reliably generates WM_CONTEXTMENU on real input */
             HWND h = fenster_unter(pt);
-            if (h) { PostMessageW(h, WM_CONTEXTMENU, (WPARAM)h, MAKELPARAM(pt.x, pt.y)); notiz(p, "  post WM_CONTEXTMENU an %p", (void *)h); }
+            if (h) { PostMessageW(h, WM_CONTEXTMENU, (WPARAM)h, MAKELPARAM(pt.x, pt.y)); notiz(p, "  post WM_CONTEXTMENU to %p", (void *)h); }
         }
     } else if (!strcmp(was, "dblclick")) {
         if (post) {
@@ -319,7 +319,7 @@ static void tasten(struct protokoll *p, BOOL post, struct ziel_info *z, char *ko
     char *teil = strtok(kombi, "+");
     while (teil && n < 8) {
         WORD vk = taste_vk(teil);
-        if (!vk) { notiz(p, "fehler: unbekannte Taste %s", teil); return; }
+        if (!vk) { notiz(p, "error: unknown key %s", teil); return; }
         vks[n++] = vk;
         teil = strtok(NULL, "+");
     }
@@ -334,7 +334,7 @@ static void tasten(struct protokoll *p, BOOL post, struct ziel_info *z, char *ko
             PostMessageW(h, vks[i] == VK_MENU ? WM_SYSKEYDOWN : WM_KEYDOWN, vks[i], 1 | (MapVirtualKeyW(vks[i], 0) << 16));
         for (i = n - 1; i >= 0; i--)
             PostMessageW(h, vks[i] == VK_MENU ? WM_SYSKEYUP : WM_KEYUP, vks[i], 1 | (MapVirtualKeyW(vks[i], 0) << 16) | 0xC0000000);
-        notiz(p, "  post %d Taste(n) an Fokusfenster %p", n, (void *)h);
+        notiz(p, "  post %d key(s) to focus window %p", n, (void *)h);
     } else {
         INPUT in[16];
         ZeroMemory(in, sizeof(in));
@@ -343,7 +343,7 @@ static void tasten(struct protokoll *p, BOOL post, struct ziel_info *z, char *ko
             in[2 * n - 1 - i].type = INPUT_KEYBOARD; in[2 * n - 1 - i].ki.wVk = vks[i];
             in[2 * n - 1 - i].ki.wScan = in[i].ki.wScan; in[2 * n - 1 - i].ki.dwFlags = KEYEVENTF_KEYUP;
         }
-        if (SendInput(2 * n, in, sizeof(INPUT)) != (UINT)(2 * n)) notiz(p, "  SendInput fehlgeschlagen (%lu)", GetLastError());
+        if (SendInput(2 * n, in, sizeof(INPUT)) != (UINT)(2 * n)) notiz(p, "  SendInput failed (%lu)", GetLastError());
     }
 }
 
@@ -359,7 +359,7 @@ static void text_tippen(struct protokoll *p, BOOL post, struct ziel_info *z, con
         GetGUIThreadInfo(z->gui_thread, &gi);
         h = gi.hwndFocus ? gi.hwndFocus : z->haupt;
         for (i = 0; i < n; i++) PostMessageW(h, WM_CHAR, w[i], 1);
-        notiz(p, "  post %d Zeichen an %p", n, (void *)h);
+        notiz(p, "  post %d char(s) to %p", n, (void *)h);
     } else {
         for (i = 0; i < n; i++) {
             INPUT in[2];
@@ -387,7 +387,7 @@ static void eingabe(char *zeilen, const wchar_t *ergebnis)
     fenster_suchen(&l);
     ZeroMemory(&z, sizeof(z));
     z.haupt = l.haupt;
-    if (!l.haupt) { notiz(p, "fehler: kein sichtbares Fenster in Edge.exe"); goto ende; }
+    if (!l.haupt) { notiz(p, "error: no visible window in Edge.exe"); goto ende; }
     GetWindowRect(l.haupt, &z.rc);
     z.gui_thread = GetWindowThreadProcessId(l.haupt, NULL);
 
@@ -395,7 +395,7 @@ static void eingabe(char *zeilen, const wchar_t *ergebnis)
     if (naechste) *naechste++ = 0;
     zeilen[strcspn(zeilen, "\r")] = 0;
     post = !strcmp(zeilen, "post");
-    notiz(p, "methode %s, Hauptfenster %p bei %ld,%ld", post ? "post" : "sendinput", (void *)l.haupt, z.rc.left, z.rc.top);
+    notiz(p, "method %s, main window %p at %ld,%ld", post ? "post" : "sendinput", (void *)l.haupt, z.rc.left, z.rc.top);
     for (zeile = naechste; zeile && *zeile; zeile = naechste) {
         char befehl[16] = "", a1[256] = "";
         int x1 = 0, y1 = 0, x2 = 0, y2 = 0, n;
@@ -413,7 +413,7 @@ static void eingabe(char *zeilen, const wchar_t *ergebnis)
             POINT a, b;
             int i;
             n = sscanf(zeile + 5, "%d %d %d %d %255s", &x1, &y1, &x2, &y2, a1);
-            if (n < 4) { notiz(p, "fehler: drag x1 y1 x2 y2 [taste]"); continue; }
+            if (n < 4) { notiz(p, "error: drag x1 y1 x2 y2 [button]"); continue; }
             a.x = z.rc.left + x1; a.y = z.rc.top + y1; b.x = z.rc.left + x2; b.y = z.rc.top + y2;
             maus(p, post, a, "move", a1); Sleep(30);
             maus(p, post, a, "down", a1); Sleep(60);
@@ -428,7 +428,7 @@ static void eingabe(char *zeilen, const wchar_t *ergebnis)
             continue;
         }
         n = sscanf(zeile + strlen(befehl), "%d %d %255s", &x1, &y1, a1);
-        if (n < 2) { notiz(p, "fehler: %s braucht x y", befehl); continue; }
+        if (n < 2) { notiz(p, "error: %s requires x y", befehl); continue; }
         {
             POINT pt;
             pt.x = z.rc.left + x1; pt.y = z.rc.top + y1;
@@ -437,9 +437,9 @@ static void eingabe(char *zeilen, const wchar_t *ergebnis)
                 HWND h = fenster_unter(pt);
                 char klasse[64] = "";
                 if (h) GetClassNameA(h, klasse, sizeof(klasse));
-                notiz(p, "  Bildschirm %ld,%ld, Fenster darunter %p (%s)", pt.x, pt.y, (void *)h, klasse);
+                notiz(p, "  screen %ld,%ld, window underneath %p (%s)", pt.x, pt.y, (void *)h, klasse);
                 maus(p, post, pt, befehl, n >= 3 ? a1 : NULL);
-            } else notiz(p, "fehler: unbekannte Aktion %s", befehl);
+            } else notiz(p, "error: unknown action %s", befehl);
         }
     }
     notiz(p, "ok");
@@ -457,7 +457,7 @@ ende:
     free(p);
 }
 
-/* ---------------------------------------------------------------- Anforderungen */
+/* ---------------------------------------------------------------- Requests */
 
 static DWORD WINAPI waechter(LPVOID unbenutzt)
 {
@@ -475,9 +475,9 @@ static DWORD WINAPI waechter(LPVOID unbenutzt)
         if (f == INVALID_HANDLE_VALUE) continue;
         ReadFile(f, puffer, sizeof(puffer) - 1, &n, NULL);
         CloseHandle(f);
-        DeleteFileW(ANFORDERUNG);   /* Quittung: die Anforderung ist angekommen */
+        DeleteFileW(ANFORDERUNG);   /* acknowledgment: the request has arrived */
         puffer[n] = 0;
-        /* Zeile 1: Art, Zeile 2: Modus/Methode, Zeile 3: Ziel-/Ergebnisdatei, danach Aktionen */
+        /* Line 1: type, Line 2: mode/method, Line 3: target/result file, followed by actions */
         art = puffer;
         if (!(zeile2 = strchr(art, '\n'))) continue;
         *zeile2++ = 0;
@@ -492,7 +492,7 @@ static DWORD WINAPI waechter(LPVOID unbenutzt)
             if (!strcmp(art, "bild")) {
                 aufnehmen(ziel, strncmp(zeile2, "print", 5) == 0);
             } else if (!strcmp(art, "eingabe")) {
-                /* eingabe() erwartet „Methode\nAktion\n…“ */
+                /* eingabe() expects "method\naction\n..." */
                 size_t lm = strcspn(zeile2, "\r");
                 memmove(rest - lm - 1, zeile2, lm);
                 rest[-1] = '\n';
@@ -508,10 +508,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD grund, LPVOID res)
     (void)res;
     if (grund == DLL_PROCESS_ATTACH) {
         modul = inst;
-        if (!ist_edge()) return TRUE;   /* fremde Prozesse: nichts tun */
+        if (!ist_edge()) return TRUE;   /* foreign processes: do nothing */
         DisableThreadLibraryCalls(inst);
-        /* Keine Arbeit unter dem Loader-Lock: nur den Thread anlegen, er läuft erst danach los.
-         * Referenz halten, damit die DLL nie entladen wird, solange der Thread läuft. */
+        /* No work under the loader lock: only create the thread, it starts running afterwards.
+         * Hold a reference so the DLL is never unloaded while the thread is running. */
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)DllMain, &modul);
         CloseHandle(CreateThread(NULL, 0, waechter, NULL, 0, NULL));
     }

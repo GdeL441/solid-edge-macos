@@ -1,9 +1,9 @@
-/* Lädt secapture-vN.dll in jedes laufende Edge.exe (CreateRemoteThread + LoadLibraryW).
- * Mehrfaches Laden ist harmlos: LoadLibrary erhöht dann nur den Referenzzähler, DllMain läuft nicht erneut.
+/* Loads secapture-vN.dll into every running Edge.exe (CreateRemoteThread + LoadLibraryW).
+ * Loading multiple times is harmless: LoadLibrary only increments the reference count, DllMain does not run again.
  *
- * Aufruf: secapture-inject.exe [Pfad\zu\secapture-vN.dll]   (Standard: neben dieser .exe)
- * Rückgabe: 0 = in mindestens ein Edge.exe geladen, 1 = kein Edge.exe, 2 = Fehler
- * Bauen: x86_64-w64-mingw32-gcc -O2 -s -municode -o secapture-inject.exe secapture-inject.c
+ * Usage: secapture-inject.exe [path\to\secapture-vN.dll]   (default: next to this .exe)
+ * Return: 0 = loaded into at least one Edge.exe, 1 = no Edge.exe, 2 = error
+ * Build: x86_64-w64-mingw32-gcc -O2 -s -municode -o secapture-inject.exe secapture-inject.c
  */
 #include <windows.h>
 #include <tlhelp32.h>
@@ -24,11 +24,11 @@ int wmain(int argc, wchar_t **argv)
     } else {
         GetModuleFileNameW(NULL, dll, MAX_PATH);
         b = wcsrchr(dll, L'\\');
-        wcscpy(b ? b + 1 : dll, L"secapture-v2.dll");   /* Protokollversion wie in secapture.c */
+        wcscpy(b ? b + 1 : dll, L"secapture-v2.dll");   /* protocol version as in secapture.c */
     }
-    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) { fwprintf(stderr, L"DLL fehlt: %ls\n", dll); return 2; }
+    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) { fwprintf(stderr, L"DLL missing: %ls\n", dll); return 2; }
     groesse = (wcslen(dll) + 1) * sizeof(wchar_t);
-    /* kernel32 liegt in allen Prozessen an derselben Adresse */
+    /* kernel32 is at the same address in all processes */
     ladefn = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
 
     snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -42,23 +42,23 @@ int wmain(int argc, wchar_t **argv)
             gefunden++;
             p = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
                             FALSE, pe.th32ProcessID);
-            if (!p) { wprintf(L"Edge.exe %lu: OpenProcess fehlgeschlagen (%lu)\n", pe.th32ProcessID, GetLastError()); continue; }
+            if (!p) { wprintf(L"Edge.exe %lu: OpenProcess failed (%lu)\n", pe.th32ProcessID, GetLastError()); continue; }
             fern = VirtualAllocEx(p, NULL, groesse, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (fern && WriteProcessMemory(p, fern, dll, groesse, NULL) &&
                 (t = CreateRemoteThread(p, NULL, 0, ladefn, fern, 0, NULL)) != NULL) {
                 WaitForSingleObject(t, 30000);
                 GetExitCodeThread(t, &code);
                 CloseHandle(t);
-                wprintf(L"Edge.exe %lu: %ls\n", pe.th32ProcessID, code ? L"geladen" : L"LoadLibraryW fehlgeschlagen");
+                wprintf(L"Edge.exe %lu: %ls\n", pe.th32ProcessID, code ? L"loaded" : L"LoadLibraryW failed");
                 if (code) geladen++;
             } else {
-                wprintf(L"Edge.exe %lu: Injektion fehlgeschlagen (%lu)\n", pe.th32ProcessID, GetLastError());
+                wprintf(L"Edge.exe %lu: injection failed (%lu)\n", pe.th32ProcessID, GetLastError());
             }
             if (fern) VirtualFreeEx(p, fern, 0, MEM_RELEASE);
             CloseHandle(p);
         } while (Process32NextW(snap, &pe));
     }
     if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
-    if (!gefunden) { wprintf(L"kein Edge.exe gefunden\n"); return 1; }
+    if (!gefunden) { wprintf(L"no Edge.exe found\n"); return 1; }
     return geladen ? 0 : 2;
 }

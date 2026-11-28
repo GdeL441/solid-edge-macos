@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""Schreibt Solid-Edge-Menüband-SVGs in eine für nanosvg (SVG im gepatchten d2d1) taugliche Form um.
+"""Rewrites Solid Edge ribbon SVGs into a form compatible with nanosvg (SVG in patched d2d1).
 
-nanosvg ignoriert u. a. clip-path, <style>-Klassen und <use>. Häufigstes Problem in Images/Ribbon:
-eine (Verlaufs-)Fläche, die per clip-path auf einen Umriss beschnitten ist – ohne Beschnitt deckt sie das
-ganze Symbol zu. Umformungen:
-  1. <style>-Klassen → style-Attribute (Klassenregeln vor vorhandenem style, wie im Browser).
-  2. <use href="#id"> → Kopie des Ziels (mit x/y als translate).
-  3. Nur mit --clip: clip-path auf Einzelform/Gruppe durch die Clip-Form ersetzen. NICHT Standard – bei den
-     Solid-Edge-Symbolen ist die beschnittene Fläche meist kleiner als der Clip (Titelleisten-Streifen in einem
-     abgerundeten Fenster), die Ersetzung füllt dann das ganze Symbol. Ohne Clip zeichnet nanosvg diese Symbole
-     bis auf die Eckenrundung richtig (geprüft an allen 40 Dateien mit clip-path in Images/Ribbon/Dark).
-Unverändert bleiben: <text>, mask, filter, <image> (nanosvg kann sie nicht, eine Umformung ist nicht sinnvoll).
+nanosvg ignores clip-path, <style> classes, and <use>, among other things. Most common issue in Images/Ribbon:
+a (gradient) surface clipped to an outline via clip-path – without clipping, it covers the entire icon.
+Transformations:
+  1. <style> classes → inline style attributes (class rules before existing style, as in a browser).
+  2. <use href="#id"> → copy of target (with x/y as translate).
+  3. Only with --clip: replace clip-path on single shape/group with the clip shape. NOT default – in Solid Edge
+     icons, the clipped surface is usually smaller than the clip (titlebar strip in a rounded window),
+     so replacing it fills the whole icon. Without clip, nanosvg draws these icons correctly except for the
+     rounded corners (verified on all 40 files with clip-path in Images/Ribbon/Dark).
+Left unchanged: <text>, mask, filter, <image> (nanosvg does not support them; rewriting is not meaningful).
 
-Aufruf:
-  python3 -I svg-vereinfachen.py [--clip] <eingabe.svg|ordner> [<ausgabe-ordner>]
-Ohne Ausgabe-Ordner wird nur berichtet (Trockenlauf). Dateien, an denen nichts zu ändern ist, werden nicht
-geschrieben.
+Usage:
+  python3 -I svg-vereinfachen.py [--clip] <input.svg|folder> [<output-folder>]
+Without an output folder, it only reports (dry run). Files that need no changes are not written.
 """
 import copy
 import os
@@ -50,7 +49,7 @@ def style_str(d):
 
 
 def clip_ref(e):
-    """Liefert die clip-path-ID eines Elements (Attribut oder style) und entfernt den Verweis."""
+    """Returns an element's clip-path ID (attribute or style) and removes the reference."""
     st = style_dict(e.get('style'))
     ref = e.get('clip-path') or st.get('clip-path')
     if not ref:
@@ -93,7 +92,7 @@ def inline_styles(root, log):
     for parent in root.iter():
         for st in [c for c in parent if tag(c) == 'style']:
             parent.remove(st)
-    log.append(f'style→inline({len(regeln)} Klassen)')
+    log.append(f'style→inline({len(regeln)} classes)')
 
 
 def resolve_use(root, ids, log):
@@ -125,7 +124,7 @@ def resolve_use(root, ids, log):
             parent.insert(i, g)
             n += 1
     if n:
-        log.append(f'use→kopie({n})')
+        log.append(f'use→copy({n})')
 
 
 def clip_form(clips, cid):
@@ -139,7 +138,7 @@ def clip_form(clips, cid):
 
 
 def ersetze_geometrie(form, quelle):
-    """Neues Element mit der Geometrie der Clip-Form und Stil/Transformation/ID der beschnittenen Form."""
+    """New element with the geometry of the clip shape and style/transform/ID of the clipped shape."""
     neu = ET.Element(quelle.tag)
     for k, v in quelle.attrib.items():
         if k in GEOMETRIE:
@@ -182,9 +181,9 @@ def resolve_clips(root, log):
             else:
                 offen += 1
     if ersetzt or gruppen:
-        log.append(f'clip→form({ersetzt}+{gruppen} Gruppen)')
+        log.append(f'clip→shape({ersetzt}+{gruppen} groups)')
     if offen:
-        log.append(f'clip-offen({offen})')
+        log.append(f'clip-open({offen})')
 
 
 MIT_CLIP = False
@@ -201,10 +200,10 @@ def bearbeite(text):
     rest = [k for k, p in (('text', r'<text\b'), ('mask', r'<mask\b|\bmask='), ('filter', r'<filter\b'),
                            ('image', r'<image\b')) if re.search(p, text)]
     if rest:
-        log.append('unverändert:' + ','.join(rest))
+        log.append('unchanged:' + ','.join(rest))
     if not MIT_CLIP and re.search(r'clip-path', text):
-        log.append('clip ignoriert (nanosvg zeichnet ohne Beschnitt)')
-    geaendert = any(not x.startswith(('clip', 'unverändert')) for x in log) or any(x.startswith('clip→') for x in log)
+        log.append('clip ignored (nanosvg draws without clipping)')
+    geaendert = any(not x.startswith(('clip', 'unchanged')) for x in log) or any(x.startswith('clip→') for x in log)
     return (ET.tostring(root, encoding='unicode') if geaendert else None), log
 
 
@@ -220,25 +219,25 @@ def main():
                if os.path.isdir(quelle) else [quelle])
     if ziel:
         os.makedirs(ziel, exist_ok=True)
-    stat = {'geändert': 0, 'unverändert': 0, 'fehler': 0}
+    stat = {'changed': 0, 'unchanged': 0, 'errors': 0}
     for f in dateien:
         try:
             neu, log = bearbeite(open(f, encoding='utf-8').read())
         except ET.ParseError as e:
-            print(f'FEHLER {os.path.basename(f)}: {e}')
-            stat['fehler'] += 1
+            print(f'ERROR {os.path.basename(f)}: {e}')
+            stat['errors'] += 1
             continue
         if neu is None:
-            stat['unverändert'] += 1
+            stat['unchanged'] += 1
             if log:
                 print(f'  {os.path.basename(f)}: {"; ".join(log)}')
             continue
-        stat['geändert'] += 1
+        stat['changed'] += 1
         print(f'* {os.path.basename(f)}: {"; ".join(log)}')
         if ziel:
             with open(os.path.join(ziel, os.path.basename(f)), 'w', encoding='utf-8') as out:
                 out.write('<?xml version="1.0" encoding="UTF-8"?>\n' + neu)
-    print(f'Ergebnis: {stat}')
+    print(f'Result: {stat}')
 
 
 if __name__ == '__main__':

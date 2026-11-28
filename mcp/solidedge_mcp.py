@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""MCP-Server für Solid Edge 2026 unter Wine (macOS).
+"""MCP server for Solid Edge 2026 under Wine (macOS).
 
-Spricht MCP über stdio (JSON-RPC, eine Nachricht pro Zeile) und reicht die Aufrufe an die
-Brücke bridge/sebridge.exe weiter. Die Brücke läuft dauerhaft in Wine, hängt sich per COM an das
-laufende Solid Edge und beantwortet pro Zeile eine JSON-Anfrage.
+Speaks MCP over stdio (JSON-RPC, one message per line) and forwards calls to the
+bridge/sebridge.exe bridge. The bridge runs persistently in Wine, attaches to the
+running Solid Edge instance via COM, and answers one JSON request per line.
 
-Nur Standardbibliothek, läuft ab Python 3.8 (auch mit /usr/bin/python3 von macOS).
+Standard library only; runs on Python 3.8+ (including macOS /usr/bin/python3).
 """
 import base64
 import json
@@ -31,13 +31,13 @@ def log(*teile):
     print("[solidedge-mcp]", *teile, file=sys.stderr, flush=True)
 
 
-# ---------------------------------------------------------------- Umgebung / Pfade
+# ---------------------------------------------------------------- Environment / Paths
 
 _env = None
 
 
 def wine_env():
-    """Umgebung aus env.sh übernehmen (WINE, WINEPREFIX, WINEMSYNC …) – muss zum laufenden wineserver passen."""
+    """Load environment from env.sh (WINE, WINEPREFIX, WINEMSYNC ...) - must match the running wineserver."""
     global _env
     if _env is None:
         skript = 'source "$1/env.sh" >/dev/null 2>&1; env -0'
@@ -52,7 +52,7 @@ def prefix():
 
 
 def win_pfad(p):
-    """macOS-Pfad → Windows-Pfad (C:\\… im Prefix, sonst Z:\\…). Windows-Pfade bleiben unverändert."""
+    """macOS path -> Windows path (C:\\... in prefix, otherwise Z:\\...). Windows paths remain unchanged."""
     if not p:
         return p
     if re.match(r"^[A-Za-z]:[\\/]", p) or "\\" in p:
@@ -66,7 +66,7 @@ def win_pfad(p):
 
 
 def mac_pfad(p):
-    """Windows-Pfad → macOS-Pfad (für Rückgaben)."""
+    """Windows path -> macOS path (for return values)."""
     if not isinstance(p, str):
         return p
     m = re.match(r"^([A-Za-z]):\\(.*)$", p)
@@ -81,7 +81,7 @@ def mac_pfad(p):
 
 
 def mac_pfade_ergaenzen(obj):
-    """Ergänzt zu jedem Feld „pfad“ mit Windows-Pfad ein Feld „pfad_mac“."""
+    """Adds a "pfad_mac" field to every "pfad" field containing a Windows path."""
     if isinstance(obj, dict):
         neu = {}
         for k, v in obj.items():
@@ -98,7 +98,7 @@ def solid_edge_laeuft():
     return subprocess.run(["pgrep", "-qf", r"Program/Edge\.exe"]).returncode == 0
 
 
-# ---------------------------------------------------------------- Brücke
+# ---------------------------------------------------------------- Bridge
 
 class BrueckenFehler(Exception):
     pass
@@ -114,7 +114,7 @@ class Bruecke:
     def uebersetzen(self):
         if os.path.exists(BRIDGE_EXE) and os.path.getmtime(BRIDGE_EXE) >= os.path.getmtime(BRIDGE_CS):
             return
-        log("übersetze Brücke …")
+        log("compiling bridge ...")
         env = wine_env()
         aufruf = [env["WINE"], CSC, "/nologo", "/r:System.Web.Extensions.dll", "/r:Microsoft.CSharp.dll",
                   "/out:" + win_pfad(BRIDGE_EXE), win_pfad(BRIDGE_CS)]
@@ -122,7 +122,7 @@ class Bruecke:
         ausgabe = r.stdout.decode("utf-8", "replace")
         fehler = [z for z in ausgabe.splitlines() if "error" in z]
         if fehler or not os.path.exists(BRIDGE_EXE):
-            raise BrueckenFehler("Übersetzen der Brücke fehlgeschlagen:\n" + ausgabe)
+            raise BrueckenFehler("Failed to compile bridge:\n" + ausgabe)
 
     def _leser(self, proc):
         for zeile in proc.stdout:
@@ -132,8 +132,8 @@ class Bruecke:
             try:
                 self.antworten.put(json.loads(zeile))
             except ValueError:
-                log("unlesbare Zeile:", zeile[:200])
-        self.antworten.put(None)   # Prozess beendet
+                log("unreadable line:", zeile[:200])
+        self.antworten.put(None)   # process exited
 
     def laeuft(self):
         return self.proc is not None and self.proc.poll() is None
@@ -142,7 +142,7 @@ class Bruecke:
         if self.laeuft():
             return
         if not solid_edge_laeuft():
-            raise BrueckenFehler("Solid Edge läuft nicht. Erst mit dem Tool „starten“ (oder ./start.sh) öffnen.")
+            raise BrueckenFehler("Solid Edge is not running. Open it first using the \"starten\" tool (or ./start.sh).")
         self.uebersetzen()
         env = wine_env()
         self.antworten = queue.Queue()
@@ -157,7 +157,7 @@ class Bruecke:
             erste = None
         if not erste or not erste.get("bereit"):
             self.stoppen()
-            raise BrueckenFehler("Brücke startet nicht (siehe %s)." % LOG)
+            raise BrueckenFehler("Bridge failed to start (see %s)." % LOG)
 
     def stoppen(self):
         if self.proc is None:
@@ -192,17 +192,17 @@ class Bruecke:
                     try:
                         antwort = self.antworten.get(timeout=max(0.1, ende - time.time()))
                     except queue.Empty:
-                        # Solid Edge hängt (z. B. offener Dialog) – Brücke verwerfen, nächster Aufruf startet neu.
+                        # Solid Edge is hanging (e.g. open dialog) - discard bridge, next call restarts it.
                         self.stoppen()
-                        raise BrueckenFehler("Keine Antwort von Solid Edge nach %d s (offener Dialog?)." % timeout)
+                        raise BrueckenFehler("No response from Solid Edge after %d s (open dialog?)." % timeout)
                     if antwort is None:
                         self.stoppen()
-                        break   # Prozess weg → einmal neu starten
+                        break   # process gone -> restart once
                     if antwort.get("id") == rid:
                         if antwort.get("ok"):
                             return antwort.get("result")
-                        raise BrueckenFehler(antwort.get("error") or "unbekannter Fehler")
-            raise BrueckenFehler("Brücke beendet sich unerwartet (siehe %s)." % LOG)
+                        raise BrueckenFehler(antwort.get("error") or "unknown error")
+            raise BrueckenFehler("Bridge exited unexpectedly (see %s)." % LOG)
 
 
 bruecke = Bruecke()
@@ -218,15 +218,15 @@ ELEMENT_SCHEMA = {
     "type": "object",
     "properties": {
         "typ": {"type": "string", "enum": ["rechteck", "kreis", "polygon"]},
-        "x": {"type": "number", "description": "rechteck: linke untere Ecke (bzw. Mitte bei zentriert), kreis: Mittelpunkt; mm"},
-        "y": {"type": "number", "description": "wie x; mm"},
-        "breite": {"type": "number", "description": "rechteck: Breite in mm"},
-        "hoehe": {"type": "number", "description": "rechteck: Höhe in mm"},
-        "zentriert": {"type": "boolean", "description": "rechteck: x/y ist die Mitte"},
-        "radius": {"type": "number", "description": "kreis: Radius in mm"},
-        "durchmesser": {"type": "number", "description": "kreis: Durchmesser in mm (statt radius)"},
+        "x": {"type": "number", "description": "rechteck: bottom-left corner (or center if zentriert=true), kreis: center; mm"},
+        "y": {"type": "number", "description": "same as x; mm"},
+        "breite": {"type": "number", "description": "rechteck: width in mm"},
+        "hoehe": {"type": "number", "description": "rechteck: height in mm"},
+        "zentriert": {"type": "boolean", "description": "rechteck: x/y is the center"},
+        "radius": {"type": "number", "description": "kreis: radius in mm"},
+        "durchmesser": {"type": "number", "description": "kreis: diameter in mm (instead of radius)"},
         "punkte": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-                   "description": "polygon: Eckpunkte [[x,y],…] in mm, wird automatisch geschlossen"},
+                   "description": "polygon: vertices [[x,y],...] in mm, automatically closed"},
     },
     "required": ["typ"],
 }
@@ -271,7 +271,7 @@ def t_aktivieren(a):
 
 def t_befehl(a):
     if "id" not in a and "name" not in a:
-        raise BrueckenFehler("id oder name angeben")
+        raise BrueckenFehler("specify id or name")
     return bruecke.aufruf("befehl", {"name": str(a.get("name") or a.get("id"))})
 
 
@@ -311,7 +311,7 @@ BILDTYPEN = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", "
 
 
 def t_bild(a):
-    """Speichert die aktuelle 3D-Ansicht als Bild (View.SaveAsImage) und gibt es an den Client zurück."""
+    """Saves the current 3D view as an image (View.SaveAsImage) and returns it to the client."""
     if a.get("ansicht"):
         bruecke.aufruf("ansicht", {"art": a["ansicht"]})
     ziel = a.get("pfad")
@@ -324,42 +324,42 @@ def t_bild(a):
         ziel = os.path.join(ordner, "ansicht-%d.png" % int(time.time() * 1000))
     endung = os.path.splitext(ziel)[1].lower()
     if endung not in BILDTYPEN:
-        raise BrueckenFehler("Bildformat über die Endung wählen: .png, .jpg oder .bmp")
+        raise BrueckenFehler("Choose image format via extension: .png, .jpg, or .bmp")
     breite, hoehe = int(a.get("breite", 1024)), int(a.get("hoehe", 768))
     info = bruecke.aufruf("bild", {"pfad": win_pfad(ziel), "breite": breite, "hoehe": hoehe}, timeout=180)
     if not os.path.exists(ziel) or os.path.getsize(ziel) == 0:
-        raise BrueckenFehler("Solid Edge hat kein Bild geschrieben (%s)." % json.dumps(info, ensure_ascii=False))
+        raise BrueckenFehler("Solid Edge did not write an image (%s)." % json.dumps(info, ensure_ascii=False))
     ergebnis = {"pfad_mac": ziel, "breite": breite, "hoehe": hoehe, "bytes": os.path.getsize(ziel)}
     if a.get("zurueckgeben", True):
         with open(ziel, "rb") as f:
             ergebnis["_bilder"] = [{"type": "image", "mimeType": BILDTYPEN[endung],
                                     "data": base64.b64encode(f.read()).decode("ascii")}]
         if not a.get("pfad"):
-            os.remove(ziel)   # nur zurückgegeben, nicht gespeichert
+            os.remove(ziel)   # returned only, not saved
             ergebnis["pfad_mac"] = None
     return ergebnis
 
 
 CAPTURE_QUELLE = os.path.join(HIER, "capture")
-CAPTURE_PROTOKOLL = 2   # wie PROTOKOLL in capture/secapture.c
+CAPTURE_PROTOKOLL = 2   # same as PROTOKOLL in capture/secapture.c
 CAPTURE_DLL = "secapture-v%d.dll" % CAPTURE_PROTOKOLL
-letzte_skalierung = 1.0   # Verkleinerung des letzten Fensterbilds (für eingabe mit bildkoordinaten)
+letzte_skalierung = 1.0   # downscaling factor of the last window image (for eingabe with bildkoordinaten)
 
 
 def capture_installieren():
-    """DLL + Injektor nach C:\\secapture im Prefix kopieren (wie capture/install.sh)."""
+    """Copy DLL + injector to C:\\secapture in the prefix (like capture/install.sh)."""
     ziel = os.path.join(prefix(), "drive_c", "secapture")
     os.makedirs(ziel, exist_ok=True)
     for name in (CAPTURE_DLL, "secapture-inject.exe"):
         q, z = os.path.join(CAPTURE_QUELLE, name), os.path.join(ziel, name)
         if not os.path.exists(q):
-            raise BrueckenFehler("%s fehlt – erst mcp/capture/build.sh ausführen." % q)
+            raise BrueckenFehler("%s is missing - run mcp/capture/build.sh first." % q)
         if not os.path.exists(z) or os.path.getmtime(z) < os.path.getmtime(q):
             try:
                 with open(q, "rb") as fq, open(z, "wb") as fz:
                     fz.write(fq.read())
             except OSError:
-                pass   # DLL ist in Edge.exe geladen und gesperrt – die vorhandene weiterverwenden
+                pass   # DLL is loaded and locked in Edge.exe - keep using the existing one
     return ziel
 
 
@@ -373,10 +373,10 @@ def _warten(bedingung, sekunden):
 
 
 def capture_anfordern(zeilen, ergebnis, timeout=30):
-    """Schickt eine Anforderung an die DLL in Edge.exe (lädt sie bei Bedarf) und wartet auf die Ergebnisdatei.
-    zeilen: Art, Modus/Methode, danach Aktionen; ergebnis: macOS-Pfad im Ordner C:\\secapture."""
+    """Sends a request to the DLL in Edge.exe (loads it if needed) and waits for the result file.
+    zeilen: type, mode/method, followed by actions; ergebnis: macOS path inside C:\\secapture."""
     if not solid_edge_laeuft():
-        raise BrueckenFehler("Solid Edge läuft nicht.")
+        raise BrueckenFehler("Solid Edge is not running.")
     ordner = capture_installieren()
     anforderung = os.path.join(ordner, "anforderung-v%d" % CAPTURE_PROTOKOLL)
     win_ergebnis = "C:\\secapture\\" + os.path.basename(ergebnis)
@@ -385,7 +385,7 @@ def capture_anfordern(zeilen, ergebnis, timeout=30):
         f.write(inhalt)
     os.replace(anforderung + ".neu", anforderung)
     if not _warten(lambda: not os.path.exists(anforderung), 1.0):
-        # Noch niemand quittiert: DLL in Edge.exe laden (einmal pro Solid-Edge-Sitzung nötig).
+        # Not acknowledged yet: load the DLL into Edge.exe (needed once per Solid Edge session).
         env = wine_env()
         r = subprocess.run([env["WINE"], "C:\\secapture\\secapture-inject.exe", "C:\\secapture\\" + CAPTURE_DLL],
                            env=env, cwd=SE_ROOT, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
@@ -394,19 +394,19 @@ def capture_anfordern(zeilen, ergebnis, timeout=30):
                 os.remove(anforderung)
             except OSError:
                 pass
-            raise BrueckenFehler("DLL in Edge.exe antwortet nicht. Injektor: %s" %
+            raise BrueckenFehler("DLL in Edge.exe is not responding. Injector: %s" %
                                  r.stdout.decode("utf-8", "replace").strip())
     if not _warten(lambda: os.path.exists(ergebnis) or os.path.exists(ergebnis + ".err"), timeout):
-        raise BrueckenFehler("Keine Antwort aus Edge.exe nach %d s." % timeout)
+        raise BrueckenFehler("No response from Edge.exe after %d s." % timeout)
     if os.path.exists(ergebnis + ".err"):
         with open(ergebnis + ".err", encoding="utf-8", errors="replace") as f:
             meldung = f.read()
         os.remove(ergebnis + ".err")
-        raise BrueckenFehler("Fehler in Edge.exe: " + meldung)
+        raise BrueckenFehler("Error in Edge.exe: " + meldung)
 
 
 def t_fenster_bild(a):
-    """Bild des ganzen Solid-Edge-Fensters, aufgenommen in Edge.exe selbst (capture/secapture.c)."""
+    """Image of the entire Solid Edge window, captured inside Edge.exe itself (capture/secapture.c)."""
     global letzte_skalierung
     stempel = int(time.time() * 1000)
     bmp = os.path.join(prefix(), "drive_c", "secapture", "fenster-%d.bmp" % stempel)
@@ -421,7 +421,7 @@ def t_fenster_bild(a):
     fmt = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".bmp": "bmp"}.get(endung)
     if not fmt:
         os.remove(bmp)
-        raise BrueckenFehler("Bildformat über die Endung wählen: .png, .jpg oder .bmp")
+        raise BrueckenFehler("Choose image format via extension: .png, .jpg, or .bmp")
     breite = hoehe = None
     try:
         info = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", bmp], capture_output=True, text=True).stdout
@@ -447,13 +447,13 @@ def t_fenster_bild(a):
 
 
 def _aktion_zeile(akt, faktor):
-    """Eine Aktion (dict) in eine Zeile des DLL-Protokolls übersetzen."""
+    """Translate an action (dict) into a line of the DLL protocol."""
     art = str(akt.get("aktion", "")).lower()
     taste = str(akt.get("taste", "") or "")
 
     def xy(kx="x", ky="y"):
         if kx not in akt or ky not in akt:
-            raise BrueckenFehler("Aktion %s braucht %s und %s" % (art, kx, ky))
+            raise BrueckenFehler("Action %s requires %s and %s" % (art, kx, ky))
         return "%d %d" % (round(float(akt[kx]) / faktor), round(float(akt[ky]) / faktor))
 
     if art in ("move", "bewegen"):
@@ -473,22 +473,22 @@ def _aktion_zeile(akt, faktor):
     if art in ("key", "taste", "tasten"):
         kombi = str(akt.get("tasten") or akt.get("taste") or "").replace(" ", "")
         if not kombi:
-            raise BrueckenFehler("Aktion taste braucht „tasten“, z. B. esc oder strg+z")
+            raise BrueckenFehler("Action taste requires \"tasten\", e.g. esc or strg+z")
         return "key " + kombi.lower()
     if art == "text":
         return "text " + str(akt.get("text", "")).replace("\n", " ")
     if art in ("wait", "warten"):
         return "wait %d" % int(akt.get("ms", 200))
-    raise BrueckenFehler("Unbekannte Aktion: %s" % art)
+    raise BrueckenFehler("Unknown action: %s" % art)
 
 
 def t_eingabe(a):
-    """Maus-/Tastatureingaben in Edge.exe ausführen (SendInput oder gepostete Fensternachrichten)."""
+    """Execute mouse/keyboard input in Edge.exe (SendInput or posted window messages)."""
     aktionen = a.get("aktionen") or []
     if isinstance(aktionen, dict):
         aktionen = [aktionen]
     if not aktionen:
-        raise BrueckenFehler("aktionen fehlt")
+        raise BrueckenFehler("aktionen is missing")
     faktor = letzte_skalierung if a.get("bildkoordinaten") else 1.0
     zeilen = [_aktion_zeile(x, faktor) for x in aktionen]
     methode = "post" if a.get("methode") == "post" else "sendinput"
@@ -509,7 +509,7 @@ def t_eingabe(a):
 
 def t_starten(a):
     if solid_edge_laeuft():
-        return {"laeuft": True, "hinweis": "Solid Edge lief bereits."}
+        return {"laeuft": True, "hinweis": "Solid Edge was already running."}
     aufruf = ["bash", os.path.join(SE_ROOT, "start.sh")]
     if a.get("datei"):
         aufruf.append(win_pfad(a["datei"]))
@@ -527,128 +527,128 @@ def t_starten(a):
         except BrueckenFehler as e:
             letzter = str(e)
             bruecke.stoppen()
-    return {"laeuft": solid_edge_laeuft(), "hinweis": "Solid Edge startet noch (%s). Später „status“ aufrufen." % (letzter or "keine Antwort")}
+    return {"laeuft": solid_edge_laeuft(), "hinweis": "Solid Edge is still starting (%s). Call \"status\" later." % (letzter or "no response")}
 
 
 TOOLS = [
     ("status", t_status,
-     "Zustand von Solid Edge: Version, Umgebung, offene Dokumente (Name, Pfad, Typ, geändert, Modellierungsmodus) und aktives Dokument.",
+     "State of Solid Edge: version, environment, open documents (name, path, type, modified, modeling mode), and active document.",
      {}, []),
     ("starten", t_starten,
-     "Startet Solid Edge (falls es nicht läuft) und wartet, bis die Automatisierung antwortet. Dauert 1–3 Minuten.",
-     {"datei": {"type": "string", "description": "optional: Dokument, das gleich geöffnet wird (macOS- oder Windows-Pfad)"},
-      "warten_s": {"type": "integer", "description": "maximale Wartezeit in Sekunden (Standard 180)"}}, []),
+     "Starts Solid Edge (if not running) and waits until automation responds. Takes 1-3 minutes.",
+     {"datei": {"type": "string", "description": "optional: document to open immediately (macOS or Windows path)"},
+      "warten_s": {"type": "integer", "description": "maximum wait time in seconds (default 180)"}}, []),
     ("oeffnen", t_oeffnen,
-     "Öffnet ein Dokument (.par, .psm, .asm, .dft, auch STEP usw.) und passt die Ansicht ein. Beispiel: C:\\Program Files\\Siemens\\Solid Edge 2026\\Training\\block.par",
-     {"pfad": {"type": "string", "description": "macOS-Pfad (/Users/…) oder Windows-Pfad (C:\\…)"}}, ["pfad"]),
+     "Opens a document (.par, .psm, .asm, .dft, also STEP etc.) and fits the view. Example: C:\\Program Files\\Siemens\\Solid Edge 2026\\Training\\block.par",
+     {"pfad": {"type": "string", "description": "macOS path (/Users/...) or Windows path (C:\\...)"}}, ["pfad"]),
     ("neu", t_neu,
-     "Legt ein neues Dokument an und macht es aktiv.",
-     {"typ": {"type": "string", "enum": ["teil", "blech", "baugruppe", "zeichnung"], "description": "Standard: teil"},
-      "vorlage": {"type": "string", "description": "optional: Vorlagendatei"},
-      "modus": {"type": "string", "enum": ["geordnet", "synchron"], "description": "optional für Teil/Blech; Extrusionen über die API brauchen „geordnet“"}}, []),
+     "Creates a new document and makes it active.",
+     {"typ": {"type": "string", "enum": ["teil", "blech", "baugruppe", "zeichnung"], "description": "default: teil"},
+      "vorlage": {"type": "string", "description": "optional: template file"},
+      "modus": {"type": "string", "enum": ["geordnet", "synchron"], "description": "optional for part/sheet metal; extrusions via the API require \"geordnet\""}}, []),
     ("speichern", t_speichern,
-     "Speichert das aktive Dokument; mit pfad als neue Datei (Speichern unter).",
-     {"pfad": {"type": "string", "description": "optional: Zielpfad mit passender Endung (.par, .asm …)"}}, []),
+     "Saves the active document; with pfad, saves as a new file (Save As).",
+     {"pfad": {"type": "string", "description": "optional: target path with matching extension (.par, .asm ...)"}}, []),
     ("exportieren", t_exportieren,
-     "Exportiert eine Kopie des aktiven Dokuments; Format über die Endung: .stp/.step, .x_t, .igs, .stl, .jt, bei Zeichnungen .pdf/.dxf/.dwg.",
-     {"pfad": {"type": "string", "description": "Zielpfad, z. B. ~/Desktop/teil.stp"}}, ["pfad"]),
+     "Exports a copy of the active document; format determined by extension: .stp/.step, .x_t, .igs, .stl, .jt, for drawings .pdf/.dxf/.dwg.",
+     {"pfad": {"type": "string", "description": "target path, e.g. ~/Desktop/part.stp"}}, ["pfad"]),
     ("schliessen", t_schliessen,
-     "Schließt das aktive Dokument.",
-     {"speichern": {"type": "boolean", "description": "vorher speichern (Standard false = Änderungen verwerfen)"}}, []),
+     "Closes the active document.",
+     {"speichern": {"type": "boolean", "description": "save beforehand (default false = discard changes)"}}, []),
     ("aktivieren", t_aktivieren,
-     "Macht ein offenes Dokument aktiv (Name wie in „status“, z. B. block.par).",
+     "Makes an open document active (name as shown in \"status\", e.g. block.par).",
      {"name": {"type": "string"}}, ["name"]),
     ("befehl", t_befehl,
-     "Startet einen Solid-Edge-Befehl wie per Menü (Application.StartCommand). Interaktive Befehle warten danach auf Eingaben in der Oberfläche. IDs/Namen mit „konstanten_suchen“ finden (Aufzählungen *CommandConstants).",
-     {"id": {"type": "integer", "description": "Befehls-ID, z. B. 32810 (ISO-Ansicht)"},
-      "name": {"type": "string", "description": "oder Konstantenname, z. B. PartViewISOView"}}, []),
+     "Starts a Solid Edge command as from the menu (Application.StartCommand). Interactive commands wait for UI input afterwards. Find IDs/names with \"konstanten_suchen\" (enums *CommandConstants).",
+     {"id": {"type": "integer", "description": "command ID, e.g. 32810 (ISO view)"},
+      "name": {"type": "string", "description": "or constant name, e.g. PartViewISOView"}}, []),
     ("ansicht", t_ansicht,
-     "Ändert die 3D-Ansicht: Standardansicht, Einpassen, Drehen oder Zoomen. Gibt die neue Kamera zurück.",
+     "Changes the 3D view: standard view, fit, rotate, or zoom. Returns the new camera.",
      {"art": {"type": "string", "enum": ["einpassen", "iso", "vorne", "hinten", "oben", "unten", "links", "rechts",
                                           "dimetrisch", "trimetrisch", "drehen", "zoom"]},
-      "winkel": {"type": "number", "description": "drehen: Winkel in Grad (Standard 45)"},
-      "achse": {"type": "string", "enum": ["x", "y", "z"], "description": "drehen: Modellachse durch die Modellmitte (Standard z)"},
-      "faktor": {"type": "number", "description": "zoom: >1 vergrößert, <1 verkleinert"},
-      "einpassen": {"type": "boolean", "description": "nach Standardansicht/Drehen einpassen (Standard true)"}}, ["art"]),
+      "winkel": {"type": "number", "description": "drehen: angle in degrees (default 45)"},
+      "achse": {"type": "string", "enum": ["x", "y", "z"], "description": "drehen: model axis through model center (default z)"},
+      "faktor": {"type": "number", "description": "zoom: >1 zooms in, <1 zooms out"},
+      "einpassen": {"type": "boolean", "description": "fit after standard view/rotate (default true)"}}, ["art"]),
     ("kamera", t_kamera,
-     "Liest die Kamera (Auge, Ziel, Oben-Vektor in mm) und den Modellbereich; mit auge_mm setzt es die Kamera.",
+     "Reads the camera (eye, target, up vector in mm) and model range; with auge_mm, sets the camera.",
      {"auge_mm": _vec3(), "ziel_mm": _vec3(), "oben": _vec3(), "perspektive": {"type": "boolean"},
       "einpassen": {"type": "boolean"}}, []),
     ("feature_baum", t_baum,
-     "Feature-Baum des aktiven Teils (Name, Systemname, Typ, Status) bzw. Bauteile einer Baugruppe.",
+     "Feature tree of the active part (name, system name, type, status) or components of an assembly.",
      {}, []),
     ("variablen", t_variablen,
-     "Variablen und Bemaßungen des aktiven Dokuments (Variablentabelle): Name, Wert (SI), wert_mm bei Längen, Formel.",
-     {"filter": {"type": "string", "description": "Namensmuster mit * (Standard *)"}}, []),
+     "Variables and dimensions of the active document (Variable Table): name, value (SI), wert_mm for lengths, formula.",
+     {"filter": {"type": "string", "description": "name pattern with * (default *)"}}, []),
     ("variable_setzen", t_variable_setzen,
-     "Ändert eine Variable oder Bemaßung (Modell wird neu berechnet). Genau eins von wert_mm, wert (SI) oder formel angeben.",
-     {"name": {"type": "string"}, "wert_mm": {"type": "number"}, "wert": {"type": "number", "description": "SI-Einheiten (m, rad)"},
-      "formel": {"type": "string", "description": "z. B. \"V263 / 2\" oder \"40 mm\""},
-      "anlegen": {"type": "boolean", "description": "neue Benutzervariable mit formel anlegen, falls nicht vorhanden"}}, ["name"]),
+     "Changes a variable or dimension (model is recomputed). Specify exactly one of wert_mm, wert (SI), or formel.",
+     {"name": {"type": "string"}, "wert_mm": {"type": "number"}, "wert": {"type": "number", "description": "SI units (m, rad)"},
+      "formel": {"type": "string", "description": "e.g. \"V263 / 2\" or \"40 mm\""},
+      "anlegen": {"type": "boolean", "description": "create new user variable with formel if it does not exist"}}, ["name"]),
     ("extrusion", t_extrusion,
-     "Skizziert geschlossene Konturen auf einer Bezugsebene des aktiven Teils und extrudiert sie: als Aufsatz (Material, der erste Aufsatz erzeugt den Körper) oder als Ausschnitt. "
-     "Ebenen: xy (Oben), xz (Vorne), yz (Rechts) oder Nummer/Name. Skizzenkoordinaten in mm; auf xz entspricht y der Modell-Z-Achse. "
-     "Innere Konturen (z. B. Kreis im Rechteck) werden zu Löchern. Schaltet das Teil bei Bedarf in den geordneten Modus.",
-     {"ebene": {"type": "string", "description": "xy | xz | yz | Nummer | Name (Standard xy)"},
+     "Sketches closed contours on a reference plane of the active part and extrudes them: as a protrusion (material, the first protrusion creates the body) or as a cutout. "
+     "Planes: xy (top), xz (front), yz (right), or number/name. Sketch coordinates in mm; on xz, y corresponds to the model Z axis. "
+     "Inner contours (e.g. circle inside rectangle) become holes. Switches the part to ordered mode if needed.",
+     {"ebene": {"type": "string", "description": "xy | xz | yz | number | name (default xy)"},
       "elemente": {"type": "array", "items": ELEMENT_SCHEMA, "minItems": 1},
-      "tiefe_mm": {"type": "number", "description": "Extrusionstiefe in mm"},
-      "art": {"type": "string", "enum": ["aufsatz", "ausschnitt"], "description": "Standard aufsatz"},
-      "richtung": {"type": "string", "enum": ["normal", "umgekehrt", "symmetrisch"], "description": "normal = in Richtung der Ebenennormale"},
-      "durch_alles": {"type": "boolean", "description": "nur Ausschnitt: durch das ganze Teil (tiefe_mm entfällt)"}}, ["elemente"]),
+      "tiefe_mm": {"type": "number", "description": "extrusion depth in mm"},
+      "art": {"type": "string", "enum": ["aufsatz", "ausschnitt"], "description": "default aufsatz"},
+      "richtung": {"type": "string", "enum": ["normal", "umgekehrt", "symmetrisch"], "description": "normal = in the direction of the plane normal"},
+      "durch_alles": {"type": "boolean", "description": "cutout only: through the entire part (tiefe_mm omitted)"}}, ["elemente"]),
     ("konstanten_suchen", t_konstanten,
-     "Durchsucht die Konstanten der Solid-Edge-API (constant.tlb), z. B. Befehls-IDs (filter \"^PartView\") oder Enum-Werte. Ohne filter/aufzaehlung: Liste aller Aufzählungen.",
-     {"filter": {"type": "string", "description": "regulärer Ausdruck auf den Konstantennamen"},
-      "aufzaehlung": {"type": "string", "description": "regulärer Ausdruck auf den Aufzählungsnamen, z. B. PartCommandConstants"},
-      "max": {"type": "integer", "description": "Trefferzahl (Standard 200)"}}, []),
+     "Searches the Solid Edge API constants (constant.tlb), e.g. command IDs (filter \"^PartView\") or enum values. Without filter/aufzaehlung: list of all enums.",
+     {"filter": {"type": "string", "description": "regular expression on the constant name"},
+      "aufzaehlung": {"type": "string", "description": "regular expression on the enum name, e.g. PartCommandConstants"},
+      "max": {"type": "integer", "description": "max matches (default 200)"}}, []),
     ("bild", t_bild,
-     "Bild der aktuellen 3D-Ansicht (schattiert, mit Kanten) über View.SaveAsImage – zum Prüfen von Modellierungsschritten. "
-     "Gibt das Bild direkt zurück; mit pfad wird es zusätzlich gespeichert (.png, .jpg, .bmp). Optional vorher eine Standardansicht wählen.",
+     "Image of the current 3D view (shaded, with edges) via View.SaveAsImage - for inspecting modeling steps. "
+     "Returns the image directly; with pfad it is also saved (.png, .jpg, .bmp). Optionally select a standard view beforehand.",
      {"ansicht": {"type": "string", "enum": ["einpassen", "iso", "vorne", "hinten", "oben", "unten", "links", "rechts", "dimetrisch", "trimetrisch"],
-                  "description": "optional: vorher diese Ansicht einstellen (und einpassen)"},
-      "breite": {"type": "integer", "description": "Pixel (Standard 1024)"},
-      "hoehe": {"type": "integer", "description": "Pixel (Standard 768)"},
-      "pfad": {"type": "string", "description": "optional: Datei, in der das Bild bleiben soll"},
-      "zurueckgeben": {"type": "boolean", "description": "Bild im Ergebnis mitschicken (Standard true)"}}, []),
+                  "description": "optional: set (and fit) this view beforehand"},
+      "breite": {"type": "integer", "description": "pixels (default 1024)"},
+      "hoehe": {"type": "integer", "description": "pixels (default 768)"},
+      "pfad": {"type": "string", "description": "optional: file path where the image should be kept"},
+      "zurueckgeben": {"type": "boolean", "description": "include image in the result (default true)"}}, []),
     ("fenster_bild", t_fenster_bild,
-     "Bildschirmfoto des ganzen Solid-Edge-Fensters wie es der Benutzer sieht: Menüband, Ansichtswürfel, Hervorhebungen, "
-     "offene Dialoge, Menüs und Tooltips. Wird in Edge.exe selbst aufgenommen (beim ersten Aufruf pro Sitzung wird dazu eine kleine DLL geladen). "
-     "Für reine Modellbilder ist „bild“ schärfer.",
-     {"modus": {"type": "string", "enum": ["bitblt", "print"], "description": "bitblt (Standard): Fensterinhalt kopieren; print: Fenster per WM_PRINT selbst zeichnen lassen"},
-      "max_breite": {"type": "integer", "description": "größere Bilder werden auf diese Breite verkleinert (Standard 1600)"},
-      "pfad": {"type": "string", "description": "optional: Datei, in der das Bild bleiben soll (.png, .jpg, .bmp)"},
-      "zurueckgeben": {"type": "boolean", "description": "Bild im Ergebnis mitschicken (Standard true)"}}, []),
+     "Screenshot of the entire Solid Edge window as seen by the user: ribbon, view cube, highlights, "
+     "open dialogs, menus, and tooltips. Captured inside Edge.exe itself (on first call per session, a small DLL is loaded for this). "
+     "For pure model images, \"bild\" is sharper.",
+     {"modus": {"type": "string", "enum": ["bitblt", "print"], "description": "bitblt (default): copy window contents; print: have window draw itself via WM_PRINT"},
+      "max_breite": {"type": "integer", "description": "larger images are scaled down to this width (default 1600)"},
+      "pfad": {"type": "string", "description": "optional: file path where the image should be kept (.png, .jpg, .bmp)"},
+      "zurueckgeben": {"type": "boolean", "description": "include image in the result (default true)"}}, []),
     ("eingabe", t_eingabe,
-     "Maus- und Tastatureingaben in Solid Edge wie ein Benutzer (zum Nachstellen von Bedienproblemen). Koordinaten in Pixeln relativ "
-     "zur linken oberen Ecke des Fensters, so wie „fenster_bild“ es zeigt (bei verkleinertem Bild bildkoordinaten=true setzen). "
-     "Läuft in Edge.exe; Standard SendInput (echte Eingabe inkl. Hover/Capture/Kontextmenü, bewegt den Mauszeiger), Rückfall "
-     "methode=post (Nachrichten direkt an das Fenster unter dem Punkt). Mit danach_bild kommt gleich ein Fensterbild zurück.",
+     "Mouse and keyboard input in Solid Edge like a user (for reproducing UI issues). Coordinates in pixels relative "
+     "to the top-left corner of the window, as shown by \"fenster_bild\" (set bildkoordinaten=true for scaled-down images). "
+     "Runs in Edge.exe; default SendInput (real input incl. hover/capture/context menu, moves mouse cursor), fallback "
+     "methode=post (messages directly to the window under the point). With danach_bild, a window image is returned right after.",
      {"aktionen": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
          "aktion": {"type": "string", "enum": ["bewegen", "klick", "rechtsklick", "doppelklick", "druecken", "loslassen",
                                                "ziehen", "taste", "text", "warten"]},
          "x": {"type": "number"}, "y": {"type": "number"},
-         "x2": {"type": "number", "description": "ziehen: Endpunkt"}, "y2": {"type": "number"},
-         "taste": {"type": "string", "enum": ["links", "rechts", "mitte"], "description": "Maustaste (Standard links)"},
-         "tasten": {"type": "string", "description": "taste: z. B. esc, enter, entf, f3, strg+z, umschalt+tab, alt+f4"},
-         "text": {"type": "string", "description": "text: Zeichen tippen"},
-         "ms": {"type": "integer", "description": "warten: Millisekunden"}}, "required": ["aktion"]}},
-      "methode": {"type": "string", "enum": ["sendinput", "post"], "description": "Standard sendinput"},
-      "bildkoordinaten": {"type": "boolean", "description": "x/y stammen aus dem verkleinerten letzten Fensterbild"},
-      "danach_bild": {"type": "boolean", "description": "nach der Eingabe ein Fensterbild zurückgeben"},
-      "warten_ms": {"type": "integer", "description": "Wartezeit vor dem Bild (Standard 500)"}}, ["aktionen"]),
+         "x2": {"type": "number", "description": "ziehen: end point"}, "y2": {"type": "number"},
+         "taste": {"type": "string", "enum": ["links", "rechts", "mitte"], "description": "mouse button (default links)"},
+         "tasten": {"type": "string", "description": "taste: e.g. esc, enter, entf, f3, strg+z, umschalt+tab, alt+f4"},
+         "text": {"type": "string", "description": "text: characters to type"},
+         "ms": {"type": "integer", "description": "warten: milliseconds"}}, "required": ["aktion"]}},
+      "methode": {"type": "string", "enum": ["sendinput", "post"], "description": "default sendinput"},
+      "bildkoordinaten": {"type": "boolean", "description": "x/y come from the scaled-down last window image"},
+      "danach_bild": {"type": "boolean", "description": "return a window image after the input"},
+      "warten_ms": {"type": "integer", "description": "wait time before capturing the image (default 500)"}}, ["aktionen"]),
     ("com_zugriff", t_com,
-     "Expertenwerkzeug: liest oder setzt beliebige Eigenschaften bzw. ruft Methoden der Solid-Edge-API über einen Pfad ab Application auf, "
-     "z. B. \"ActiveDocument.Models.Item(1).Body.Volume\" (SI-Einheiten). Argumente in Klammern als JSON-Literale. COM-Objekte werden mit Name/Count/Type zusammengefasst.",
+     "Expert tool: reads or sets arbitrary properties or invokes methods of the Solid Edge API via a path starting from Application, "
+     "e.g. \"ActiveDocument.Models.Item(1).Body.Volume\" (SI units). Arguments in parentheses as JSON literals. COM objects are summarized with Name/Count/Type.",
      {"pfad": {"type": "string"},
-      "argumente": {"type": "array", "description": "optional: Argumente für das letzte Pfadglied (statt Klammern)"},
-      "setzen": {"description": "optional: Wert, der dem letzten Pfadglied (Eigenschaft) zugewiesen wird"}}, ["pfad"]),
+      "argumente": {"type": "array", "description": "optional: arguments for the last path segment (instead of parentheses)"},
+      "setzen": {"description": "optional: value assigned to the last path segment (property)"}}, ["pfad"]),
 ]
 TOOL_INDEX = {name: fn for name, fn, _, _, _ in TOOLS}
 
 ANLEITUNG = (
-    "Steuert Solid Edge 2026 (läuft unter Wine auf diesem Mac) über die COM-Automatisierung. "
-    "Längen in mm, Winkel in Grad, sofern nicht anders angegeben. Erst „status“ aufrufen; läuft Solid Edge nicht, „starten“. "
-    "Mit „bild“ lässt sich das Ergebnis ansehen; Maße zusätzlich über „kamera“ (Modellbereich), „feature_baum“, „variablen“ "
-    "oder „com_zugriff“ prüfen, z. B. ActiveDocument.Models.Item(1).Body.Volume."
+    "Controls Solid Edge 2026 (running under Wine on this Mac) via COM automation. "
+    "Lengths in mm, angles in degrees, unless stated otherwise. Call \"status\" first; if Solid Edge is not running, call \"starten\". "
+    "Use \"bild\" to inspect the result; dimensions can also be checked via \"kamera\" (model range), \"feature_baum\", \"variablen\", "
+    "or \"com_zugriff\", e.g. ActiveDocument.Models.Item(1).Body.Volume."
 )
 
 
@@ -686,32 +686,32 @@ def behandeln(msg):
         name = params.get("name")
         fn = TOOL_INDEX.get(name)
         if fn is None:
-            return {"content": [{"type": "text", "text": "Unbekanntes Tool: %s" % name}], "isError": True}
+            return {"content": [{"type": "text", "text": "Unknown tool: %s" % name}], "isError": True}
         try:
             ergebnis = mac_pfade_ergaenzen(fn(params.get("arguments") or {}))
             bilder = ergebnis.pop("_bilder", []) if isinstance(ergebnis, dict) else []
             text = ergebnis if isinstance(ergebnis, str) else json.dumps(ergebnis, ensure_ascii=False, indent=1)
             return {"content": bilder + [{"type": "text", "text": text}], "isError": False}
         except (BrueckenFehler, KeyError, ValueError, subprocess.SubprocessError, OSError) as e:
-            text = "Fehlender Parameter: %s" % e if isinstance(e, KeyError) else str(e)
+            text = "Missing parameter: %s" % e if isinstance(e, KeyError) else str(e)
             return {"content": [{"type": "text", "text": text}], "isError": True}
     if mid is not None:
         raise LookupError(methode)
-    return None   # Benachrichtigung (notifications/initialized usw.)
+    return None   # notification (notifications/initialized etc.)
 
 
 def main():
-    if "--test" in sys.argv:   # Schnelltest ohne MCP-Client: python3 solidedge_mcp.py --test status
+    if "--test" in sys.argv:   # Quick test without MCP client: python3 solidedge_mcp.py --test status
         i = sys.argv.index("--test")
         name = sys.argv[i + 1]
         args = json.loads(sys.argv[i + 2]) if len(sys.argv) > i + 2 else {}
         try:
             ergebnis = mac_pfade_ergaenzen(TOOL_INDEX[name](args))
             if isinstance(ergebnis, dict) and "_bilder" in ergebnis:
-                ergebnis["_bilder"] = ["%s, %d Zeichen Base64" % (b["mimeType"], len(b["data"])) for b in ergebnis["_bilder"]]
+                ergebnis["_bilder"] = ["%s, %d chars Base64" % (b["mimeType"], len(b["data"])) for b in ergebnis["_bilder"]]
             print(json.dumps(ergebnis, ensure_ascii=False, indent=1))
         except BrueckenFehler as e:
-            print("Fehler:", e)
+            print("Error:", e)
             sys.exit(1)
         finally:
             bruecke.stoppen()
@@ -727,15 +727,15 @@ def main():
                 senden({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
                 continue
             if not isinstance(msg, dict) or "method" not in msg:
-                continue   # Antworten des Clients auf eigene Anfragen gibt es hier nicht
+                continue   # client responses to own requests do not occur here
             try:
                 ergebnis = behandeln(msg)
                 if msg.get("id") is not None:
                     senden({"jsonrpc": "2.0", "id": msg["id"], "result": ergebnis})
             except LookupError as e:
                 senden({"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32601, "message": "Method not found: %s" % e}})
-            except Exception as e:   # nie den Server sterben lassen
-                log("Fehler:", repr(e))
+            except Exception as e:   # never let the server die
+                log("Error:", repr(e))
                 senden({"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(e)}})
     finally:
         bruecke.stoppen()

@@ -1,19 +1,19 @@
 /*
- * opengl32.dll-Vorschaltung für Mesa (WGL): emuliert PFD_DRAW_TO_BITMAP für Speicher-DCs.
+ * opengl32.dll wrapper for Mesa (WGL): emulates PFD_DRAW_TO_BITMAP for memory DCs.
  *
- * Solid Edge rendert Ansichtswürfel/Achsenkreuz, SaveAsImage und Vorschaubilder per OpenGL in eine Bitmap
- * (Speicher-DC, ChoosePixelFormat mit PFD_DRAW_TO_BITMAP | PFD_SUPPORT_OPENGL | PFD_GENERIC_FORMAT).
- * Mesas WGL kann nur in Fenster und Pbuffer zeichnen → ChoosePixelFormat liefert 0, SetPixelFormat FALSE.
+ * Solid Edge renders the view cube / coordinate axes, SaveAsImage, and thumbnails via OpenGL into a bitmap
+ * (memory DC, ChoosePixelFormat with PFD_DRAW_TO_BITMAP | PFD_SUPPORT_OPENGL | PFD_GENERIC_FORMAT).
+ * Mesa's WGL can only draw into windows and pbuffers -> ChoosePixelFormat returns 0, SetPixelFormat returns FALSE.
  *
- * Diese DLL heißt opengl32.dll und liegt neben Edge.exe; Mesas echte opengl32.dll liegt als mesaogl32.dll
- * daneben. Alle Exporte außer den hier abgefangenen werden per .def-Forwarder an mesaogl32 durchgereicht.
- * Für Fenster-DCs ändert sich nichts. Für Speicher-DCs:
- *   - Choose/Describe/Set/GetPixelFormat liefern bzw. merken ein normales Mesa-Fensterformat,
- *   - wglCreateContext legt ein verstecktes Hilfsfenster in Bitmapgröße an und erzeugt den Kontext dort,
- *   - wglMakeCurrent macht das Hilfsfenster aktuell,
- *   - bei glFlush/glFinish/SwapBuffers, beim Wechsel des aktuellen Kontexts und beim Löschen wird das Bild
- *     per glReadPixels in die Bitmap des Speicher-DCs kopiert.
- * Protokoll: Umgebungsvariable MEMDC_GL_DEBUG=1 → stderr.
+ * This DLL is named opengl32.dll and sits next to Edge.exe; Mesa's real opengl32.dll sits next to it as
+ * mesaogl32.dll. All exports other than those intercepted here are forwarded to mesaogl32 via .def forwarders.
+ * Nothing changes for window DCs. For memory DCs:
+ *   - Choose/Describe/Set/GetPixelFormat return or store a normal Mesa window format,
+ *   - wglCreateContext creates a hidden helper window sized to the bitmap and creates the context there,
+ *   - wglMakeCurrent makes the helper window current,
+ *   - on glFlush/glFinish/SwapBuffers, when switching the current context, and on delete, the image is copied
+ *     into the memory DC's bitmap via glReadPixels.
+ * Logging: environment variable MEMDC_GL_DEBUG=1 -> stderr.
  */
 #include <windows.h>
 #include <GL/gl.h>
@@ -38,7 +38,7 @@
 
 #define BITMAP_FLAGS (PFD_DRAW_TO_BITMAP | PFD_SUPPORT_GDI | PFD_GENERIC_FORMAT)
 
-/* ---- echte Funktionen aus mesaogl32.dll ---- */
+/* ---- real functions from mesaogl32.dll ---- */
 static HMODULE real;
 static int   (WINAPI *r_ChoosePixelFormat)(HDC, const PIXELFORMATDESCRIPTOR *);
 static int   (WINAPI *r_DescribePixelFormat)(HDC, int, UINT, PIXELFORMATDESCRIPTOR *);
@@ -71,10 +71,10 @@ static HGLRC (WINAPI *r_CreateContextAttribsARB)(HDC, HGLRC, const int *);
 static int debug;
 #define TRACE(...) do { if (debug) { fprintf(stderr, "memdc_gl: [%lu] ", (unsigned long)GetTickCount()); fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)
 
-/* Diagnose: liefert TRUE für die ersten 3 Aufrufe und danach jeden 500. (Zähler pro Stelle). */
+/* Diagnostics: returns TRUE for the first 3 calls and every 500th thereafter (counter per call site). */
 #define OFT_PROTOKOLLIEREN(zaehler) (debug && (++(zaehler) <= 3 || (zaehler) % 500 == 0))
 
-/* Diagnose: jeden Namen nur einmal protokollieren (kleine Liste, nur mit MEMDC_GL_DEBUG). */
+/* Diagnostics: log each name only once (small list, only with MEMDC_GL_DEBUG). */
 static BOOL erstes_mal(const char *name)
 {
     static char *namen[1024];
@@ -86,14 +86,14 @@ static BOOL erstes_mal(const char *name)
     return TRUE;
 }
 
-/* ---- Verwaltung: Speicher-DCs und Kontexte ---- */
+/* ---- Management: memory DCs and contexts ---- */
 struct memdc
 {
-    HDC hdc;            /* Speicher-DC der Anwendung */
-    int fmt;            /* gemerktes Mesa-Pixelformat */
-    HWND wnd;           /* verstecktes Hilfsfenster */
-    HDC wdc;            /* dessen DC (CS_OWNDC) */
-    int w, h;           /* aktuelle Größe des Hilfsfensters */
+    HDC hdc;            /* application's memory DC */
+    int fmt;            /* stored Mesa pixel format */
+    HWND wnd;           /* hidden helper window */
+    HDC wdc;            /* its DC (CS_OWNDC) */
+    int w, h;           /* current size of the helper window */
     struct memdc *next;
 };
 
@@ -107,7 +107,7 @@ struct ctx
 static CRITICAL_SECTION lock;
 static struct memdc *memdcs;
 static struct ctx *ctxs;
-static DWORD tls_cur = TLS_OUT_OF_INDEXES;   /* aktueller Speicher-DC des Threads */
+static DWORD tls_cur = TLS_OUT_OF_INDEXES;   /* current memory DC of the thread */
 
 static BOOL is_memdc(HDC hdc)
 {
@@ -169,17 +169,17 @@ static void set_current_md(struct memdc *md)
     if (tls_cur != TLS_OUT_OF_INDEXES) TlsSetValue(tls_cur, md);
 }
 
-/* ---- Prozessende (docs/beenden-haenger.md) ----
- * Solid Edge räumt seine OpenGL-Kontexte in statischen Destruktoren auf, also erst in DLL_PROCESS_DETACH von
- * render.dll (JRC::~JRC → uglDeleteContext → wglMakeCurrent(NULL, NULL)). ExitProcess hat zu dem Zeitpunkt alle
- * anderen Threads schon beendet, auch Mesas Arbeits-Threads (Threaded Context / Zink-Flush-Queue). Der Flush beim
- * Lösen des Kontexts wartet dann in cnd_wait auf einen Thread, den es nicht mehr gibt: Edge.exe hängt für immer.
- * Mesa selbst räumt beim Prozessende aus genau diesem Grund nicht auf (DllMain mit lpReserved != NULL).
- * Abhilfe: Sobald ntdll das Prozessende meldet (RtlDllShutdownInProgress), geht von hier aus kein Aufruf mehr an
- * Mesa. wgl*-Aufrufe melden Erfolg, und die GL-Dispatch-Tabelle des Threads wird auf Mesas Leerlauf-Tabelle gesetzt,
- * damit auch die direkt durchgereichten gl*-Funktionen nichts mehr tun. Ein FLS-Callback erledigt das gleich zu
- * Beginn des Prozessendes (ntdll ruft ihn in LdrShutdownProcess vor allen DllMain-Aufrufen). Speicher, Grafik-
- * ressourcen und Fenster gibt das Betriebssystem mit dem Prozess frei. Abschalten: MEMDC_GL_EXIT=0. */
+/* ---- Process exit (docs/beenden-haenger.md) ----
+ * Solid Edge cleans up its OpenGL contexts in static destructors, i.e. only during DLL_PROCESS_DETACH of
+ * render.dll (JRC::~JRC -> uglDeleteContext -> wglMakeCurrent(NULL, NULL)). By that point ExitProcess has already
+ * terminated all other threads, including Mesa's worker threads (Threaded Context / Zink flush queue). Flushing
+ * when detaching the context then waits in cnd_wait on a thread that no longer exists: Edge.exe hangs forever.
+ * Mesa itself does not clean up at process exit for this exact reason (DllMain with lpReserved != NULL).
+ * Remedy: once ntdll reports process shutdown (RtlDllShutdownInProgress), no further calls are forwarded to Mesa.
+ * wgl* calls report success, and the thread's GL dispatch table is set to Mesa's no-op table so that directly
+ * forwarded gl* functions also do nothing. An FLS callback does this right at the start of process exit (ntdll
+ * invokes it in LdrShutdownProcess before any DllMain calls). Memory, graphics resources, and windows are freed
+ * by the OS when the process exits. Disable with: MEMDC_GL_EXIT=0. */
 static BOOL exit_fix = TRUE;
 static BOOLEAN (WINAPI *p_RtlDllShutdownInProgress)(void);
 static void (*p_glapi_set_dispatch)(void *);
@@ -191,17 +191,17 @@ static BOOL prozess_endet(void)
     return exit_fix && p_RtlDllShutdownInProgress && p_RtlDllShutdownInProgress();
 }
 
-/* GL dieses Threads von Mesa lösen, ohne Mesa aufzurufen (nur Mesas Thread-Zeiger in libglapi). */
+/* Detach this thread's GL from Mesa without calling Mesa (only Mesa's thread pointers in libglapi). */
 static void gl_abkoppeln(const char *wo)
 {
     static LONG gemeldet;
-    if (p_glapi_set_dispatch) p_glapi_set_dispatch(NULL);   /* NULL = Leerlauf-Tabelle */
+    if (p_glapi_set_dispatch) p_glapi_set_dispatch(NULL);   /* NULL = no-op table */
     if (p_glapi_set_context) p_glapi_set_context(NULL);
     set_current_md(NULL);
-    if (!InterlockedExchange(&gemeldet, 1)) TRACE("Prozessende (%s): GL von Mesa abgekoppelt, keine Aufräumaufrufe mehr\n", wo);
+    if (!InterlockedExchange(&gemeldet, 1)) TRACE("Process exit (%s): GL detached from Mesa, skipping cleanup calls\n", wo);
 }
 
-/* TRUE: Prozess endet, Aufruf nicht an Mesa weitergeben (GL ist dann schon abgekoppelt). */
+/* TRUE: process is exiting, do not forward call to Mesa (GL is then already detached). */
 static BOOL beim_prozessende(const char *wo)
 {
     if (!prozess_endet()) return FALSE;
@@ -221,24 +221,24 @@ static void prozessende_vorbereiten(void)
     exit_fix = !(e && *e == '0');
     if (!exit_fix) return;
     p_RtlDllShutdownInProgress = (void *)GetProcAddress(ntdll, "RtlDllShutdownInProgress");
-    if (!glapi) glapi = GetModuleHandleW(L"libgallium_wgl.dll");   /* neuere Mesa-Builds ohne libglapi.dll */
+    if (!glapi) glapi = GetModuleHandleW(L"libgallium_wgl.dll");   /* newer Mesa builds without libglapi.dll */
     if (glapi)
     {
         p_glapi_set_dispatch = (void *)GetProcAddress(glapi, "_glapi_set_dispatch");
         p_glapi_set_context = (void *)GetProcAddress(glapi, "_glapi_set_context");
     }
     fls_ende = FlsAlloc(fls_ende_cb);
-    TRACE("Prozessende-Schutz: RtlDllShutdownInProgress %p, _glapi_set_dispatch %p, FLS %lu\n",
+    TRACE("Process-exit guard: RtlDllShutdownInProgress %p, _glapi_set_dispatch %p, FLS %lu\n",
           p_RtlDllShutdownInProgress, p_glapi_set_dispatch, (unsigned long)fls_ende);
 }
 
-/* Merkt sich den Thread für das FLS-Callback (nur Threads, die je einen Kontext aktuell gemacht haben). */
+/* Record the thread for the FLS callback (only threads that ever made a context current). */
 static void prozessende_thread_merken(void)
 {
     if (fls_ende != FLS_OUT_OF_INDEXES && !FlsGetValue(fls_ende)) FlsSetValue(fls_ende, (void *)1);
 }
 
-/* Größe der im Speicher-DC ausgewählten Bitmap (1x1, wenn keine gewählt ist). */
+/* Size of the bitmap selected into the memory DC (1x1 if none is selected). */
 static void bitmap_size(HDC hdc, int *w, int *h)
 {
     BITMAP bm;
@@ -251,7 +251,7 @@ static void bitmap_size(HDC hdc, int *w, int *h)
     }
 }
 
-/* Für Speicher-DCs: Wunschformat auf ein Fensterformat umschreiben (Mesa kennt keine Bitmap-Formate). */
+/* For memory DCs: rewrite requested format to a window format (Mesa does not support bitmap formats). */
 static void to_window_pfd(PIXELFORMATDESCRIPTOR *pfd)
 {
     pfd->dwFlags &= ~(BITMAP_FLAGS | PFD_GENERIC_ACCELERATED | PFD_DOUBLEBUFFER_DONTCARE | PFD_STEREO);
@@ -292,7 +292,7 @@ static ATOM helper_class(void)
     return atom;
 }
 
-/* Hilfsfenster anlegen bzw. an die aktuelle Bitmapgröße anpassen. */
+/* Create helper window or resize it to the current bitmap size. */
 static BOOL ensure_helper(struct memdc *md)
 {
     PIXELFORMATDESCRIPTOR pfd;
@@ -306,7 +306,7 @@ static BOOL ensure_helper(struct memdc *md)
             SetWindowPos(md->wnd, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             md->w = w;
             md->h = h;
-            TRACE("Hilfsfenster %p → %dx%d\n", md->wnd, w, h);
+            TRACE("Helper window %p -> %dx%d\n", md->wnd, w, h);
         }
         return TRUE;
     }
@@ -322,14 +322,14 @@ static BOOL ensure_helper(struct memdc *md)
     r_DescribePixelFormat(md->wdc, md->fmt, sizeof(pfd), &pfd);
     if (!r_SetPixelFormat(md->wdc, md->fmt, &pfd))
     {
-        TRACE("SetPixelFormat(%d) am Hilfsfenster fehlgeschlagen\n", md->fmt);
+        TRACE("SetPixelFormat(%d) on helper window failed\n", md->fmt);
         return FALSE;
     }
-    TRACE("Hilfsfenster %p (%dx%d, Format %d) für Speicher-DC %p\n", md->wnd, w, h, md->fmt, md->hdc);
+    TRACE("Helper window %p (%dx%d, format %d) for memory DC %p\n", md->wnd, w, h, md->fmt, md->hdc);
     return TRUE;
 }
 
-/* Gerendertes Bild des aktuellen Kontexts in die Bitmap des Speicher-DCs kopieren. */
+/* Copy the rendered image of the current context into the memory DC's bitmap. */
 static void copy_back(struct memdc *md)
 {
     GLint draw_buf = GL_BACK, read_buf = GL_BACK, read_fb = 0, pack_buf = 0;
@@ -355,7 +355,7 @@ static void copy_back(struct memdc *md)
     r_glGetIntegerv(GL_PACK_SKIP_PIXELS_, &skip_px);
     r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &read_fb);
     r_glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING_, &pack_buf);
-    r_glGetError(); /* Fehler älterer Kontexte ohne diese Abfragen verwerfen */
+    r_glGetError(); /* discard errors from older contexts that lack these queries */
     if (read_fb && (bind_fb = (void *)r_GetProcAddress("glBindFramebuffer"))) bind_fb(GL_READ_FRAMEBUFFER_, 0);
     if (pack_buf && (bind_buf = (void *)r_GetProcAddress("glBindBuffer"))) bind_buf(GL_PIXEL_PACK_BUFFER_, 0);
     r_glReadBuffer(draw_buf);
@@ -367,14 +367,14 @@ static void copy_back(struct memdc *md)
     if (GetObjectW(obj, sizeof(ds), &ds) == sizeof(ds) && ds.dsBm.bmBits &&
         (ds.dsBm.bmBitsPixel == 32 || ds.dsBm.bmBitsPixel == 24) && ds.dsBmih.biHeight > 0)
     {
-        /* DIB-Section unten-nach-oben wie GL: direkt hineinlesen (Zeilen auf 4 Byte ausgerichtet). */
+        /* Bottom-up DIB section like GL: read directly into it (rows aligned to 4 bytes). */
         r_glPixelStorei(GL_PACK_ALIGNMENT, 4);
         r_glReadPixels(0, 0, w, h, ds.dsBm.bmBitsPixel == 32 ? GL_BGRA : GL_BGR, GL_UNSIGNED_BYTE,
                        (BYTE *)ds.dsBm.bmBits + (size_t)(ds.dsBm.bmHeight - h) * ds.dsBm.bmWidthBytes);
     }
     else
     {
-        /* Alles andere (DDB, oben-nach-unten, 16/8 Bit): über einen 32-Bit-Puffer und SetDIBitsToDevice. */
+        /* Everything else (DDB, top-down, 16/8-bit): via a 32-bit buffer and SetDIBitsToDevice. */
         BITMAPINFO bmi = { { sizeof(BITMAPINFOHEADER), w, h, 1, 32, BI_RGB } };
         BYTE *buf = malloc((size_t)w * h * 4);
         if (buf)
@@ -393,12 +393,12 @@ static void copy_back(struct memdc *md)
     r_glReadBuffer(read_buf);
     if (bind_fb) bind_fb(GL_READ_FRAMEBUFFER_, read_fb);
     if (bind_buf) bind_buf(GL_PIXEL_PACK_BUFFER_, pack_buf);
-    TRACE("%dx%d nach Speicher-DC %p kopiert\n", w, h, md->hdc);
+    TRACE("copied %dx%d to memory DC %p\n", w, h, md->hdc);
 }
 
-/* Formatwahl für Speicher-DCs: nur einfach gepufferte RGBA-Fensterformate (die wglDescribePixelFormat als
- * bitmaptauglich meldet), Bewertung wie Mesa (Farbe/Tiefe/Stencil/Alpha) plus Accum – so trifft die Wahl
- * dasselbe Format wie Solid Edges eigene Suche. */
+/* Format selection for memory DCs: only single-buffered RGBA window formats (which wglDescribePixelFormat
+ * reports as bitmap-capable), scored like Mesa (color/depth/stencil/alpha) plus accum – so the choice
+ * matches Solid Edge's own search. */
 static int choose_memdc_format(HDC hdc, const PIXELFORMATDESCRIPTOR *want)
 {
     PIXELFORMATDESCRIPTOR p;
@@ -431,17 +431,17 @@ static int choose_memdc_format(HDC hdc, const PIXELFORMATDESCRIPTOR *want)
 #include "bufregion.c"
 #include "font_outlines.c"
 
-/* ---- Diagnose: Wege der Solid-Edge-„Regionen“ (Verfahren 3 = glBlitFramebuffer) und Zeichenpuffer ---- */
+/* ---- Diagnostics: paths of Solid Edge "regions" (method 3 = glBlitFramebuffer) and draw buffers ---- */
 static void (APIENTRY *r_BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 static void (APIENTRY *r_glDrawBuffer)(GLenum);
 static void (APIENTRY *r_glCopyPixels)(GLint, GLint, GLsizei, GLsizei, GLenum);
 static void (APIENTRY *r_glDrawPixels)(GLsizei, GLsizei, GLenum, GLenum, const void *);
 
-/* Vorderpuffer-Zeichnen: Solid Edge zeichnet Einblendungen (Hervorhebung beim Überfahren) direkt in GL_FRONT und
- * ruft kein SwapBuffers. Mesa gibt den Vorderpuffer nur in glFlush/glFinish aus (st_manager_flush_frontbuffer →
- * stw_st_framebuffer_flush_front → zink flush_frontbuffer → GDI). Mit MEMDC_GL_FRONT_FLUSH=1 löst die Vorschaltung
- * diesen Weg selbst aus, sobald in FRONT kopiert/gezeichnet wurde bzw. FRONT wieder verlassen wird. */
-static GLenum zeichenpuffer_aktuell = 0x0405;   /* zuletzt per glDrawBuffer gesetzt (GL_BACK als Annahme) */
+/* Front-buffer drawing: Solid Edge draws overlays (hover highlights) directly into GL_FRONT and does not
+ * call SwapBuffers. Mesa only flushes the front buffer in glFlush/glFinish (st_manager_flush_frontbuffer ->
+ * stw_st_framebuffer_flush_front -> zink flush_frontbuffer -> GDI). With MEMDC_GL_FRONT_FLUSH=1 the wrapper
+ * triggers this path itself as soon as FRONT is drawn/copied into or when leaving FRONT. */
+static GLenum zeichenpuffer_aktuell = 0x0405;   /* last set via glDrawBuffer (assuming GL_BACK) */
 static BOOL front_schmutzig;
 static int front_flush = -1;
 
@@ -451,7 +451,7 @@ static BOOL front_flush_an(void)
     {
         const char *e = getenv("MEMDC_GL_FRONT_FLUSH");
         front_flush = e && *e && *e != '0';
-        TRACE("Vorderpuffer-Ausgabe nach FRONT-Zeichnen: %s\n", front_flush ? "AN" : "aus");
+        TRACE("Front-buffer flush after FRONT drawing: %s\n", front_flush ? "ON" : "off");
     }
     return front_flush;
 }
@@ -461,15 +461,15 @@ static BOOL zeichnet_in_front(void)
     return zeichenpuffer_aktuell == 0x0404 || zeichenpuffer_aktuell == 0x0408;
 }
 
-/* Nach Zeichnen/Kopieren in FRONT: Vorderpuffer über Mesa ausgeben (Option) bzw. als „schmutzig“ merken. */
-/* Diagnose-Zeitreihe: einmal pro Sekunde (nur wenn etwas passiert ist) eine Zeile mit allen GL-Zählern. */
+/* After drawing/copying into FRONT: flush front buffer via Mesa (optional) or mark as "dirty". */
+/* Diagnostic time series: once per second (only if something happened) a line with all GL counters. */
 enum { Z_FLUSH, Z_FINISH, Z_SWAP, Z_BLIT, Z_BLIT_STANDARD, Z_DRAWBUF_FRONT, Z_DRAWBUF_BACK, Z_LOGICOP, Z_LOGIC_AN,
        Z_COPYPIX, Z_DRAWPIX, Z_BEGIN_LINIEN, Z_BEGIN_FLAECHEN, Z_BEGIN_PUNKTE, Z_FRONT_OPS, Z_HUD_WUERFEL,
        Z_HUD_WUERFEL_FRONT, Z_ANZAHL };
 static const char *const zaehler_name[Z_ANZAHL] = {
-    "flush", "finish", "swap", "blit", "blit→Standard-FB", "drawbuf FRONT", "drawbuf BACK", "logicop", "logicop an",
-    "copypixels", "drawpixels", "glBegin Linien", "glBegin Flächen", "glBegin Punkte", "Ops in FRONT",
-    "glBegin aus HUDCamera", "davon in FRONT" };
+    "flush", "finish", "swap", "blit", "blit->default-FB", "drawbuf FRONT", "drawbuf BACK", "logicop", "logicop on",
+    "copypixels", "drawpixels", "glBegin lines", "glBegin faces", "glBegin points", "ops in FRONT",
+    "glBegin from HUDCamera", "of which in FRONT" };
 static unsigned zaehler[Z_ANZAHL];
 
 static void zusammenfassung(void)
@@ -488,7 +488,7 @@ static void zusammenfassung(void)
         if (n >= (int)sizeof(zeile) - 1) break;
         zaehler[i] = 0;
     }
-    if (belegt) TRACE("Aktivität/s:%s\n", zeile);
+    if (belegt) TRACE("Activity/s:%s\n", zeile);
 }
 
 static void nach_front_operation(const char *was)
@@ -517,7 +517,7 @@ static void APIENTRY diag_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint
         r_glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &dfb);
         r_glGetIntegerv(GL_READ_BUFFER, &rb);
         r_glGetIntegerv(GL_DRAW_BUFFER, &db);
-        TRACE("glBlitFramebuffer #%u: (%d,%d)-(%d,%d) → (%d,%d)-(%d,%d) Maske %#x, Lese-FB %d/%#x → Zeichen-FB %d/%#x\n",
+        TRACE("glBlitFramebuffer #%u: (%d,%d)-(%d,%d) -> (%d,%d)-(%d,%d) mask %#x, read-FB %d/%#x -> draw-FB %d/%#x\n",
               n, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, rfb, rb, dfb, db);
     }
     r_BlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
@@ -530,7 +530,7 @@ static void APIENTRY diag_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint
 
 static const char *puffer_name(GLenum b);
 
-/* Diagnose: XOR-Zeichnen (glLogicOp / GL_COLOR_LOGIC_OP), z. B. für Auswahlrechteck und Ghost-Linien. */
+/* Diagnostics: XOR drawing (glLogicOp / GL_COLOR_LOGIC_OP), e.g. for selection rectangle and ghost lines. */
 static void (APIENTRY *r_glLogicOp)(GLenum);
 static void (APIENTRY *r_glEnable)(GLenum);
 static void (APIENTRY *r_glDisable)(GLenum);
@@ -540,7 +540,7 @@ void APIENTRY glLogicOp(GLenum op)
     static unsigned n;
     zaehler[Z_LOGICOP]++;
     if (debug && (++n <= 30 || n % 200 == 0))
-        TRACE("glLogicOp #%u: %#x (Zeichenpuffer %s)\n", n, op, puffer_name(zeichenpuffer_aktuell));
+        TRACE("glLogicOp #%u: %#x (draw buffer %s)\n", n, op, puffer_name(zeichenpuffer_aktuell));
     r_glLogicOp(op);
 }
 
@@ -550,7 +550,7 @@ static void logic_op_protokoll(const char *was, GLenum cap)
     if (cap != 0x0BF2 /* GL_COLOR_LOGIC_OP */ && cap != 0x0BF1 /* GL_INDEX_LOGIC_OP */) return;
     if (!strcmp(was, "glEnable")) zaehler[Z_LOGIC_AN]++;
     if (debug && (++n <= 30 || n % 200 == 0))
-        TRACE("%s(%s) #%u (Zeichenpuffer %s)\n", was, cap == 0x0BF2 ? "GL_COLOR_LOGIC_OP" : "GL_INDEX_LOGIC_OP", n,
+        TRACE("%s(%s) #%u (draw buffer %s)\n", was, cap == 0x0BF2 ? "GL_COLOR_LOGIC_OP" : "GL_INDEX_LOGIC_OP", n,
               puffer_name(zeichenpuffer_aktuell));
 }
 
@@ -568,8 +568,8 @@ void APIENTRY glDisable(GLenum cap)
 
 static void (APIENTRY *r_glBegin)(GLenum);
 
-/* Aufrufer-Zuordnung: jede neue Aufrufstelle (Modul+RVA) einmal protokollieren, mit aktuellem Zeichenpuffer.
- * Visual.dll RVA 0x1e05e0–0x1e6300 ist HUDCamera::Display (Ansichtswürfel), siehe docs/rechteck-und-wuerfel.md. */
+/* Caller tracking: log each new call site (module+RVA) once, with current draw buffer.
+ * Visual.dll RVA 0x1e05e0–0x1e6300 is HUDCamera::Display (view cube), see docs/rechteck-und-wuerfel.md. */
 static void aufrufer(const char *was, void *ret)
 {
     static struct { HMODULE mod; DWORD rva; } bekannt[512];
@@ -591,7 +591,7 @@ static void aufrufer(const char *was, void *ret)
     anzahl++;
     if (!GetModuleFileNameA(mod, pfad, sizeof(pfad))) strcpy(pfad, "?");
     name = strrchr(pfad, '\\');
-    TRACE("Aufrufer %s: %s+%#lx (Zeichenpuffer %s)\n", was, name ? name + 1 : pfad, (unsigned long)rva,
+    TRACE("Caller %s: %s+%#lx (draw buffer %s)\n", was, name ? name + 1 : pfad, (unsigned long)rva,
           puffer_name(zeichenpuffer_aktuell));
 }
 
@@ -640,7 +640,7 @@ static const char *puffer_name(GLenum b)
     case 0x0405: return "BACK";
     case 0x0408: return "FRONT_AND_BACK";
     case 0: return "NONE";
-    default: return b >= 0x8CE0 && b < 0x8D00 ? "COLOR_ATTACHMENT" : "andere";
+    default: return b >= 0x8CE0 && b < 0x8D00 ? "COLOR_ATTACHMENT" : "other";
     }
 }
 
@@ -653,11 +653,11 @@ void APIENTRY glDrawBuffer(GLenum b)
     static unsigned n, front;
     if (b == 0x0404 || b == 0x0408) front++;
     if (debug && (++n <= 20 || n % 500 == 0 || ((b == 0x0404 || b == 0x0408) && front <= 20)))
-        TRACE("glDrawBuffer #%u: %s (%#x), davon FRONT bisher %u\n", n, puffer_name(b), b, front);
+        TRACE("glDrawBuffer #%u: %s (%#x), FRONT count so far %u\n", n, puffer_name(b), b, front);
     if (zeichnet_in_front() && b != 0x0404 && b != 0x0408 && front_flush_an())
     {
-        /* FRONT wird verlassen: alles bisher in FRONT Gezeichnete ausgeben (Dreiecke, Linien usw. sieht die
-         * Vorschaltung nicht einzeln). */
+        /* Leaving FRONT: flush everything drawn into FRONT so far (the wrapper does not see triangles,
+         * lines, etc. individually). */
         r_glFlush();
         front_schmutzig = FALSE;
     }
@@ -672,17 +672,17 @@ void APIENTRY glReadBuffer(GLenum b)
     r_glReadBuffer(b);
 }
 
-/* ---- abgefangene Exporte ---- */
+/* ---- intercepted exports ---- */
 int WINAPI wglChoosePixelFormat(HDC hdc, const PIXELFORMATDESCRIPTOR *ppfd)
 {
     PIXELFORMATDESCRIPTOR pfd;
     int fmt;
 
-    /* Fenster-DCs unverändert an Mesa (Solid Edge sucht dort selbst über DescribePixelFormat). */
+    /* Pass window DCs unchanged to Mesa (Solid Edge searches there itself via DescribePixelFormat). */
     if (!ppfd || !is_memdc(hdc)) return r_ChoosePixelFormat(hdc, ppfd);
 
-    /* Mesa verwirft Anfragen mit nVersion != 1 (Solid Edge schickt 0) und wertet Accum nicht aus; daher
-     * eigene Auswahl unter den als bitmaptauglich gemeldeten (einfach gepufferten) Formaten. */
+    /* Mesa rejects requests with nVersion != 1 (Solid Edge sends 0) and ignores Accum; therefore
+     * select ourselves among the formats reported as bitmap-capable (single-buffered). */
     pfd = *ppfd;
     fmt = choose_memdc_format(hdc, &pfd);
     if (fmt <= 0)
@@ -693,8 +693,8 @@ int WINAPI wglChoosePixelFormat(HDC hdc, const PIXELFORMATDESCRIPTOR *ppfd)
         pfd.iPixelType = PFD_TYPE_RGBA;
         fmt = r_ChoosePixelFormat(hdc, &pfd);
     }
-    if (fmt <= 0) fmt = default_format(hdc);   /* bei Speicher-DCs nie 0: nächstbestes Format */
-    TRACE("ChoosePixelFormat(Speicher-DC %p, Flags %#lx, Farbe %u, Tiefe %u, Stencil %u) → %d\n", hdc,
+    if (fmt <= 0) fmt = default_format(hdc);   /* for memory DCs never return 0: next best format */
+    TRACE("ChoosePixelFormat(memory DC %p, flags %#lx, color %u, depth %u, stencil %u) -> %d\n", hdc,
           (unsigned long)ppfd->dwFlags, ppfd->cColorBits, ppfd->cDepthBits, ppfd->cStencilBits, fmt);
     return fmt;
 }
@@ -702,8 +702,8 @@ int WINAPI wglChoosePixelFormat(HDC hdc, const PIXELFORMATDESCRIPTOR *ppfd)
 int WINAPI wglDescribePixelFormat(HDC hdc, int fmt, UINT size, PIXELFORMATDESCRIPTOR *pfd)
 {
     int ret = r_DescribePixelFormat(hdc, fmt, size, pfd);
-    /* Für Speicher-DCs: einfach gepufferte Fensterformate als Bitmap-tauglich ausweisen, damit die eigene
-     * Formatsuche der Anwendung (sie liest DescribePixelFormat selbst aus) fündig wird. */
+    /* For memory DCs: advertise single-buffered window formats as bitmap-capable so the application's
+     * own format search (which reads DescribePixelFormat directly) succeeds. */
     if (ret && pfd && size >= sizeof(*pfd) && is_memdc(hdc) &&
         (pfd->dwFlags & PFD_DRAW_TO_WINDOW) && !(pfd->dwFlags & PFD_DOUBLEBUFFER))
         pfd->dwFlags |= BITMAP_FLAGS;
@@ -724,9 +724,9 @@ BOOL WINAPI wglSetPixelFormat(HDC hdc, int fmt, const PIXELFORMATDESCRIPTOR *pfd
     if (!is_memdc(hdc)) return r_SetPixelFormat(hdc, fmt, pfd);
     if (fmt <= 0) return FALSE;
     if (!(md = find_memdc(hdc, TRUE))) return FALSE;
-    if (md->fmt > 0 && md->fmt != fmt) return FALSE;   /* wie unter Windows: nur einmal */
+    if (md->fmt > 0 && md->fmt != fmt) return FALSE;   /* as on Windows: only once */
     md->fmt = fmt;
-    TRACE("SetPixelFormat(Speicher-DC %p, %d)\n", hdc, fmt);
+    TRACE("SetPixelFormat(memory DC %p, %d)\n", hdc, fmt);
     return TRUE;
 }
 
@@ -739,12 +739,12 @@ static HGLRC create_on_memdc(HDC hdc, HGLRC share, const int *attribs)
     if (attribs && r_CreateContextAttribsARB)
     {
         rc = r_CreateContextAttribsARB(md->wdc, share, attribs);
-        if (share) TRACE("CreateContextAttribsARB(Speicher-DC %p, Share %p) → %p\n", hdc, share, rc);
+        if (share) TRACE("CreateContextAttribsARB(memory DC %p, share %p) -> %p\n", hdc, share, rc);
     }
     else
         rc = r_CreateContext(md->wdc);
     if (rc) add_ctx(rc, md);
-    TRACE("Kontext %p auf Speicher-DC %p (Hilfsfenster %p)\n", rc, hdc, md->wnd);
+    TRACE("Context %p on memory DC %p (helper window %p)\n", rc, hdc, md->wnd);
     return rc;
 }
 
@@ -753,7 +753,7 @@ HGLRC WINAPI wglCreateContext(HDC hdc)
     if (!is_memdc(hdc))
     {
         HGLRC rc = r_CreateContext(hdc);
-        if (!rc) TRACE("wglCreateContext(Fenster-DC %p, Format %d) fehlgeschlagen\n", hdc, r_GetPixelFormat(hdc));
+        if (!rc) TRACE("wglCreateContext(window DC %p, format %d) failed\n", hdc, r_GetPixelFormat(hdc));
         return rc;
     }
     return create_on_memdc(hdc, NULL, NULL);
@@ -764,19 +764,19 @@ static HGLRC WINAPI my_CreateContextAttribsARB(HDC hdc, HGLRC share, const int *
     if (!is_memdc(hdc))
     {
         HGLRC rc = r_CreateContextAttribsARB(hdc, share, attribs);
-        if (!rc || share) TRACE("CreateContextAttribsARB(Fenster-DC %p, Share %p) → %p\n", hdc, share, rc);
+        if (!rc || share) TRACE("CreateContextAttribsARB(window DC %p, share %p) -> %p\n", hdc, share, rc);
         return rc;
     }
     return create_on_memdc(hdc, share, attribs);
 }
 
-/* Spur (a), HUD-Bedingung: view.dvx 0x19b64 holt den HUD-Controller nur bei Visual!JGetBufferRegionLevel(Merkmale) > 1.
- * MEMDC_GL_HUD_BRL=log  ersetzt die Funktion durch eine gleichwertige Nachbildung, die Argument, Ergebnis und
- *                       Aufrufer protokolliert (Visual 0x44c680: Stufe 2 bei Bit 16 und ENABLE_BUFFER_REGIONS,
- *                       sonst 1+Bit 10 bei (f & 0x10010000) == 0x10000, sonst 0).
- * MEMDC_GL_HUD_BRL=force wie log, liefert aber für den Aufruf aus view.dvx (Rücksprung RVA 0x19b6a) mindestens 2. */
-static int hud_brl_modus;   /* 0 aus, 1 log, 2 force */
-static volatile DWORD brl_renderer_merkmale;   /* zuletzt von render.dll an JGetBufferRegionLevel übergeben (mit Bit 16) */
+/* Trace (a), HUD condition: view.dvx 0x19b64 fetches the HUD controller only when Visual!JGetBufferRegionLevel(features) > 1.
+ * MEMDC_GL_HUD_BRL=log   replaces the function with an equivalent implementation that logs argument, result, and
+ *                        caller (Visual 0x44c680: level 2 if bit 16 and ENABLE_BUFFER_REGIONS,
+ *                        else 1+bit 10 if (f & 0x10010000) == 0x10000, else 0).
+ * MEMDC_GL_HUD_BRL=force like log, but returns at least 2 for calls from view.dvx (return RVA 0x19b6a). */
+static int hud_brl_modus;   /* 0 off, 1 log, 2 force */
+static volatile DWORD brl_renderer_merkmale;   /* last passed by render.dll to JGetBufferRegionLevel (with bit 16) */
 static DWORD (*r_JGetDebugBOOL)(const char *, int);
 
 static int WINAPI ersatz_JGetBufferRegionLevel(DWORD f)
@@ -801,9 +801,9 @@ static int WINAPI ersatz_JGetBufferRegionLevel(DWORD f)
     aus_view = !_stricmp(name, "view.dvx") && rva == 0x19b6a;
     if (!_stricmp(name, "render.dll") && (f & 0x10000)) brl_renderer_merkmale = f;
     if (aus_view || ++n <= 40 || n % 500 == 0)
-        if (debug) fprintf(stderr, "memdc_gl: [%lu] JGetBufferRegionLevel(%#lx) = %d, Aufrufer %s+%#lx%s\n",
+        if (debug) fprintf(stderr, "memdc_gl: [%lu] JGetBufferRegionLevel(%#lx) = %d, caller %s+%#lx%s\n",
                 (unsigned long)GetTickCount(), (unsigned long)f, stufe, name, (unsigned long)rva,
-                aus_view ? (hud_brl_modus == 2 && stufe < 2 ? " → HUD-Bedingung, erzwungen 2" : " → HUD-Bedingung") : "");
+                aus_view ? (hud_brl_modus == 2 && stufe < 2 ? " -> HUD condition, forced 2" : " -> HUD condition") : "");
     if (aus_view && hud_brl_modus == 2 && stufe < 2) stufe = 2;
     return stufe;
 }
@@ -819,12 +819,12 @@ static void hud_hooks_einrichten(void)
     e = getenv("MEMDC_GL_HUD_BRL");
     if (!e || !*e || *e == '0') { erledigt = 1; return; }
     visual = GetModuleHandleA("Visual.dll");
-    if (!visual) return;   /* später erneut versuchen */
+    if (!visual) return;   /* retry later */
     erledigt = 1;
     hud_brl_modus = !strcmp(e, "force") ? 2 : 1;
     r_JGetDebugBOOL = (void *)GetProcAddress(visual, "?JGetDebugBOOL@@YAKPEBDH@Z");
     ziel = (unsigned char *)GetProcAddress(visual, "?JGetBufferRegionLevel@@YAHK@Z");
-    if (!ziel) { if (debug) fprintf(stderr, "memdc_gl: JGetBufferRegionLevel nicht gefunden\n"); return; }
+    if (!ziel) { if (debug) fprintf(stderr, "memdc_gl: JGetBufferRegionLevel not found\n"); return; }
     code[0] = 0x48; code[1] = 0xB8;                     /* mov rax, imm64 */
     *(void **)(code + 2) = (void *)ersatz_JGetBufferRegionLevel;
     code[10] = 0xFF; code[11] = 0xE0;                   /* jmp rax */
@@ -832,15 +832,15 @@ static void hud_hooks_einrichten(void)
     memcpy(ziel, code, sizeof(code));
     VirtualProtect(ziel, sizeof(code), alt, &alt);
     FlushInstructionCache(GetCurrentProcess(), ziel, sizeof(code));
-    if (debug) fprintf(stderr, "memdc_gl: HUD-Bedingung: Visual!JGetBufferRegionLevel %p ersetzt (Modus %s)\n", ziel,
+    if (debug) fprintf(stderr, "memdc_gl: HUD condition: Visual!JGetBufferRegionLevel %p replaced (mode %s)\n", ziel,
             hud_brl_modus == 2 ? "force" : "log");
 }
 
 
-/* Spur (a), Fall 3: JView-Felder protokollieren. view.dvx JView-vtable (RVA 0x5ee18) Slot 16 (+0x80) = 0x19740 ist die
- * Funktion mit der HUD-Abfrage (0x19b0b). MEMDC_GL_HUD_VIEW=1 ersetzt den vtable-Eintrag durch einen Stub, der vor dem
- * Original die Felder liest: +0x90 (Ansicht), +0x1d8, +0x4d8, +0x498 (HRESULT), +0x4d0 (Controller), +0x48c
- * (Merkmale), +0x490 (Attach-Cookie), +0x630 (Show) sowie die Ansichtsart aus (+0x90)->vtable+0x48. */
+/* Trace (a), case 3: log JView fields. view.dvx JView vtable (RVA 0x5ee18) slot 16 (+0x80) = 0x19740 is the
+ * function with the HUD check (0x19b0b). MEMDC_GL_HUD_VIEW=1 replaces the vtable entry with a stub that reads
+ * the fields before the original: +0x90 (view), +0x1d8, +0x4d8, +0x498 (HRESULT), +0x4d0 (controller), +0x48c
+ * (features), +0x490 (attach cookie), +0x630 (Show), plus the view type from (+0x90)->vtable+0x48. */
 void *jview_orig_80;
 void jview_80_stub(void);
 __asm__(".globl jview_80_stub\n"
@@ -854,27 +854,27 @@ __asm__(".globl jview_80_stub\n"
 
 static int jview_fix;
 static char *view_basis;   /* view.dvx */
-typedef void *(*fn_b7e0)(void *, int);   /* view.dvx 0xb7e0: Ansichten-Tabelle; 0 = suchen, 1 = eintragen, -1 = austragen */
+typedef void *(*fn_b7e0)(void *, int);   /* view.dvx 0xb7e0: views table; 0 = lookup, 1 = register, -1 = unregister */
 
 void jview_felder_protokoll(char *jv)
 {
     static char zuletzt[160];
     static unsigned n, fix_meldungen;
     char zeile[160];
-    void *eingetragen = ((fn_b7e0)(view_basis + 0xb7e0))(jv, 0);   /* gleicher Aufruf wie view 0x1982c */
+    void *eingetragen = ((fn_b7e0)(view_basis + 0xb7e0))(jv, 0);   /* same call as view 0x1982c */
     if (!eingetragen && jview_fix)
     {
-        /* Eintragung wie im JView-Konstruktor (view 0xfb5b: 0xb7e0(this, 1)); ging dort wegen der Wine-LockCount-
-         * Abfrage (siehe jview_hook_einrichten) ins Leere. */
+        /* Register as in the JView constructor (view 0xfb5b: 0xb7e0(this, 1)); failed there due to the
+         * Wine LockCount check (see jview_hook_einrichten). */
         void *r = ((fn_b7e0)(view_basis + 0xb7e0))(jv, 1);
         void *neu = ((fn_b7e0)(view_basis + 0xb7e0))(jv, 0);
-        if (debug) fprintf(stderr, "memdc_gl: [%lu] fix: JView %p nachgetragen (eintragen → %p, suchen → %p)\n",
+        if (debug) fprintf(stderr, "memdc_gl: [%lu] fix: JView %p registered retroactively (insert -> %p, lookup -> %p)\n",
                 (unsigned long)GetTickCount(), jv, r, neu);
         eingetragen = neu;
     }
     if (jview_fix && *(void **)(jv + 0x90) && !*(unsigned *)(jv + 0x48c))
     {
-        /* wie view 0x198f8–0x19915: (+0xe8)->vtable+0x30(&+0x48c) = JCoreView::IJRenderSetupImp::GetSupportedFeatures */
+        /* as in view 0x198f8–0x19915: (+0xe8)->vtable+0x30(&+0x48c) = JCoreView::IJRenderSetupImp::GetSupportedFeatures */
         void **setup = *(void ***)(jv + 0xe8);
         long hr = -1;
         unsigned wert = 0;
@@ -884,7 +884,7 @@ void jview_felder_protokoll(char *jv)
             hr = ((fn30)((void **)*setup)[0x30 / 8])(setup, &wert);
         }
         if (++fix_meldungen <= 10)
-            if (debug) fprintf(stderr, "memdc_gl: [%lu] fix: GetSupportedFeatures(+e8=%p) → hr %#lx, Merkmale %#x; render.dll meldet %#lx\n",
+            if (debug) fprintf(stderr, "memdc_gl: [%lu] fix: GetSupportedFeatures(+e8=%p) -> hr %#lx, features %#x; render.dll reports %#lx\n",
                     (unsigned long)GetTickCount(), (void *)setup, (unsigned long)hr, wert,
                     (unsigned long)brl_renderer_merkmale);
         if (hr >= 0 && wert) *(unsigned *)(jv + 0x48c) = wert;
@@ -892,7 +892,7 @@ void jview_felder_protokoll(char *jv)
         {
             *(unsigned *)(jv + 0x48c) = brl_renderer_merkmale;
             if (fix_meldungen <= 10)
-                if (debug) fprintf(stderr, "memdc_gl: fix: JView %p +0x48c ← %#lx (Merkmale des Renderers)\n", jv,
+                if (debug) fprintf(stderr, "memdc_gl: fix: JView %p +0x48c <- %#lx (renderer features)\n", jv,
                         (unsigned long)brl_renderer_merkmale);
         }
     }
@@ -901,14 +901,14 @@ void jview_felder_protokoll(char *jv)
     if (!debug) return;
     if (ansicht)
     {
-        /* wie view 0x19929–0x19956: (+0x90)->vtable+0x48(&art, &unk) */
+        /* as in view 0x19929–0x19956: (+0x90)->vtable+0x48(&art, &unk) */
         void *unk = NULL;
         typedef long (*fn48)(void *, long *, void **);
         long hr = ((fn48)((void **)*ansicht)[0x48 / 8])(ansicht, &art, &unk);
         if (unk) ((unsigned long (*)(void *))((void **)*(void **)unk)[2])(unk);
         if (hr < 0) art = -2;
     }
-    snprintf(zeile, sizeof(zeile), "b7e0=%p +90=%p art=%ld +1d8=%u +4d8=%u +498=%#x +4d0=%p +48c=%#x +490=%p show=%u",
+    snprintf(zeile, sizeof(zeile), "b7e0=%p +90=%p type=%ld +1d8=%u +4d8=%u +498=%#x +4d0=%p +48c=%#x +490=%p show=%u",
              eingetragen, (void *)ansicht, art, *(unsigned *)(jv + 0x1d8), *(unsigned *)(jv + 0x4d8), *(unsigned *)(jv + 0x498),
              *(void **)(jv + 0x4d0), *(unsigned *)(jv + 0x48c), *(void **)(jv + 0x490), *(unsigned *)(jv + 0x630));
     n++;
@@ -930,16 +930,16 @@ static void jview_hook_einrichten(void)
     e = getenv("MEMDC_GL_HUD_VIEW");
     if (!e || !*e || *e == '0') { erledigt = 1; return; }
     view = GetModuleHandleA("view.dvx");
-    if (!view) return;   /* view.dvx wird erst mit dem Dokument geladen; beim nächsten wglMakeCurrent erneut */
+    if (!view) return;   /* view.dvx is only loaded with the document; retry on next wglMakeCurrent */
     erledigt = 1;
     view_basis = (char *)view;
     jview_fix = !strcmp(e, "fix");
     if (jview_fix)
     {
-        /* Ursache: view.dvx prüft nach EnterCriticalSection(&lock+8) das Feld lock+0x10 = CRITICAL_SECTION.LockCount
-         * auf ≠ 0 (0xb50c, 0xb84c). Windows ab Vista: gehaltene Sperre → LockCount = -2 (≠ 0). Wine (NT4-Semantik):
-         * gehaltene Sperre → LockCount = 0 → 0xb7e0 liefert immer NULL, JView wird nie eingetragen/gefunden.
-         * Änderung: den bedingten Sprung (je, 6 Byte) an beiden Stellen durch NOPs ersetzen = Windows-Verhalten. */
+        /* Cause: after EnterCriticalSection(&lock+8), view.dvx checks lock+0x10 = CRITICAL_SECTION.LockCount
+         * != 0 (0xb50c, 0xb84c). Windows since Vista: held lock -> LockCount = -2 (!= 0). Wine (NT4 semantics):
+         * held lock -> LockCount = 0 -> 0xb7e0 always returns NULL, JView is never registered/found.
+         * Fix: replace the conditional jump (je, 6 bytes) at both sites with NOPs = Windows behavior. */
         static const unsigned stellen[2] = { 0xb510, 0xb850 };
         static const unsigned char erwartet[2][6] = { { 0x0f, 0x84, 0x3b, 0x01, 0x00, 0x00 },
                                                       { 0x0f, 0x84, 0x3b, 0x01, 0x00, 0x00 } };
@@ -950,38 +950,38 @@ static void jview_hook_einrichten(void)
             DWORD alt2;
             if (memcmp(ziel - 4, "\x83\x78\x10\x00", 4) || memcmp(ziel, erwartet[k], 6))
             {
-                if (debug) fprintf(stderr, "memdc_gl: fix: view.dvx+%#x passt nicht, nicht geändert\n", stellen[k]);
+                if (debug) fprintf(stderr, "memdc_gl: fix: view.dvx+%#x does not match, left unchanged\n", stellen[k]);
                 continue;
             }
             if (!VirtualProtect(ziel, 6, PAGE_EXECUTE_READWRITE, &alt2)) continue;
-            memcpy(ziel, "\x66\x0f\x1f\x44\x00\x00", 6);   /* 6-Byte-NOP */
+            memcpy(ziel, "\x66\x0f\x1f\x44\x00\x00", 6);   /* 6-byte NOP */
             VirtualProtect(ziel, 6, alt2, &alt2);
             FlushInstructionCache(GetCurrentProcess(), ziel, 6);
-            if (debug) fprintf(stderr, "memdc_gl: fix: view.dvx+%#x LockCount-Abfrage entfernt\n", stellen[k]);
+            if (debug) fprintf(stderr, "memdc_gl: fix: view.dvx+%#x LockCount check removed\n", stellen[k]);
         }
     }
     slot = (void **)((char *)view + 0x5ee18 + 0x80);
     if ((char *)*slot != (char *)view + 0x19740)
     {
-        if (debug) fprintf(stderr, "memdc_gl: JView-vtable passt nicht (%p), kein Eingriff\n", *slot);
+        if (debug) fprintf(stderr, "memdc_gl: JView vtable does not match (%p), no hook installed\n", *slot);
         return;
     }
     jview_orig_80 = *slot;
     if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &alt)) return;
     *slot = (void *)jview_80_stub;
     VirtualProtect(slot, sizeof(void *), alt, &alt);
-    if (debug) fprintf(stderr, "memdc_gl: JView vfunc+0x80 (view.dvx+0x19740) wird protokolliert%s\n",
-            jview_fix ? ", +0x48c wird bei 0 nachgeladen (fix)" : "");
+    if (debug) fprintf(stderr, "memdc_gl: JView vfunc+0x80 (view.dvx+0x19740) logging enabled%s\n",
+            jview_fix ? ", +0x48c will be backfilled when 0 (fix)" : "");
 }
 
-/* „Skizze schließen“ (MEMDC_GL_OLEMENU=fix, siehe docs/skizze-schliessen.md): Die Skizzen-/Profilumgebung ist ein
- * in-place aktives OLE-Objekt. Beim Verlassen ruft jengine IOleInPlaceFrame::SetMenu(NULL, …) zweimal (erst
- * JInPlaceObject::UIDeactivate selbst, dann über OLESITE IOleInPlaceSite::OnUIDeactivate); beide enden in
- * ole32!OleSetMenuDescriptor(NULL, hwndFrame, …). Wines Version liefert E_FAIL, wenn für den Thread kein Menü-Hook
- * (mehr) installiert ist (OLEMenu_UnInstallHooks), der zweite Aufruf scheitert also. Windows meldet hier keinen
- * Fehler. OnUIDeactivate gibt das E_FAIL weiter, HProfiles::_EndSketch bricht ab, die Umgebung bleibt aktiv.
- * Fix: jengine.dlls Importeintrag auf eine Hülle umbiegen, die beim Entfernen (hOleMenu == NULL) E_FAIL zu S_OK macht.
- * jengine ist das einzige Solid-Edge-Modul, das OleSetMenuDescriptor importiert. */
+/* "Close sketch" (MEMDC_GL_OLEMENU=fix, see docs/skizze-schliessen.md): The sketch/profile environment is an
+ * in-place active OLE object. When exiting, jengine calls IOleInPlaceFrame::SetMenu(NULL, ...) twice (first
+ * JInPlaceObject::UIDeactivate itself, then via OLESITE IOleInPlaceSite::OnUIDeactivate); both end up in
+ * ole32!OleSetMenuDescriptor(NULL, hwndFrame, ...). Wine's version returns E_FAIL if no menu hook is (still)
+ * installed for the thread (OLEMenu_UnInstallHooks), so the second call fails. Windows reports no error here.
+ * OnUIDeactivate propagates E_FAIL, HProfiles::_EndSketch aborts, and the environment remains active.
+ * Fix: redirect jengine.dll's import entry to a wrapper that turns E_FAIL into S_OK when removing (hOleMenu == NULL).
+ * jengine is the only Solid Edge module that imports OleSetMenuDescriptor. */
 typedef HRESULT (WINAPI *osmd_fn)(HANDLE, HWND, HWND, void *, void *);
 static osmd_fn osmd_orig;
 
@@ -990,7 +990,7 @@ static HRESULT WINAPI osmd_stub(HANDLE olemenu, HWND frame, HWND aktiv, void *ip
     HRESULT hr = osmd_orig(olemenu, frame, aktiv, ipframe, ipobj);
     if (!olemenu && hr == E_FAIL)
     {
-        if (debug) fprintf(stderr, "memdc_gl: OleSetMenuDescriptor(NULL, %p): E_FAIL → S_OK (kein Menü-Hook mehr)\n", frame);
+        if (debug) fprintf(stderr, "memdc_gl: OleSetMenuDescriptor(NULL, %p): E_FAIL -> S_OK (no menu hook left)\n", frame);
         hr = S_OK;
     }
     return hr;
@@ -1008,7 +1008,7 @@ static void olemenu_fix_einrichten(void)
     e = getenv("MEMDC_GL_OLEMENU");
     if (!e || !*e || *e == '0') { erledigt = 1; return; }
     b = (BYTE *)GetModuleHandleA("jengine.dll");
-    if (!b) return;   /* noch nicht geladen: beim nächsten wglMakeCurrent erneut */
+    if (!b) return;   /* not loaded yet: retry on next wglMakeCurrent */
     erledigt = 1;
     nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
     dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
@@ -1027,11 +1027,11 @@ static void olemenu_fix_einrichten(void)
             osmd_orig = (osmd_fn)iat->u1.Function;
             iat->u1.Function = (ULONG_PTR)osmd_stub;
             VirtualProtect(&iat->u1.Function, sizeof(void *), alt, &alt);
-            if (debug) fprintf(stderr, "memdc_gl: OleSetMenuDescriptor-Import von jengine.dll umgebogen (fix)\n");
+            if (debug) fprintf(stderr, "memdc_gl: redirected OleSetMenuDescriptor import of jengine.dll (fix)\n");
             return;
         }
     }
-    if (debug) fprintf(stderr, "memdc_gl: jengine.dll importiert OleSetMenuDescriptor nicht, kein Eingriff\n");
+    if (debug) fprintf(stderr, "memdc_gl: jengine.dll does not import OleSetMenuDescriptor, no hook installed\n");
 }
 
 BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
@@ -1057,7 +1057,7 @@ BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
     else
     {
         ok = r_MakeCurrent(hdc, rc);
-        if (!ok && rc) TRACE("wglMakeCurrent(%p, %p) fehlgeschlagen\n", hdc, rc);
+        if (!ok && rc) TRACE("wglMakeCurrent(%p, %p) failed\n", hdc, rc);
     }
 
     set_current_md(ok ? md : NULL);
@@ -1078,8 +1078,8 @@ BOOL WINAPI wglShareLists(HGLRC a, HGLRC b)
     if (beim_prozessende("wglShareLists")) return TRUE;
     struct ctx *ca = find_ctx(a), *cb = find_ctx(b);
     BOOL ok = r_ShareLists(a, b);
-    TRACE("wglShareLists(%p%s, %p%s) → %s\n", a, ca ? " Speicher-DC" : "", b, cb ? " Speicher-DC" : "",
-          ok ? "OK" : "FEHLGESCHLAGEN");
+    TRACE("wglShareLists(%p%s, %p%s) -> %s\n", a, ca ? " memory DC" : "", b, cb ? " memory DC" : "",
+          ok ? "OK" : "FAILED");
     return ok;
 }
 
@@ -1089,9 +1089,9 @@ HDC WINAPI wglGetCurrentDC(void)
     return md ? md->hdc : r_GetCurrentDC();
 }
 
-/* Diagnose (nur mit MEMDC_GL_DUMP_RENDERERS=<Sekunden>): ruft render.dll!g_DumpRenderers() höchstens alle N
- * Sekunden auf. Die Funktion listet alle aktiven Solid-Edge-Renderer mit ihren Merkmalen (Features=[...]) per
- * OutputDebugStringA – im Wine-Log sichtbar mit WINEDEBUG=+debugstr. Ändert kein Verhalten. */
+/* Diagnostics (only with MEMDC_GL_DUMP_RENDERERS=<seconds>): calls render.dll!g_DumpRenderers() at most every N
+ * seconds. The function lists all active Solid Edge renderers with their features (Features=[...]) via
+ * OutputDebugStringA – visible in the Wine log with WINEDEBUG=+debugstr. Does not change behavior. */
 static void renderer_dump(void)
 {
     static DWORD intervall_ms = (DWORD)-1, zuletzt;
@@ -1124,7 +1124,7 @@ BOOL WINAPI wglSwapBuffers(HDC hdc)
     renderer_dump();
     static unsigned n;
     struct memdc *md;
-    if (OFT_PROTOKOLLIEREN(n)) TRACE("SwapBuffers #%u (%s-DC %p)\n", n, is_memdc(hdc) ? "Speicher" : "Fenster", hdc);
+    if (OFT_PROTOKOLLIEREN(n)) TRACE("SwapBuffers #%u (%s DC %p)\n", n, is_memdc(hdc) ? "memory" : "window", hdc);
     if (is_memdc(hdc))
     {
         if ((md = current_md()) && md->hdc == hdc) { r_glFinish(); copy_back(md); }
@@ -1142,8 +1142,8 @@ void APIENTRY glFlush(void)
     renderer_dump();
     struct memdc *md = current_md();
     if (OFT_PROTOKOLLIEREN(n) || (debug && zeichnet_in_front()))
-        TRACE("glFlush #%u (%s, Zeichenpuffer %s%s)\n", n, md ? "Speicher-DC" : "Fenster",
-              puffer_name(zeichenpuffer_aktuell), front_schmutzig ? ", FRONT geändert" : "");
+        TRACE("glFlush #%u (%s, draw buffer %s%s)\n", n, md ? "memory DC" : "window",
+              puffer_name(zeichenpuffer_aktuell), front_schmutzig ? ", FRONT modified" : "");
     front_schmutzig = FALSE;
     r_glFlush();
     if (md) copy_back(md);
@@ -1158,17 +1158,17 @@ void APIENTRY glFinish(void)
     static unsigned n;
     struct memdc *md = current_md();
     if (OFT_PROTOKOLLIEREN(n) || (debug && zeichnet_in_front()))
-        TRACE("glFinish #%u (%s, Zeichenpuffer %s%s)\n", n, md ? "Speicher-DC" : "Fenster",
-              puffer_name(zeichenpuffer_aktuell), front_schmutzig ? ", FRONT geändert" : "");
+        TRACE("glFinish #%u (%s, draw buffer %s%s)\n", n, md ? "memory DC" : "window",
+              puffer_name(zeichenpuffer_aktuell), front_schmutzig ? ", FRONT modified" : "");
     front_schmutzig = FALSE;
     r_glFinish();
     if (md) copy_back(md);
 }
 
-/* Optional: Herstellertexte vortäuschen. Solid Edge (Visual.dll) ordnet den Treiber über den Anfang von
- * GL_VENDOR zu (NVIDIA/ATI/AMD/INTEL/VMWARE/MICROSOFT) und schaltet davon abhängig Darstellungswege
- * (Backing Store/Buffer Regions, Hervorhebung, Ansichtswürfel) frei. Mesa meldet „Collabora Ltd“ bzw.
- * „Mesa/X.org“ → unbekannt. MEMDC_GL_VENDOR / MEMDC_GL_RENDERER ersetzen die Texte (Standard: aus). */
+/* Optional: spoof vendor strings. Solid Edge (Visual.dll) classifies the driver by the prefix of
+ * GL_VENDOR (NVIDIA/ATI/AMD/INTEL/VMWARE/MICROSOFT) and enables rendering paths (backing store / buffer regions,
+ * highlights, view cube) accordingly. Mesa reports "Collabora Ltd" or "Mesa/X.org" -> unknown.
+ * MEMDC_GL_VENDOR / MEMDC_GL_RENDERER override the strings (default: off). */
 static const char *vorgetaeuscht(GLenum what)
 {
     static const char *vendor, *renderer;
@@ -1194,15 +1194,15 @@ const GLubyte *APIENTRY glGetString(GLenum what)
     {
         char key[48];
         snprintf(key, sizeof(key), "vorgetaeuscht:%#x", what);
-        if (erstes_mal(key)) TRACE("glGetString(%#x): „%s“ → vorgetäuscht „%s“\n", what, (const char *)s, ersatz);
+        if (erstes_mal(key)) TRACE("glGetString(%#x): \"%s\" -> spoofed \"%s\"\n", what, (const char *)s, ersatz);
         return (const GLubyte *)ersatz;
     }
     char key[32];
     snprintf(key, sizeof(key), "glGetString:%#x", what);
     if (erstes_mal(key))
     {
-        if (what == GL_EXTENSIONS) TRACE("glGetString(GL_EXTENSIONS) → %u Zeichen: %s\n", s ? (unsigned)strlen((const char *)s) : 0, s ? (const char *)s : "(NULL)");
-        else TRACE("glGetString(%#x) → %s\n", what, s ? (const char *)s : "(NULL)");
+        if (what == GL_EXTENSIONS) TRACE("glGetString(GL_EXTENSIONS) -> %u chars: %s\n", s ? (unsigned)strlen((const char *)s) : 0, s ? (const char *)s : "(NULL)");
+        else TRACE("glGetString(%#x) -> %s\n", what, s ? (const char *)s : "(NULL)");
     }
     if (what == GL_EXTENSIONS && s && br_bereit()) return gl_extensions_mit_ktx(s);
     return s;
@@ -1211,7 +1211,7 @@ const GLubyte *APIENTRY glGetString(GLenum what)
 HGLRC WINAPI wglCreateLayerContext(HDC hdc, int layer)
 {
     HGLRC rc = (layer == 0 && is_memdc(hdc)) ? wglCreateContext(hdc) : r_CreateLayerContext(hdc, layer);
-    TRACE("wglCreateLayerContext(%p, Ebene %d) → %p\n", hdc, layer, rc);
+    TRACE("wglCreateLayerContext(%p, layer %d) -> %p\n", hdc, layer, rc);
     return rc;
 }
 
@@ -1219,7 +1219,7 @@ BOOL WINAPI wglDescribeLayerPlane(HDC hdc, int fmt, int layer, UINT size, LAYERP
 {
     BOOL ok = r_DescribeLayerPlane(hdc, fmt, layer, size, lpd);
     static unsigned n;
-    if (OFT_PROTOKOLLIEREN(n)) TRACE("wglDescribeLayerPlane(%p, Format %d, Ebene %d) → %d\n", hdc, fmt, layer, ok);
+    if (OFT_PROTOKOLLIEREN(n)) TRACE("wglDescribeLayerPlane(%p, format %d, layer %d) -> %d\n", hdc, fmt, layer, ok);
     return ok;
 }
 
@@ -1230,28 +1230,28 @@ BOOL WINAPI wglSwapLayerBuffers(HDC hdc, UINT planes)
     if (beim_prozessende("wglSwapLayerBuffers")) return TRUE;
     if (is_memdc(hdc) && (planes & 1)) { wglSwapBuffers(hdc); ok = TRUE; }
     else ok = r_SwapLayerBuffers(hdc, planes);
-    if (OFT_PROTOKOLLIEREN(n)) TRACE("wglSwapLayerBuffers #%u (%p, Ebenen %#x) → %d\n", n, hdc, planes, ok);
+    if (OFT_PROTOKOLLIEREN(n)) TRACE("wglSwapLayerBuffers #%u (%p, planes %#x) -> %d\n", n, hdc, planes, ok);
     return ok;
 }
 
 BOOL WINAPI wglRealizeLayerPalette(HDC hdc, int layer, BOOL realize)
 {
     BOOL ok = r_RealizeLayerPalette(hdc, layer, realize);
-    TRACE("wglRealizeLayerPalette(%p, Ebene %d) → %d\n", hdc, layer, ok);
+    TRACE("wglRealizeLayerPalette(%p, layer %d) -> %d\n", hdc, layer, ok);
     return ok;
 }
 
 int WINAPI wglSetLayerPaletteEntries(HDC hdc, int layer, int start, int count, const COLORREF *cr)
 {
     int r = r_SetLayerPaletteEntries(hdc, layer, start, count, cr);
-    TRACE("wglSetLayerPaletteEntries(%p, Ebene %d, %d Einträge) → %d\n", hdc, layer, count, r);
+    TRACE("wglSetLayerPaletteEntries(%p, layer %d, %d entries) -> %d\n", hdc, layer, count, r);
     return r;
 }
 
 int WINAPI wglGetLayerPaletteEntries(HDC hdc, int layer, int start, int count, COLORREF *cr)
 {
     int r = r_GetLayerPaletteEntries(hdc, layer, start, count, cr);
-    TRACE("wglGetLayerPaletteEntries(%p, Ebene %d) → %d\n", hdc, layer, r);
+    TRACE("wglGetLayerPaletteEntries(%p, layer %d) -> %d\n", hdc, layer, r);
     return r;
 }
 
@@ -1259,7 +1259,7 @@ PROC WINAPI wglGetProcAddress(LPCSTR name)
 {
     PROC p = r_GetProcAddress(name);
     if (!name) return p;
-    if (erstes_mal(name)) TRACE("wglGetProcAddress(%s) → %s\n", name, p ? "vorhanden" : "NULL");
+    if (erstes_mal(name)) TRACE("wglGetProcAddress(%s) -> %s\n", name, p ? "present" : "NULL");
     {
         PROC eigen = bufregion_proc(name, p);
         if (eigen) return eigen;
@@ -1279,7 +1279,7 @@ PROC WINAPI wglGetProcAddress(LPCSTR name)
     return p;
 }
 
-/* ---- Laden ---- */
+/* ---- Loading ---- */
 static BOOL load_real(HMODULE self)
 {
     WCHAR path[MAX_PATH], *slash;
@@ -1340,11 +1340,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(inst);
         if (!load_real(inst))
         {
-            fprintf(stderr, "memdc_gl: mesaogl32.dll fehlt oder ist unvollständig\n");
+            fprintf(stderr, "memdc_gl: mesaogl32.dll missing or incomplete\n");
             return FALSE;
         }
         prozessende_vorbereiten();
-        TRACE("geladen, Mesa-opengl32 als mesaogl32.dll\n");
+        TRACE("loaded, Mesa opengl32 as mesaogl32.dll\n");
     }
     return TRUE;
 }

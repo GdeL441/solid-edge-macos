@@ -1,12 +1,12 @@
-// Wartefenster für den Start von Solid Edge:
-//   osascript -l JavaScript warten.js <pid> <titel> <status-datei> <log-datei> [<wahl-datei>]
-// Zeigt die Schritte des Starters (Zeilen aus der Status-Datei) und die letzten Zeilen der laufenden Ausgabe
-// (start.log), damit man sieht, dass noch etwas passiert. Sobald der Prozess <pid> (nach dem exec des Starters:
-// Edge.exe) seinen Startbildschirm zeigt, holt es Solid Edge nach vorn und legt sich dahinter; es schließt sich, wenn
-// das Hauptfenster erscheint, der Prozess endet, man es schließt oder nach 15 Minuten.
-// Mit <wahl-datei> (erster Start, Modus noch offen) fragt das Fenster zuerst per Dialog „Installiert“/„Portabel“ und
-// schreibt die Antwort (installiert, portabel oder abbrechen) in diese Datei; der Starter wartet darauf. Die Dateien
-// liegen dann in einem Zwischenordner, den das Fenster am Ende wegräumt.
+// Wait window for Solid Edge startup:
+//   osascript -l JavaScript warten.js <pid> <title> <status-file> <log-file> [<choice-file>]
+// Displays the launcher's steps (lines from the status file) and the last lines of the live output
+// (start.log) so the user can see progress. As soon as process <pid> (after the launcher's exec:
+// Edge.exe) shows its splash screen, it brings Solid Edge to the front and places itself behind it; it closes when
+// the main window appears, the process exits, the user closes it, or after 15 minutes.
+// With <choice-file> (first launch, mode not yet chosen), the window first prompts via dialog "Installed"/"Portable"
+// and writes the answer (installiert, portabel, or abbrechen) to that file; the launcher waits for it. The files
+// are then in a temporary folder, which the window cleans up at the end.
 ObjC.import('Cocoa');
 ObjC.import('CoreGraphics');
 
@@ -18,31 +18,31 @@ const B = 560, H = 360;
 
 function run(argv) {
   const pid = parseInt(argv[0], 10);
-  const titel = argv[1] || 'Solid Edge startet …';
+  const titel = argv[1] || 'Starting Solid Edge …';
   const statusDatei = argv[2] || '';
   const logDatei = argv[3] || '';
   const wahlDatei = argv[4] || '';
 
   const app = $.NSApplication.sharedApplication;
-  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);   // kein eigenes Dock-Symbol
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);   // no separate Dock icon
 
   const f = fensterBauen(titel);
   if (wahlDatei) {
-    // Wahl als normaler macOS-Dialog (StandardAdditions): zuverlässig anklickbar. Kein Standardknopf – keine der beiden
-    // Varianten wird hervorgehoben; Esc = Abbrechen.
-    // Das Wartefenster steht dahinter und zeigt solange „Warte auf deine Auswahl“.
-    f.schritte.stringValue = lesen(statusDatei, 1) + '\n⏳  Warte auf deine Auswahl: Installiert oder Portabel';
+    // Choice as a standard macOS dialog (StandardAdditions): reliably clickable. No default button – neither
+    // option is highlighted; Esc = Cancel.
+    // The wait window stays behind it and shows "Waiting for your choice" in the meantime.
+    f.schritte.stringValue = lesen(statusDatei, 1) + '\n⏳  Waiting for your choice: Installed or Portable';
     vornZeigen(f.win);
     let antwort = 'abbrechen';
     try {
       SA.activate();
       const r = SA.displayDialog(WAHL_TEXT, {
-        withTitle: 'Solid Edge 2026 – Einrichtung',
-        buttons: ['Abbrechen', 'Portabel', 'Installiert'],
-        cancelButton: 'Abbrechen', withIcon: 'note'
+        withTitle: 'Solid Edge 2026 – Setup',
+        buttons: ['Cancel', 'Portable', 'Installed'],
+        cancelButton: 'Cancel', withIcon: 'note'
       });
-      antwort = r.buttonReturned === 'Portabel' ? 'portabel' : 'installiert';
-    } catch (e) { antwort = 'abbrechen'; }   // Abbrechen/Esc wirft einen Fehler
+      antwort = r.buttonReturned === 'Portable' ? 'portabel' : 'installiert';
+    } catch (e) { antwort = 'abbrechen'; }   // Cancel/Esc throws an error
     $(antwort).writeToFileAtomicallyEncodingError(wahlDatei, true, $.NSUTF8StringEncoding, null);
     if (antwort === 'abbrechen') { f.win.close; aufraeumen(statusDatei, logDatei, wahlDatei); return; }
     vornZeigen(f.win);
@@ -53,11 +53,11 @@ function run(argv) {
   const start = Date.now();
   const ende = start + 15 * 60 * 1000;
   let letzteAusgabe = '';
-  let startbild = 0;   // Fensternummer von Solid Edges Startbildschirm
+  let startbild = 0;   // window number of Solid Edge's splash screen
   while (Date.now() < ende) {
     ereignisse(app, 0.5);
     const s = Math.round((Date.now() - start) / 1000);
-    f.zeit.stringValue = 'läuft seit ' + (s >= 60 ? Math.floor(s / 60) + ' min ' : '') + (s % 60) + ' s';
+    f.zeit.stringValue = 'running for ' + (s >= 60 ? Math.floor(s / 60) + ' min ' : '') + (s % 60) + ' s';
     f.schritte.stringValue = lesen(statusDatei, 1);
     const ausgabe = lesen(logDatei, 12);
     if (ausgabe !== letzteAusgabe) {
@@ -66,11 +66,11 @@ function run(argv) {
       letzteAusgabe = ausgabe;
     }
     if (!prozessLebt(pid)) break;
-    if (!f.win.isVisible && !f.win.isMiniaturized) break;   // vom Benutzer geschlossen
-    // Erstes großes Fenster = Startbildschirm. Wine zeigt es erst einige Sekunden leer (unsichtbar) an und holt
-    // Solid Edge nicht selbst nach vorn. Das Wartefenster (solange es die aktive App ist) übergibt deshalb den
-    // Vordergrund an Solid Edge und legt sich mittig direkt hinter den Startbildschirm: Solange der leer ist, sieht man
-    // das Wartefenster, danach deckt er es zu. Schließen, wenn das Hauptfenster erscheint oder der Startbildschirm geht.
+    if (!f.win.isVisible && !f.win.isMiniaturized) break;   // closed by user
+    // First large window = splash screen. Wine initially shows it empty (invisible) for a few seconds and does not
+    // bring Solid Edge to the front itself. The wait window (while it is the active app) therefore hands focus
+    // to Solid Edge and places itself centered directly behind the splash screen: while the splash is empty, the wait
+    // window remains visible; once rendered, the splash covers it. Close when the main window appears or splash closes.
     const fenster = grosseFenster(pid);
     const nummern = fenster.map(w => w.nummer);
     if (!startbild && fenster.length) {
@@ -82,23 +82,23 @@ function run(argv) {
       nachVorn(pid);
       f.win.orderWindowRelativeTo($.NSWindowBelow, startbild);
     } else if (startbild && (nummern.some(n => n !== startbild) || nummern.indexOf(startbild) < 0)) {
-      break;   // Solid Edge nicht noch einmal nach vorn holen – wer inzwischen woanders arbeitet, wird nicht gestört
+      break;   // do not bring Solid Edge to the front again – avoid interrupting users working elsewhere
     }
   }
   f.win.close;
   if (wahlDatei) aufraeumen(statusDatei, logDatei, wahlDatei);
 }
 
-// Fenster mit Kopfzeile, Schritten und laufender Ausgabe.
+// Window with header, steps, and live output.
 function fensterBauen(titel) {
-  // Normales Fenster mit Schließen-/Minimieren-Knopf (kein „immer obenauf“) – man kann es jederzeit wegklicken.
+  // Normal window with close/minimize buttons (not "always on top") – can be dismissed at any time.
   const win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, B, H),
     $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskClosable | $.NSWindowStyleMaskMiniaturizable,
     $.NSBackingStoreBuffered, false);
   win.title = 'Solid Edge 2026';
   win.releasedWhenClosed = false;
   win.center;
-  // Fortschritt in eigener Ebene, damit die Wahl sie vorher verdecken kann.
+  // Progress in its own view so the choice dialog can cover it beforehand.
   const v = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, B, H));
   win.contentView.addSubview(v);
 
@@ -118,13 +118,13 @@ function fensterBauen(titel) {
   zeit.textColor = $.NSColor.secondaryLabelColor;
   v.addSubview(zeit);
 
-  // Schritte (aus der Status-Datei: eine Zeile je Schritt, „✓ …“ = erledigt, „⏳ …“ = läuft)
+  // Steps (from the status file: one line per step, "✓ ..." = done, "⏳ ..." = running)
   const schritte = $.NSTextField.wrappingLabelWithString('');
   schritte.frame = $.NSMakeRect(24, 168, B - 48, 104);
   schritte.font = $.NSFont.systemFontOfSize(12.5);
   v.addSubview(schritte);
 
-  // Laufende Ausgabe (die letzten Zeilen aus start.log), wie im Terminal
+  // Live output (the last lines from start.log), like in Terminal
   const scroll = $.NSScrollView.alloc.initWithFrame($.NSMakeRect(20, 20, B - 40, 138));
   scroll.hasVerticalScroller = true;
   scroll.borderType = $.NSBezelBorder;
@@ -140,15 +140,15 @@ function fensterBauen(titel) {
 }
 
 const WAHL_TEXT =
-  'Wie soll Solid Edge eingerichtet werden?\n\n' +
-  'INSTALLIERT\nWine kommt in die App, die Windows-Umgebung mit deinen Solid-Edge-Einstellungen nach ' +
-  '~/Library/Application Support/SolidEdge2026. Ein Update der App behält die Einstellungen. ' +
-  'Zum Entfernen liegt „Solid Edge deinstallieren“ neben der App.\n\n' +
-  'PORTABEL\nAlles kommt in die App, außerhalb bleibt nichts – App löschen = alles weg. ' +
-  'Ein Update der App setzt die Solid-Edge-Einstellungen zurück. Die Zeichnungen in den Mac-Ordnern bleiben. ' +
-  'Nach dem Kopieren auf einen anderen Mac dauert der erste Start lange (macOS prüft dann die ganzen 13 GB).';
+  'How would you like to set up Solid Edge?\n\n' +
+  'INSTALLED\nWine is placed inside the app, and the Windows environment with your Solid Edge settings goes into ' +
+  '~/Library/Application Support/SolidEdge2026. Updating the app preserves your settings. ' +
+  'An uninstaller ("Solid Edge deinstallieren") is placed next to the app.\n\n' +
+  'PORTABLE\nEverything lives inside the app, leaving nothing outside – deleting the app removes everything. ' +
+  'Updating the app resets Solid Edge settings. Your drawings in Mac folders are kept. ' +
+  'After copying to another Mac, the first launch takes a long time (macOS verifies all 13 GB).';
 
-// Ereignisse (Klicks, Tasten) abarbeiten, bis zu <sek> Sekunden warten.
+// Process events (clicks, keystrokes), waiting up to <sek> seconds.
 function ereignisse(app, sek) {
   const bis = $.NSDate.dateWithTimeIntervalSinceNow(sek);
   for (;;) {
@@ -158,14 +158,14 @@ function ereignisse(app, sek) {
   }
 }
 
-// Zwischenordner der Wahl wegräumen (nur die drei Dateien bzw. Verweise, dann den leeren Ordner).
+// Clean up the choice temporary folder (only the three files/symlinks, then the empty folder).
 function aufraeumen(status, log, wahl) {
   try {
     SA.doShellScript('rm -f ' + [status, log, wahl].map(quoted).join(' ') + '; rmdir ' + quoted(wahl.replace(/\/[^/]*$/, '')));
   } catch (e) {}
 }
 
-// Letzte n Zeilen einer Datei (status: alle Zeilen); Steuerzeichen und leere Zeilen weg.
+// Last n lines of a file (status: all lines); strip control characters and blank lines.
 function lesen(pfad, n) {
   if (!pfad) return '';
   try {
@@ -180,7 +180,7 @@ function prozessLebt(pid) {
   try { SA.doShellScript('kill -0 ' + pid); return true; } catch (e) { return false; }
 }
 
-// Solid Edge (Prozess <pid>) zur aktiven App machen (klappt nur, solange das Wartefenster selbst aktiv ist).
+// Make Solid Edge (process <pid>) the active app (only works while the wait window itself is active).
 function nachVorn(pid) {
   try {
     const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
@@ -188,14 +188,14 @@ function nachVorn(pid) {
   } catch (e) {}
 }
 
-// Wartefenster zeigen und die eigene App aktivieren. Nur die aktive App darf (seit macOS 14) eine andere – hier
-// Solid Edge – nach vorn holen; außerdem ist das Fenster so sichtbar, ohne „immer obenauf“ zu sein.
+// Show wait window and activate our own app. Since macOS 14, only the active app may bring another app – here
+// Solid Edge – to the front; this also keeps the window visible without making it "always on top".
 function vornZeigen(win) {
   try { SA.activate(); } catch (e) {}
   win.makeKeyAndOrderFront(null);
 }
 
-// Sichtbare, große Fenster (≥ 300×150, normale Ebene) des Prozesses <pid>: [{nummer, rahmen}].
+// Visible, large windows (>= 300x150, normal layer) of process <pid>: [{nummer, rahmen}].
 function grosseFenster(pid) {
   const ref = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, $.kCGNullWindowID);
   const liste = ObjC.deepUnwrap(ObjC.castRefToObject(ref)) || [];

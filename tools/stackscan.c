@@ -1,5 +1,5 @@
-/* stackscan.exe <pid> [tid…]  – Register + heuristische Aufrufkette (Rücksprungadressen auf dem Stack) fremder Threads.
- * Ohne tid: alle Threads des Prozesses. Rücksprungadressen werden als Modul+RVA (+ nächster Export) ausgegeben. */
+/* stackscan.exe <pid> [tid…]  – registers + heuristic call stack (return addresses on the stack) of foreign threads.
+ * Without tid: all threads of the process. Return addresses are printed as module+RVA (+ nearest export). */
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -58,11 +58,11 @@ static BOOL is_code(ULONG64 a)
     int i; for (i = 0; i < nmods; i++) if (a >= (ULONG64)mods[i].base + 0x1000 && a < (ULONG64)mods[i].base + mods[i].size) {
         BYTE b[8]; if (!rd((void *)(a - 7), b, 7)) return FALSE;
         if (b[2] == 0xE8) return TRUE;                       /* call rel32 */
-        if (b[5] == 0xFF && (b[6] & 0x38) == 0x10) return TRUE;   /* call r/m, 2 Byte */
-        if (b[4] == 0xFF && (b[5] & 0x38) == 0x10) return TRUE;   /* 3 Byte */
-        if (b[1] == 0xFF && (b[2] & 0x38) == 0x10) return TRUE;   /* 6 Byte (rip-rel) */
-        if (b[0] == 0xFF && (b[1] & 0x38) == 0x10) return TRUE;   /* 7 Byte */
-        if (b[3] == 0xFF && (b[4] & 0x38) == 0x10) return TRUE;   /* 4 Byte (sib+disp8) */
+        if (b[5] == 0xFF && (b[6] & 0x38) == 0x10) return TRUE;   /* call r/m, 2 bytes */
+        if (b[4] == 0xFF && (b[5] & 0x38) == 0x10) return TRUE;   /* 3 bytes */
+        if (b[1] == 0xFF && (b[2] & 0x38) == 0x10) return TRUE;   /* 6 bytes (rip-rel) */
+        if (b[0] == 0xFF && (b[1] & 0x38) == 0x10) return TRUE;   /* 7 bytes */
+        if (b[3] == 0xFF && (b[4] & 0x38) == 0x10) return TRUE;   /* 4 bytes (sib+disp8) */
         return FALSE;
     }
     return FALSE;
@@ -99,7 +99,7 @@ int main(int argc, char **argv)
     DWORD pid = strtoul(argv[1], 0, 0); int i;
     proc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     if (!proc) { printf("OpenProcess %lu\n", GetLastError()); return 1; }
-    load_mods(); printf("%d Module\n", nmods);
+    load_mods(); printf("%d modules\n", nmods);
     if (argc > 2) for (i = 2; i < argc; i++) dump(strtoul(argv[i], 0, 16));
     else {
         HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); THREADENTRY32 te = { sizeof(te) };

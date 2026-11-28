@@ -1,4 +1,4 @@
-# Siemens-Software, Lizenz, installierte Umgebung und Ergebnisse – nie veröffentlichen
+# Siemens software, license, installed environment, and build outputs – never publish
 *.zip
 installer/
 prefix/
@@ -7,17 +7,17 @@ dist/
 build/
 *.dmg
 *.lic
-# Heruntergeladene Laufzeiten und Quellen (siehe ANLEITUNG-DMG.md)
+# Downloaded runtimes and sources (see ANLEITUNG-DMG.md)
 runtime/
 downloads/
 d2d1-build/work/
-# Gebaute Binärdateien
+# Built binaries
 *.exe
 *.dll
 *.def
 opengl-wrapper/out/
 d2d1-build/out/
-# Laufzeit-Reste
+# Runtime leftovers
 logs/
 *.log
 __pycache__/

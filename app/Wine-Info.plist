@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Kommt als Info.plist nach wine/lib/wine/Solid Edge 2026.app (früher x86_64-unix; app/wine-umbenennen.sh). Damit
-     gilt der Ordner für macOS als (flaches) App-Bundle mit dem Wine-Lader „wine“ als Programm: Dock, Cmd-Tab und
-     Menüleiste zeigen „Solid Edge 2026“ statt „wine“. Inhalt sonst wie Wines eingebettete Info.plist (Abschnitt __TEXT,__info_plist im Lader).
-     Eigene Kennung (nicht die der App), damit macOS beim Öffnen per Kennung nicht den Wine-Ordner startet. -->
+<!-- Placed as Info.plist in wine/lib/wine/Solid Edge 2026.app (formerly x86_64-unix; app/wine-umbenennen.sh).
+     This makes macOS treat the folder as a (flat) app bundle with the Wine loader "wine" as the executable: Dock,
+     Cmd-Tab, and the menu bar show "Solid Edge 2026" instead of "wine". Otherwise identical to Wine's embedded Info.plist
+     (section __TEXT,__info_plist in the loader). Uses its own bundle ID (not the main app's) so macOS does not launch
+     the Wine folder when opening by bundle ID. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleAllowMixedLocalizations</key>

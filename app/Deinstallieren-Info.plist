@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>Solid Edge deinstallieren</string>
+	<string>Uninstall Solid Edge</string>
 	<key>CFBundleDisplayName</key>
-	<string>Solid Edge deinstallieren</string>
+	<string>Uninstall Solid Edge</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.wine.solidedge2026.deinstallieren</string>
 	<key>CFBundleVersion</key>
@@ -21,6 +21,6 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Solid Edge deinstallieren bittet den Finder, Solid Edge 2026 und seinen Arbeitsordner in den Papierkorb zu legen.</string>
+	<string>Uninstall Solid Edge asks Finder to move Solid Edge 2026 and its working folder to the Trash.</string>
 </dict>
 </plist>

@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Richtet Fensteraufnahme und Eingabe ein: baut (falls nötig) secapture-v2.dll + secapture-inject.exe und kopiert beide nach
-# C:\secapture im Prefix. Mit „--inject“ wird die DLL gleich in das laufende Edge.exe geladen.
+# Sets up window capture and input: builds (if needed) secapture-v2.dll + secapture-inject.exe and copies both to
+# C:\secapture in the prefix. With "--inject", the DLL is immediately loaded into the running Edge.exe.
 #
-# Wine Staging 11.18 wertet AppInit_DLLs nicht aus (kernel32 hat nur den Stub LoadAppInitDlls, user32 liest den
-# Registry-Wert nie). Deshalb lädt secapture-inject.exe die DLL per CreateRemoteThread + LoadLibraryW – ohne Neustart,
-# einmal pro Solid-Edge-Sitzung. Das MCP-Tool „fenster_bild“ erledigt das selbst, wenn die DLL noch nicht antwortet.
+# Wine Staging 11.18 does not evaluate AppInit_DLLs (kernel32 only has the stub LoadAppInitDlls, user32 never reads
+# the registry value). Therefore secapture-inject.exe loads the DLL via CreateRemoteThread + LoadLibraryW - without
+# restart, once per Solid Edge session. The MCP tool "fenster_bild" does this automatically if the DLL does not respond yet.
 set -euo pipefail
 HIER="$(cd "$(dirname "$0")" && pwd)"
 source "$HIER/../../env.sh"
-DLL=secapture-v2.dll   # Protokollversion wie in secapture.c
+DLL=secapture-v2.dll   # protocol version as in secapture.c
 if [ ! -f "$HIER/$DLL" ] || [ "$HIER/secapture.c" -nt "$HIER/$DLL" ] || [ "$HIER/secapture-inject.c" -nt "$HIER/secapture-inject.exe" ]; then
   "$HIER/build.sh"
 fi
 ZIEL="$WINEPREFIX/drive_c/secapture"
 mkdir -p "$ZIEL"
 cp "$HIER/secapture-inject.exe" "$ZIEL/"
-# Die DLL ist gesperrt, solange sie in Edge.exe geladen ist – dann die vorhandene behalten.
-cp "$HIER/$DLL" "$ZIEL/" 2>/dev/null || echo "Hinweis: $DLL in Benutzung, vorhandene Kopie bleibt."
-echo "installiert nach $ZIEL"
+# The DLL is locked while loaded in Edge.exe - keep the existing one in that case.
+cp "$HIER/$DLL" "$ZIEL/" 2>/dev/null || echo "Note: $DLL in use, keeping existing copy."
+echo "installed to $ZIEL"
 if [ "${1:-}" = "--inject" ]; then
   "$WINE" 'C:\secapture\secapture-inject.exe' </dev/null 2>/dev/null
 fi

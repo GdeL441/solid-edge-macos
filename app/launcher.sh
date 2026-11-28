@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
-# Starter der „Solid Edge 2026.app“ (liegt im Bundle als Contents/MacOS/SolidEdge2026).
-# Die App wird klein ausgeliefert (macOS prüft beim allerersten Öffnen jedes Byte im Bundle – mit 13 GB über eine
-# Minute ohne jede Anzeige). Wine und die Windows-Umgebung („Inhalt“, siehe build-dmg.sh) übernimmt der Starter erst
-# beim ersten Start bzw. nach einem Update: aus ~/Library/Application Support/SolidEdge2026/neu (setup.sh) oder aus der
-# geöffneten DMG (/Volumes/*/.solidedge-inhalt). Was danach ins Bundle kommt, prüft macOS nicht erneut.
-# Zwei Modi, gewählt beim ersten Start (Knöpfe im Wartefenster, gespeichert in Contents/Resources/modus.txt):
-#   installiert  Wine in die App (Contents/Resources/wine), Windows-Umgebung (Prefix = Solid-Edge-Einstellungen),
-#                start.log und status.txt im Arbeitsordner ~/Library/Application Support/SolidEdge2026;
-#                neben die App kommt „Solid Edge deinstallieren.app“. Updates behalten die Einstellungen.
-#   portabel     alles in der App (Wine wie oben, Prefix und Protokolle in Contents/Resources/inhalt) – außerhalb
-#                bleibt nichts. Ein Update (neue App) bringt eine frische Windows-Umgebung mit.
-# Während des Starts zeigt ein kleines Wartefenster (warten.js) an, dass etwas passiert; es schließt sich, sobald
-# Solid Edge sein erstes Fenster zeigt.
-# Umgebungsvariablen: SE_MODUS=installiert|portabel überspringt die Frage (setup.sh, Tests);
-# SE_NUR_EINRICHTEN=1 nur einrichten, nicht starten (setup.sh); SE_DATA_DIR anderer Arbeitsordner (Tests).
+# Launcher for "Solid Edge 2026.app" (located in the bundle at Contents/MacOS/SolidEdge2026).
+# The app is shipped small (on first open, macOS verifies every byte in the bundle – with 13 GB that takes over a
+# minute with no progress UI). Wine and the Windows environment ("Inhalt", see build-dmg.sh) are copied in by the
+# launcher on first launch or after an update: from ~/Library/Application Support/SolidEdge2026/neu (setup.sh) or
+# from the mounted DMG (/Volumes/*/.solidedge-inhalt). Anything added to the bundle afterward is not re-verified by macOS.
+# Two modes, chosen on first launch (buttons in the wait window, saved in Contents/Resources/modus.txt):
+#   installiert  Wine inside the app (Contents/Resources/wine), Windows environment (prefix = Solid Edge settings),
+#                start.log and status.txt in the working folder ~/Library/Application Support/SolidEdge2026;
+#                "Solid Edge deinstallieren.app" is placed next to the app. Updates preserve settings.
+#   portabel     everything inside the app (Wine as above, prefix and logs in Contents/Resources/inhalt) – nothing
+#                is left outside. An update (new app) brings a fresh Windows environment.
+# During startup, a small wait window (warten.js) shows that work is in progress; it closes as soon as
+# Solid Edge displays its first window.
+# Environment variables: SE_MODUS=installiert|portabel skips the prompt (setup.sh, tests);
+# SE_NUR_EINRICHTEN=1 set up only, do not launch (setup.sh); SE_DATA_DIR alternate working folder (tests).
 set -euo pipefail
 
-# Bis das Wartefenster steht, möglichst keine Hilfsprogramme starten: der Starter läuft unter Rosetta, dort kostet
-# jeder Prozessstart spürbar Zeit (deshalb read/cd/${…} statt cat/dirname/pwd).
+# Until the wait window is up, avoid spawning helper processes wherever possible: the launcher runs under Rosetta,
+# where every process launch costs noticeable time (hence read/cd/${...} instead of cat/dirname/pwd).
 cd "${0%/*}/.."; APP_CONTENTS="$PWD"
 APP="${APP_CONTENTS%/*}"
 RES="$APP_CONTENTS/Resources"
-lies() { local z=""; { IFS= read -r z || true; } < "$1" 2>/dev/null || true; printf '%s' "$z"; }   # erste Zeile
+lies() { local z=""; { IFS= read -r z || true; } < "$1" 2>/dev/null || true; printf '%s' "$z"; }   # first line
 
-# Arbeitsordner (Modus installiert) per Env-Variable umbiegbar (für Tests).
+# Working folder (installed mode) can be overridden via env var (for tests).
 DATA="${SE_DATA_DIR:-$HOME/Library/Application Support/SolidEdge2026}"
 WINE_BIN="$RES/wine/bin"
 read -r STAND < "$RES/stand.txt" || true
@@ -31,28 +31,28 @@ read -r TEMPLATE_USER < "$RES/prefix-user.txt" || true
 ME="${USER:-$(id -un)}"
 DEINST="Solid Edge deinstallieren.app"
 
-meldung() {   # Text per argv, damit Anführungszeichen im Text nichts kaputt machen
+meldung() {   # pass text via argv so quotes in the text do not break AppleScript
   osascript -e 'on run argv' -e 'display alert "Solid Edge 2026" message (item 1 of argv)' -e 'end run' "$1" \
     </dev/null >/dev/null 2>&1 || true
 }
 falscher_ort() {
-  meldung "Solid Edge kann nicht von hier gestartet werden ($1).
+  meldung "Solid Edge cannot be launched from here ($1).
 
-Bitte „Solid Edge 2026“ erst im Finder in den Ordner Programme ziehen und dort öffnen. Wenn du die App aus einer DMG hast: die DMG dabei geöffnet lassen – der erste Start holt sich den Inhalt von dort."
+Please drag \"Solid Edge 2026\" into the Applications folder in Finder first and open it from there. If you got the app from a DMG, keep the DMG open – the first launch copies the contents from it."
   exit 1
 }
 
-if [ "$HOSTTYPE" != x86_64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then   # läuft er unter Rosetta, ist es da
-  meldung "Rosetta 2 fehlt. Bitte im Terminal ausführen: softwareupdate --install-rosetta"
+if [ "$HOSTTYPE" != x86_64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then   # if running under Rosetta, it is present
+  meldung "Rosetta 2 is missing. Please run in Terminal: softwareupdate --install-rosetta"
   exit 1
 fi
 
-# Direkt aus der DMG oder aus der App-Translocation (heruntergeladene App, die nicht verschoben wurde) geht es nicht:
-# dort kann der Starter nichts in die App legen.
-case "$APP" in */AppTranslocation/*) falscher_ort "die App läuft aus einem schreibgeschützten Zwischenordner von macOS" ;; esac
-[ -d "${APP%/*}/.solidedge-inhalt" ] && falscher_ort "die App liegt noch in der DMG"
+# Running directly from the DMG or from App Translocation (a downloaded app that has not been moved) will not work:
+# the launcher cannot write anything into the app there.
+case "$APP" in */AppTranslocation/*) falscher_ort "the app is running from a read-only macOS translocation folder" ;; esac
+[ -d "${APP%/*}/.solidedge-inhalt" ] && falscher_ort "the app is still inside the DMG"
 
-# Modus: gespeichert in der App > SE_MODUS > bestehende Installation im Arbeitsordner (auch alte ohne Modus) > fragen.
+# Mode: saved in app > SE_MODUS > existing installation in working folder (including older ones without mode) > ask.
 MODUS=""; [ -f "$RES/modus.txt" ] && { read -r MODUS < "$RES/modus.txt" || true; }
 if [ "$MODUS" != installiert ] && [ "$MODUS" != portabel ]; then
   MODUS=""
@@ -67,7 +67,7 @@ arbeit_setzen() {
 ARBEIT=""; PREFIX=""
 [ -n "$MODUS" ] && arbeit_setzen
 
-# Ist alles da und passt zu dieser App? Sonst muss Inhalt übernommen werden.
+# Is everything present and matching this app? Otherwise contents need to be copied/updated.
 NOETIG=0; ASTAND=""
 [ -n "$ARBEIT" ] && [ -f "$ARBEIT/stand.txt" ] && { read -r ASTAND < "$ARBEIT/stand.txt" || true; }
 if [ -z "$MODUS" ] || [ ! -x "$WINE_BIN/wine" ] || [ ! -f "$PREFIX/.se-ready" ] \
@@ -79,17 +79,17 @@ if [ "$NOETIG" = 1 ]; then
   done
   if [ -z "$QUELLE" ] && ! { [ -n "$MODUS" ] && [ -f "$PREFIX/.se-ready" ] \
                              && { [ -x "$WINE_BIN/wine" ] || [ -x "$DATA/wine/bin/wine" ]; }; }; then
-    meldung "Für den ersten Start fehlt der Inhalt der App (Windows-Umgebung mit Solid Edge). Wenn du die App aus einer DMG hast: die DMG-Datei doppelklicken, damit sie geöffnet ist, und Solid Edge erneut starten. Wenn du sie mit setup.sh gebaut hast: setup.sh erneut ausführen."
+    meldung "The app contents (Windows environment with Solid Edge) are missing for the first launch. If you got the app from a DMG: double-click the DMG file so it is mounted, then launch Solid Edge again. If you built it with setup.sh: run setup.sh again."
     exit 1
   fi
 fi
 if { [ "$NOETIG" = 1 ] || [ "$MODUS" = portabel ]; } && [ ! -w "$RES" ]; then
-  case "$APP" in /Volumes/*) falscher_ort "die App liegt auf einem schreibgeschützten Laufwerk" ;;
-                 *) falscher_ort "in die App kann nicht geschrieben werden" ;; esac
+  case "$APP" in /Volumes/*) falscher_ort "the app is on a read-only volume" ;;
+                 *) falscher_ort "the app bundle is not writable" ;; esac
 fi
 
-# Protokoll und Status für das Wartefenster. Ist der Modus noch offen, erst in einen Zwischenordner – nach der Wahl
-# wandern beide in den Arbeitsordner, im Zwischenordner bleiben Verweise für das Fenster (es räumt sie am Ende weg).
+# Log and status for the wait window. If mode is not chosen yet, use a temporary folder first – after the choice
+# both move to the working folder, leaving symlinks in the temporary folder for the window (it cleans them up at the end).
 WAHL=""
 if [ -n "$MODUS" ]; then
   [ -d "$ARBEIT" ] || mkdir -p "$ARBEIT"; LOG="$ARBEIT/start.log"; STATUS="$ARBEIT/status.txt"
@@ -99,39 +99,39 @@ else
 fi
 exec >>"$LOG" 2>&1
 
-# Status: eine Zeile je Schritt, „⏳“ läuft, „✓“ erledigt.
+# Status: one line per step, "⏳" running, "✓" done.
 : > "$STATUS"
 schritt() { printf '⏳  %s\n' "$*" >> "$STATUS"; echo "--- $*"; }
 fertig()  { LC_ALL=C sed -i '' '$ s/^⏳/✓ /' "$STATUS" 2>/dev/null || true; }
-echo "✓   macOS hat die App geprüft und gestartet" >> "$STATUS"
+echo "✓   macOS verified and launched the app" >> "$STATUS"
 
-# Wartefenster. $$ bleibt nach dem exec unten die PID von Edge.exe – daran erkennt das Fenster, wann es gehen kann.
+# Wait window. After exec below, $$ remains the PID of Edge.exe – that is how the window knows when to close.
 FENSTER=""
 if [ -z "${SE_NUR_EINRICHTEN:-}" ] && [ -f "$RES/warten.js" ]; then
-  if [ "$NOETIG" = 0 ]; then T1="Solid Edge startet …"
-  elif [ -n "$MODUS" ] && [ -f "$PREFIX/.se-ready" ]; then T1="Solid Edge wird aktualisiert …"
-  else T1="Solid Edge wird zum ersten Mal eingerichtet …"; fi
-  # Nativ starten, nicht unter Rosetta wie dieser Starter: startet schneller, und die Knöpfe der Wahl
-  # (ObjC.registerSubclass) hängen unter Rosetta endlos.
-  NATIV=(); [ -d /Library/Apple/usr/libexec/oah ] && NATIV=(arch -arm64)   # oah = Rosetta, nur auf Apple Silicon
+  if [ "$NOETIG" = 0 ]; then T1="Starting Solid Edge …"
+  elif [ -n "$MODUS" ] && [ -f "$PREFIX/.se-ready" ]; then T1="Updating Solid Edge …"
+  else T1="Setting up Solid Edge for the first time …"; fi
+  # Launch natively, not under Rosetta like this launcher: starts faster, and the choice buttons
+  # (ObjC.registerSubclass) hang indefinitely under Rosetta.
+  NATIV=(); [ -d /Library/Apple/usr/libexec/oah ] && NATIV=(arch -arm64)   # oah = Rosetta, Apple Silicon only
   ${NATIV[@]+"${NATIV[@]}"} osascript -l JavaScript "$RES/warten.js" "$$" "$T1" "$STATUS" "$LOG" $WAHL </dev/null >/dev/null 2>&1 &
   FENSTER=$!
 fi
-echo "=== $(date) Start (Benutzer $ME, App $APP, Modus ${MODUS:-offen}, Arbeitsordner ${ARBEIT:-offen})"
+echo "=== $(date) Start (user $ME, app $APP, mode ${MODUS:-pending}, working folder ${ARBEIT:-pending})"
 
-# Modus erfragen (Knöpfe im Wartefenster).
+# Ask for mode (buttons in the wait window).
 if [ -z "$MODUS" ]; then
   if [ -z "$FENSTER" ]; then MODUS=installiert
   else
-    echo "Frage nach dem Modus (installiert/portabel) …"
+    echo "Prompting for mode (installiert/portabel) …"
     while [ ! -s "$WAHL" ]; do
-      kill -0 "$FENSTER" 2>/dev/null || { echo "Wartefenster beendet, keine Wahl – Abbruch."; exit 1; }
+      kill -0 "$FENSTER" 2>/dev/null || { echo "Wait window closed, no choice made – aborting."; exit 1; }
       sleep 0.2
     done
     MODUS="$(cat "$WAHL")"
-    case "$MODUS" in installiert|portabel) ;; *) echo "Abgebrochen."; exit 0 ;; esac
+    case "$MODUS" in installiert|portabel) ;; *) echo "Cancelled."; exit 0 ;; esac
   fi
-  echo "Gewählt: $MODUS"
+  echo "Selected: $MODUS"
   arbeit_setzen
   mkdir -p "$ARBEIT"
   cat "$LOG" >> "$ARBEIT/start.log"; cat "$STATUS" > "$ARBEIT/status.txt"
@@ -139,11 +139,11 @@ if [ -z "$MODUS" ]; then
   ln -s "$ARBEIT/start.log" "$LOG"; ln -s "$ARBEIT/status.txt" "$STATUS"
   LOG="$ARBEIT/start.log"; STATUS="$ARBEIT/status.txt"
   exec >>"$LOG" 2>&1
-  echo "Arbeitsordner: $ARBEIT"
+  echo "Working folder: $ARBEIT"
 fi
 
-# Ordner kopieren und dabei den Fortschritt in die Ausgabe schreiben. Auf demselben Volume per APFS-Klon (sofort).
-kopieren() {   # quelle ziel
+# Copy folder while writing progress to output. On the same volume, use an APFS clone (instant).
+kopieren() {   # source target
   rm -rf "$2"
   if [ "$(stat -f %d "$1")" = "$(stat -f %d "$(dirname "$2")")" ] && cp -cR "$1" "$2" 2>/dev/null; then return 0; fi
   rm -rf "$2"
@@ -152,23 +152,23 @@ kopieren() {   # quelle ziel
   while kill -0 "$pid" 2>/dev/null; do
     sleep 2
     awk -v k="$(du -sk "$2" 2>/dev/null | cut -f1)" -v g="$gesamt" \
-      'BEGIN { if (g > 0) printf "kopiert: %.1f von %.1f GB (%d %%)\n", k/1048576, g/1048576, 100*k/g }'
+      'BEGIN { if (g > 0) printf "copied: %.1f of %.1f GB (%d %%)\n", k/1048576, g/1048576, 100*k/g }'
   done
   wait "$pid"
 }
-# Ordner übernehmen: aus neu/ verschieben (auf demselben Volume nur Umbenennen), sonst kopieren. Erst nach .tmp, dann
-# umbenennen – ein abgebrochener Start hinterlässt so nichts Halbes.
-uebernehmen() {   # quelle ziel
+# Adopt folder: move from neu/ (just a rename on the same volume), otherwise copy. First to .tmp, then
+# rename – so an interrupted launch leaves nothing half-done.
+uebernehmen() {   # source target
   rm -rf "$2.tmp"
   if [ "$VERSCHIEBEN" = 1 ] && [ "$(stat -f %d "$1")" = "$(stat -f %d "$(dirname "$2")")" ]; then mv "$1" "$2.tmp"
   else kopieren "$1" "$2.tmp"; fi
-  # Kopie aus einer heruntergeladenen DMG trägt das Quarantäne-Merkmal – für die eigene Kopie entfernen.
+  # A copy from a downloaded DMG carries the quarantine attribute – remove it for our own copy.
   xattr -dr com.apple.quarantine "$2.tmp" 2>/dev/null || true
 }
 
-# Name des Windows-Benutzerprofils im Prefix (drive_c/users/<name>): der vorhandene Profilordner (bei Installationen
-# vor Nov. 2026 der Mac-Benutzername), sonst der Name aus der Vorlage („user“). Wine bekommt ihn beim Start (USER,
-# WINEUSERNAME) – der Mac-Benutzername muss so nirgends in der Windows-Umgebung stehen.
+# Name of the Windows user profile in the prefix (drive_c/users/<name>): the existing profile folder (for
+# installations prior to Nov. 2026, the Mac username), otherwise the name from the template ("user"). Wine receives it
+# at launch (USER, WINEUSERNAME) – so the Mac username never needs to appear anywhere inside the Windows prefix.
 profil() {   # prefix
   local d n=""
   for d in "$1/drive_c/users/$TEMPLATE_USER" "$1/drive_c/users/$ME" "$1"/drive_c/users/*; do
@@ -177,8 +177,8 @@ profil() {   # prefix
   echo "${n:-$TEMPLATE_USER}"
 }
 
-# Profilordner-Links (Desktop, Dokumente …) auf den Home-Ordner des aktuellen Mac-Benutzers setzen. Auch bei jedem
-# Start: eine portable App kann auf einem anderen Mac oder bei einem anderen Benutzer laufen.
+# Point profile folder links (Desktop, Documents ...) to the current Mac user's home folder. Also run on every
+# launch: a portable app can run on another Mac or under a different user.
 ordner_verknuepfen() {   # prefix
   local udir pair win mac
   udir="$1/drive_c/users/$(profil "$1")"
@@ -193,53 +193,53 @@ ordner_verknuepfen() {   # prefix
   done
 }
 
-# „Solid Edge deinstallieren.app“ neben die App legen (nur Modus installiert). Sie bekommt die Pfade mit.
+# Place "Solid Edge deinstallieren.app" next to the app (installed mode only). Pass the paths along.
 deinstaller_anlegen() {
   local quelle="$RES/$DEINST" ziel; ziel="$(dirname "$APP")/$DEINST"
   [ -d "$quelle" ] || return 0
-  if [ ! -w "$(dirname "$APP")" ]; then echo "Hinweis: $(dirname "$APP") nicht beschreibbar – keine Deinstallations-App."; return 0; fi
+  if [ ! -w "$(dirname "$APP")" ]; then echo "Note: $(dirname "$APP") is not writable – skipping uninstaller app."; return 0; fi
   rm -rf "$ziel.tmp"
   ditto "$quelle" "$ziel.tmp"
   printf '%s\n%s\n' "$APP" "$DATA" > "$ziel.tmp/Contents/Resources/pfade.txt"
   xattr -dr com.apple.quarantine "$ziel.tmp" 2>/dev/null || true
   rm -rf "$ziel"; mv "$ziel.tmp" "$ziel"
-  echo "Deinstallations-App: $ziel"
+  echo "Uninstaller app: $ziel"
 }
 
 if [ "$NOETIG" = 1 ] && [ -z "$QUELLE" ]; then
-  # Kein passender Inhalt, aber eine funktionierende Installation: weiter damit. Alter Aufbau (Wine im Arbeitsordner):
-  # Wine in die App verschieben.
-  echo "Inhalt zu Stand $STAND nicht gefunden – starte mit der vorhandenen Installation."
+  # No matching contents, but a working installation exists: continue with it. Old layout (Wine in working folder):
+  # move Wine into the app.
+  echo "Contents for build $STAND not found – starting with existing installation."
   if [ ! -x "$WINE_BIN/wine" ]; then
-    schritt "Wine in die App verschieben"
+    schritt "Moving Wine into the app"
     VERSCHIEBEN=1; uebernehmen "$DATA/wine" "$RES/wine"; rm -rf "$RES/wine"; mv "$RES/wine.tmp" "$RES/wine"
     fertig
   fi
   echo "$MODUS" > "$RES/modus.txt"
   [ "$MODUS" = installiert ] && deinstaller_anlegen
 elif [ "$NOETIG" = 1 ]; then
-  echo "Inhalt: $QUELLE (Stand $STAND)"
+  echo "Contents: $QUELLE (build $STAND)"
   [ "$QUELLE" = "$DATA/neu" ] && VERSCHIEBEN=1 || VERSCHIEBEN=0
 
-  schritt "Wine (Windows-Umgebung für den Mac) in die App übernehmen"
+  schritt "Copying Wine (Windows compatibility layer for Mac) into the app"
   uebernehmen "$QUELLE/wine" "$RES/wine"
   rm -rf "$RES/wine"; mv "$RES/wine.tmp" "$RES/wine"
   fertig
 
   if [ ! -f "$PREFIX/.se-ready" ]; then
     if [ "$VERSCHIEBEN" = 1 ]; then
-      schritt "Windows-Umgebung mit Solid Edge übernehmen (nur beim ersten Start)"
+      schritt "Moving Windows environment with Solid Edge (first launch only)"
     else
-      schritt "Windows-Umgebung mit Solid Edge aus der DMG kopieren (~13 GB, nur beim ersten Start, einige Minuten) – die DMG bis dahin geöffnet lassen"
+      schritt "Copying Windows environment with Solid Edge from the DMG (~13 GB, first launch only, several minutes) – keep the DMG open until done"
     fi
     uebernehmen "$QUELLE/prefix" "$PREFIX"
     chmod -R u+w "$PREFIX.tmp"
     fertig
 
-    schritt "Ordner Dokumente, Schreibtisch und Downloads mit dem Mac verknüpfen"
+    schritt "Linking Documents, Desktop, and Downloads folders with macOS"
     ordner_verknuepfen "$PREFIX.tmp"
 
-    # Laufwerke: nur C: und Z: (= /).
+    # Drives: only C: and Z: (= /).
     rm -rf "$PREFIX.tmp/dosdevices"
     mkdir -p "$PREFIX.tmp/dosdevices"
     ln -s ../drive_c "$PREFIX.tmp/dosdevices/c:"
@@ -248,18 +248,18 @@ elif [ "$NOETIG" = 1 ]; then
     rm -rf "$PREFIX"
     mv "$PREFIX.tmp" "$PREFIX"
     touch "$PREFIX/.se-ready"
-    echo "Prefix eingerichtet: $PREFIX"
+    echo "Prefix set up: $PREFIX"
     fertig
   else
-    # Update der App: nur die eigenen Grafik-DLLs in den bestehenden Prefix übernehmen
-    # (der Rest – Einstellungen, Dokumente – bleibt unangetastet).
-    schritt "Grafik-Bibliotheken aktualisieren (GPU über Metal)"
+    # App update: only copy our own graphics DLLs into the existing prefix
+    # (everything else – settings, documents – remains untouched).
+    schritt "Updating graphics libraries (GPU via Metal)"
     PROG="drive_c/$(dirname "$(cat "$RES/edge-path.txt")")"
     for f in "$PROG/opengl32.dll" "$PROG/mesaogl32.dll" "$PROG/libgallium_wgl.dll" "$PROG/libglapi.dll" \
              drive_c/windows/system32/d2d1.dll drive_c/windows/system32/d3d11.dll drive_c/windows/system32/dxgi.dll \
              drive_c/windows/system32/d3d10core.dll; do
       if [ -f "$QUELLE/prefix/$f" ] && ! cmp -s "$QUELLE/prefix/$f" "$PREFIX/$f"; then
-        cp "$QUELLE/prefix/$f" "$PREFIX/$f"; echo "aktualisiert: $f"
+        cp "$QUELLE/prefix/$f" "$PREFIX/$f"; echo "updated: $f"
       fi
     done
     fertig
@@ -269,39 +269,39 @@ elif [ "$NOETIG" = 1 ]; then
   echo "$MODUS" > "$RES/modus.txt"
   [ "$VERSCHIEBEN" = 1 ] && rm -rf "$DATA/neu"
   if [ "$MODUS" = installiert ]; then
-    # Alter Aufbau: Wine lag im Arbeitsordner – jetzt in der App.
-    [ -d "$DATA/wine" ] && { rm -rf "$DATA/wine"; echo "altes $DATA/wine entfernt"; }
+    # Old layout: Wine was in the working folder – now inside the app.
+    [ -d "$DATA/wine" ] && { rm -rf "$DATA/wine"; echo "removed old $DATA/wine"; }
     deinstaller_anlegen
   else
-    rmdir "$DATA" 2>/dev/null || true   # portabel: außerhalb der App bleibt nichts (nur wenn leer)
+    rmdir "$DATA" 2>/dev/null || true   # portable: nothing remains outside the app (only if empty)
   fi
 fi
-[ "$NOETIG" = 0 ] && ordner_verknuepfen "$PREFIX"   # schnell, wenn alles stimmt
+[ "$NOETIG" = 0 ] && ordner_verknuepfen "$PREFIX"   # fast when everything is already set up
 
-# Dock-Name „Solid Edge 2026“ statt „wine“ (app/wine-umbenennen.sh): build-dmg.sh baut Wine schon so; hier für Wine
-# aus älteren Inhalten nachholen. Schnell, wenn schon erledigt.
+# Dock name "Solid Edge 2026" instead of "wine" (app/wine-umbenennen.sh): build-dmg.sh already builds Wine this way;
+# apply here for Wine from older packages. Fast if already done.
 if [ -x "$RES/wine-umbenennen.sh" ] && [ -w "$RES/wine/lib/wine" ] \
    && { [ ! -L "$RES/wine/lib/wine/x86_64-unix" ] || ! cmp -s "$RES/Wine-Info.plist" "$RES/wine/lib/wine/Solid Edge 2026.app/Info.plist"; }; then
-  "$RES/wine-umbenennen.sh" "$RES/wine" "$RES/Wine-Info.plist" "$RES/AppIcon.icns" && echo "Dock-Name eingerichtet"
+  "$RES/wine-umbenennen.sh" "$RES/wine" "$RES/Wine-Info.plist" "$RES/AppIcon.icns" && echo "Dock name configured"
 fi
-[ -n "${SE_NUR_EINRICHTEN:-}" ] && { echo "Eingerichtet ($MODUS)."; exit 0; }
+[ -n "${SE_NUR_EINRICHTEN:-}" ] && { echo "Set up ($MODUS)."; exit 0; }
 
 export PATH="$WINE_BIN:$PATH"
 export WINEPREFIX="$PREFIX"
-# Windows-Benutzer = Profil im Prefix, nicht der Mac-Name. Wines ntdll liest den Namen aus USER (WINEUSERNAME leitet
-# es selbst daraus ab und gibt es nur an die Windows-Seite weiter) – beides setzen.
+# Windows user = profile in prefix, not the Mac name. Wine's ntdll reads the name from USER (WINEUSERNAME is
+# derived from it automatically and only passed to the Windows side) – set both.
 WINEUSERNAME="$(profil "$PREFIX")"; export WINEUSERNAME USER="$WINEUSERNAME"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEMSYNC=1
-export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"   # 3D-Ansicht über die GPU (Mesa-Zink), llvmpipe = CPU
-# opengl32-Vorschaltung (opengl-wrapper/): Ansichten-Tabelle von view.dvx an Wines CRITICAL_SECTION-Semantik
-# anpassen (sonst kein HUD: kein Ansichtswürfel, kein Auswahlrechteck). Schalter siehe README.
+export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"   # 3D view on GPU (Mesa-Zink), llvmpipe = CPU
+# opengl32 wrapper (opengl-wrapper/): adapt view.dvx view table to Wine's CRITICAL_SECTION semantics
+# (otherwise no HUD: no view cube, no selection rectangle). See README for switches.
 export MEMDC_GL_HUD_VIEW="${MEMDC_GL_HUD_VIEW:-fix}"
-# Wines OleSetMenuDescriptor meldet beim zweiten Entfernen E_FAIL → „Skizze schließen“ bricht ab (docs/skizze-schliessen.md).
+# Wine's OleSetMenuDescriptor returns E_FAIL on the second removal -> "Close Sketch" aborts (docs/skizze-schliessen.md).
 export MEMDC_GL_OLEMENU="${MEMDC_GL_OLEMENU:-fix}"
 unset SE_MODUS SE_NUR_EINRICHTEN
 
 EDGE="$PREFIX/drive_c/$(cat "$RES/edge-path.txt")"
 cd "$(dirname "$EDGE")"
-schritt "Windows-Umgebung (Wine) starten und Solid Edge laden – der Solid-Edge-Startbildschirm folgt gleich"
+schritt "Starting Windows environment (Wine) and loading Solid Edge – the Solid Edge splash screen will follow shortly"
 exec "$WINE_BIN/wine" "$EDGE" "$@"

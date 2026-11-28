@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Baut aus Wine-Runtime + fertig installiertem Prefix eine „Solid Edge 2026.app“ und packt sie in eine DMG.
-#   ./build-dmg.sh         DMG nach dist/ (für weitere eigene Macs – nicht öffentlich weitergeben)
-#   ./build-dmg.sh --app   nur die App nach /Programme (bzw. ~/Programme) legen, ohne DMG
-# Die App wird klein gebaut (Starter, Wartefenster, Symbol, Deinstallations-App): macOS prüft beim ersten Öffnen jedes
-# Byte im Bundle, bei 14 GB dauert das über eine Minute ohne jede Anzeige. Wine und die Windows-Umgebung liegen deshalb
-# als „Inhalt“ daneben – bei --app im Arbeitsordner (…/SolidEdge2026/neu, APFS-Klon), in der DMG im versteckten Ordner
-# .solidedge-inhalt. Der Starter übernimmt ihn beim ersten Start (mit Wartefenster und Fortschritt): Wine in die App,
-# die Windows-Umgebung je nach gewähltem Modus in den Arbeitsordner (installiert) oder ebenfalls in die App (portabel).
-# Env: SE_APP_ZIEL (Zielordner für --app), SE_DATA_DIR (Arbeitsordner) – für Tests.
-# Voraussetzung: ./install.sh ist durchgelaufen und Solid Edge startet mit ./start.sh.
-# Installer-Ordner und ZIP werden NICHT eingepackt.
+# Builds a "Solid Edge 2026.app" from the Wine runtime + installed prefix and packages it into a DMG.
+#   ./build-dmg.sh         DMG in dist/ (for your other Macs – do not redistribute publicly)
+#   ./build-dmg.sh --app   place the app in /Applications (or ~/Applications) only, without DMG
+# The app is built small (launcher, wait window, icon, uninstaller app): macOS scans every byte in the
+# bundle on first open; at 14 GB that takes over a minute with no feedback. Wine and the Windows environment
+# are therefore placed alongside as "inhalt" – for --app in the working folder (…/SolidEdge2026/neu, APFS clone),
+# and in the DMG inside the hidden folder .solidedge-inhalt. The launcher copies it on first launch (with a
+# progress window): Wine into the app, and the Windows environment into the working folder (installed) or
+# also into the app (portable) depending on the chosen mode.
+# Env: SE_APP_ZIEL (target folder for --app), SE_DATA_DIR (working folder) – for testing.
+# Prerequisite: ./install.sh has completed and Solid Edge launches with ./start.sh.
+# The installer folder and ZIP are NOT included.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 
@@ -23,46 +24,46 @@ DMG="$DIST/SolidEdge2026-macOS.dmg"
 NUR_APP=0; [ "${1:-}" = "--app" ] && NUR_APP=1
 DATA="${SE_DATA_DIR:-$HOME/Library/Application Support/SolidEdge2026}"
 if [ "$NUR_APP" = 1 ]; then INHALT="$DATA/neu"; else INHALT="$STAGE/.solidedge-inhalt"; fi
-STAND="$(date +%Y%m%d-%H%M%S)-$RANDOM"   # Bau-Kennung: verbindet App und Inhalt
-FORMAT="${DMG_FORMAT:-ULFO}"   # ULFO = LZFSE (schnell, gut), ULMO = LZMA (kleiner, deutlich langsamer), UDZO = zlib
+STAND="$(date +%Y%m%d-%H%M%S)-$RANDOM"   # Build ID: links app and content
+FORMAT="${DMG_FORMAT:-ULFO}"   # ULFO = LZFSE (fast, good), ULMO = LZMA (smaller, much slower), UDZO = zlib
 
-[ -f "$SE_EXE" ] || { echo "Edge.exe fehlt – erst ./install.sh ausführen." >&2; exit 1; }
+[ -f "$SE_EXE" ] || { echo "Edge.exe missing – run ./install.sh first." >&2; exit 1; }
 
-step "Wine beenden, damit der Prefix in Ruhe ist"
+step "Stop Wine so the prefix is idle"
 "$WINESERVER" -k 2>/dev/null || true
 "$WINESERVER" -w 2>/dev/null || true
 
-step "Bundle-Gerüst anlegen ($APP)"
+step "Create bundle skeleton ($APP)"
 rm -rf "$SE_ROOT/build" "$INHALT"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$INHALT"
 cp "$SE_ROOT/app/launcher.sh" "$APP/Contents/MacOS/SolidEdge2026"
 chmod +x "$APP/Contents/MacOS/SolidEdge2026"
 cp "$SE_ROOT/app/Info.plist" "$APP/Contents/Info.plist"
-cp "$SE_ROOT/app/warten.js" "$APP/Contents/Resources/warten.js"   # Wartefenster beim Start
-# „Solid Edge deinstallieren.app“ – der Starter legt sie im Modus „Installiert“ neben die App.
+cp "$SE_ROOT/app/warten.js" "$APP/Contents/Resources/warten.js"   # Progress window on startup
+# "Solid Edge deinstallieren.app" – placed next to the app by the launcher in "installed" mode.
 D="$APP/Contents/Resources/Solid Edge deinstallieren.app"
 mkdir -p "$D/Contents/MacOS" "$D/Contents/Resources"
 cp "$SE_ROOT/app/deinstallieren.sh" "$D/Contents/MacOS/deinstallieren"
 chmod +x "$D/Contents/MacOS/deinstallieren"
 cp "$SE_ROOT/app/Deinstallieren-Info.plist" "$D/Contents/Info.plist"
-# App-Symbol aus der installierten Edge.exe (das Siemens-Symbol liegt bewusst nicht im Repo).
+# App icon extracted from the installed Edge.exe (the Siemens icon is intentionally not in the repo).
 "$SE_ROOT/app/icon-erzeugen.sh" "$SE_EXE" "$APP/Contents/Resources/AppIcon.icns" \
-  || echo "Hinweis: kein App-Symbol erzeugt (7z fehlt?) – die App bekommt das Standardsymbol."
+  || echo "Note: no app icon created (7z missing?) – the app will use the default icon."
 
-step "Wine-Runtime übernehmen (APFS-Klon)"
+step "Copy Wine runtime (APFS clone)"
 cp -cR "$SE_ROOT/runtime/Wine Staging.app/Contents/Resources/wine" "$INHALT/wine"
-# Dock-Name „Solid Edge 2026“ statt „wine“ (Begründung in app/wine-umbenennen.sh). Skript und Vorlage kommen auch in
-# die App: der Starter stellt damit Wine aus älteren Inhalten um.
+# Dock name "Solid Edge 2026" instead of "wine" (rationale in app/wine-umbenennen.sh). Script and template are
+# also bundled in the app so the launcher can update Wine from older content packages.
 cp "$SE_ROOT/app/Wine-Info.plist" "$SE_ROOT/app/wine-umbenennen.sh" "$APP/Contents/Resources/"
 "$SE_ROOT/app/wine-umbenennen.sh" "$INHALT/wine" "$SE_ROOT/app/Wine-Info.plist" "$APP/Contents/Resources/AppIcon.icns"
 
-step "Prefix als Vorlage übernehmen (APFS-Klon) und aufräumen"
+step "Copy prefix as template (APFS clone) and clean up"
 cp -cR "$WINEPREFIX" "$INHALT/prefix"
 P="$INHALT/prefix"
 U="$(basename "$(find "$P/drive_c/users" -mindepth 1 -maxdepth 1 -type d ! -name Public | head -1)")"
 echo "${SE_EXE#$WINEPREFIX/drive_c/}" > "$APP/Contents/Resources/edge-path.txt"
 rm -f "$P/.se-ready"
-# Temp, Logs, Caches, Installer-Cache und Laufwerks-Links (zeigen auf diesen Rechner) entfernen.
+# Remove temp files, logs, caches, installer cache, and drive links (which point to this machine).
 rm -rf "$P/drive_c/users/$U/AppData/Local/Temp/"* \
        "$P/drive_c/users/$U/Temp/"* \
        "$P/drive_c/windows/temp/"* \
@@ -70,51 +71,51 @@ rm -rf "$P/drive_c/users/$U/AppData/Local/Temp/"* \
        "$P/drive_c/windows/Logs/"* \
        "$P/drive_c/ProgramData/Package Cache" \
        "$P/dosdevices" \
-       "$P/drive_c/shaders" "$P/drive_c/secapture" "$P/drive_c/setrace" "$P/drive_c/skizze-test.par"   # Diagnose (Mesa-Shader-Mitschnitt) bzw. MCP-Bildwerkzeug
+       "$P/drive_c/shaders" "$P/drive_c/secapture" "$P/drive_c/setrace" "$P/drive_c/skizze-test.par"   # Diagnostics (Mesa shader capture) / MCP image tool
 find "$P/drive_c/users/$U" -maxdepth 1 -type l -delete
 find "$P/drive_c" -iname '*.log' -path '*Temp*' -delete 2>/dev/null || true
 
-step "Persönliche Daten entfernen (Benutzername, Rechnername, Zuletzt-geöffnet-Listen, Mac-Pfade, Browser-Profile)"
-# Exit-Code ≠ 0 = persönliche Daten noch im Prefix (Dateien stehen in der Ausgabe) → keine DMG bauen.
+step "Strip personal data (username, hostname, recent files lists, Mac paths, browser profiles)"
+# Exit code != 0 = personal data still in prefix (files listed in output) → do not build DMG.
 $NIEDRIG python3 -I "$SE_ROOT/app/prefix-anonymisieren.py" "$P" "$U" user \
-  || { echo "Abbruch: persönliche Daten im Prefix (siehe oben) – app/prefix-anonymisieren.py erweitern." >&2; exit 1; }
+  || { echo "Aborted: personal data in prefix (see above) – extend app/prefix-anonymisieren.py." >&2; exit 1; }
 echo "user" > "$APP/Contents/Resources/prefix-user.txt"
 
-# Kennung zuletzt schreiben – erst dann gilt der Inhalt als vollständig.
+# Write build ID last – only then is the content considered complete.
 echo "$STAND" > "$APP/Contents/Resources/stand.txt"
 echo "$STAND" > "$INHALT/stand.txt"
 
 if [ "$NUR_APP" = 1 ]; then
   ZIEL="${SE_APP_ZIEL:-/Applications}"; [ -w "$ZIEL" ] || { ZIEL="$HOME/Applications"; mkdir -p "$ZIEL"; }
-  step "App nach $ZIEL legen"
+  step "Move app to $ZIEL"
   rm -rf "$ZIEL/$APP_NAME.app"
   mv "$APP" "$ZIEL/"
   rm -rf "$SE_ROOT/build"
-  step "Fertig: $ZIEL/$APP_NAME.app (Inhalt in $INHALT – der erste Start übernimmt ihn)"
+  step "Done: $ZIEL/$APP_NAME.app (content in $INHALT – first launch will adopt it)"
   exit 0
 fi
 
-step "Link auf /Programme"
+step "Symlink to /Applications"
 ln -s /Applications "$STAGE/Applications"
-# Hinweis im DMG-Fenster: Der erste Start kopiert den Inhalt aus der DMG – sie muss dabei geöffnet bleiben.
+# Note in the DMG window: first launch copies content from the DMG – it must stay mounted.
 cat > "$STAGE/Bitte lesen – DMG beim ersten Start geöffnet lassen.txt" <<'TXT'
-Solid Edge 2026 für den Mac
+Solid Edge 2026 for Mac
 
-1. „Solid Edge 2026“ in den Ordner „Programme“ (Applications) ziehen.
-2. Diese DMG GEÖFFNET LASSEN und Solid Edge aus „Programme“ starten
-   (beim allerersten Mal: Rechtsklick auf die App → „Öffnen“).
-3. Beim ersten Start wählst du „Installiert“ oder „Portabel“. Danach kopiert Solid Edge
-   die Windows-Umgebung (~13 GB) aus dieser DMG – das dauert einige Minuten,
-   ein Fenster zeigt den Fortschritt.
-4. Sobald Solid Edge läuft, kann die DMG ausgeworfen werden.
+1. Drag "Solid Edge 2026" into the "Applications" folder.
+2. KEEP THIS DMG MOUNTED and launch Solid Edge from "Applications"
+   (on the very first launch: right-click the app → "Open").
+3. On first launch, choose "Installed" or "Portable". Solid Edge will then copy
+   the Windows environment (~13 GB) from this DMG – this takes a few minutes,
+   and a window will show progress.
+4. Once Solid Edge is running, you can eject the DMG.
 
-Voraussetzung: Rosetta 2 (im Terminal: softwareupdate --install-rosetta).
+Prerequisite: Rosetta 2 (in Terminal: softwareupdate --install-rosetta).
 TXT
 
-step "DMG bauen ($FORMAT) – dauert"
+step "Build DMG ($FORMAT) – takes a while"
 mkdir -p "$DIST"
 rm -f "$DMG"
 $NIEDRIG hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -fs APFS -format "$FORMAT" -ov "$DMG"
 rm -rf "$SE_ROOT/build"
 
-step "Fertig: $DMG ($(du -h "$DMG" | cut -f1))"
+step "Done: $DMG ($(du -h "$DMG" | cut -f1))"

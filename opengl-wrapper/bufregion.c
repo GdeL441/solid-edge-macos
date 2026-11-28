@@ -1,17 +1,17 @@
 /*
- * GL_KTX_buffer_region und WGL_ARB_buffer_region für Mesa (wird von memdc_gl.c eingebunden).
+ * GL_KTX_buffer_region and WGL_ARB_buffer_region for Mesa (included by memdc_gl.c).
  *
- * Solid Edge speichert damit den gerenderten Hintergrund („Backing Store“) und stellt ihn bei jeder
- * Mausbewegung wieder her, bevor es Hervorhebungen und den Ansichtswürfel darüber zeichnet. Ohne die
- * Erweiterung (unter Windows liefern sie NVIDIA/AMD/Intel) fehlen diese Einblendungen.
+ * Solid Edge uses this to save the rendered background ("backing store") and restore it on every
+ * mouse movement before drawing highlights and the view cube on top. Without this extension
+ * (provided by NVIDIA/AMD/Intel on Windows), those overlays are missing.
  *
- * Umsetzung auf der GPU: jede Region ist ein FBO in Größe des Zeichenbereichs (RGBA8 und/oder
- * DEPTH24_STENCIL8). Speichern/Wiederherstellen per glBlitFramebuffer zwischen Standard-Framebuffer und FBO,
- * in Fensterkoordinaten (Ursprung unten links), die Region deckt also den ganzen Zeichenbereich ab:
- *   KTX: glReadBufferRegion(id, x, y, w, h)                → Rechteck speichern
- *        glDrawBufferRegion(id, x, y, w, h, xDest, yDest) → gespeichertes Rechteck (x,y,w,h) nach (xDest,yDest)
- *   WGL: wglSaveBufferRegionARB(h, x, y, w, h)             → Rechteck speichern
- *        wglRestoreBufferRegionARB(h, x, y, w, h, xs, ys) → gespeichertes Rechteck ab (xs,ys) nach (x,y)
+ * GPU implementation: each region is an FBO sized to the drawing area (RGBA8 and/or
+ * DEPTH24_STENCIL8). Save/restore via glBlitFramebuffer between the default framebuffer and the FBO,
+ * in window coordinates (origin at bottom-left), so the region covers the entire drawing area:
+ *   KTX: glReadBufferRegion(id, x, y, w, h)                -> save rectangle
+ *        glDrawBufferRegion(id, x, y, w, h, xDest, yDest) -> restore saved rectangle (x,y,w,h) to (xDest,yDest)
+ *   WGL: wglSaveBufferRegionARB(h, x, y, w, h)             -> save rectangle
+ *        wglRestoreBufferRegionARB(h, x, y, w, h, xs, ys) -> restore saved rectangle from (xs,ys) to (x,y)
  */
 
 #define GL_FRAMEBUFFER_ 0x8D40
@@ -28,7 +28,7 @@
 #define GL_FRAMEBUFFER_SRGB_ 0x8DB9
 #define GL_STENCIL_BACK_WRITEMASK_ 0x8CA5
 
-/* KTX-Regionstypen und WGL-Bits */
+/* KTX region types and WGL bits */
 #define KTX_FRONT 0
 #define KTX_BACK 1
 #define KTX_Z 2
@@ -51,7 +51,7 @@ struct region
 static struct region regionen[MAX_REGIONEN];
 static unsigned br_saves, br_restores;
 
-/* GL-Funktionen (über wglGetProcAddress bzw. Exporte geladen) */
+/* GL functions (loaded via wglGetProcAddress or exports) */
 static void (APIENTRY *p_GenFramebuffers)(GLsizei, GLuint *);
 static void (APIENTRY *p_DeleteFramebuffers)(GLsizei, const GLuint *);
 static void (APIENTRY *p_BindFramebuffer)(GLenum, GLuint);
@@ -74,7 +74,7 @@ static void (APIENTRY *p_StencilMaskSeparate)(GLenum, GLuint);
 
 static BOOL br_bereit(void)
 {
-    static int status; /* 0 = ungeprüft, 1 = ok, -1 = nicht verfügbar */
+    static int status; /* 0 = unchecked, 1 = ok, -1 = unavailable */
     if (status) return status > 0;
 #define GLX(var, name) (var = (void *)r_GetProcAddress(name))
 #define EXP(var, name) (var = (void *)GetProcAddress(real, name))
@@ -93,11 +93,11 @@ static BOOL br_bereit(void)
         status = -1;
 #undef GLX
 #undef EXP
-    TRACE("Buffer Regions %s\n", status > 0 ? "verfügbar (FBO + glBlitFramebuffer)" : "NICHT verfügbar");
+    TRACE("Buffer Regions %s\n", status > 0 ? "available (FBO + glBlitFramebuffer)" : "NOT available");
     return status > 0;
 }
 
-/* Größe des aktuellen Zeichenbereichs (Fenster bzw. Hilfsfenster eines Speicher-DCs). */
+/* Size of the current drawing area (window or helper window of a memory DC). */
 static void zeichenbereich(int *w, int *h)
 {
     RECT rc;
@@ -138,7 +138,7 @@ static void region_freigeben(unsigned id)
     r->belegt = FALSE;
 }
 
-/* Speicher der Region anlegen bzw. auf mindestens (w,h) vergrößern (Inhalt geht dabei verloren). */
+/* Allocate region storage or grow it to at least (w,h) (contents are lost). */
 static BOOL region_speicher(struct region *r, int w, int h)
 {
     GLint alt_rb = 0;
@@ -173,11 +173,11 @@ static BOOL region_speicher(struct region *r, int w, int h)
     p_BindRenderbuffer(GL_RENDERBUFFER_, alt_rb);
     r->w = w;
     r->h = h;
-    TRACE("Region-Speicher %ux%u (Bits %#x) → %s\n", w, h, r->bits, status == GL_FRAMEBUFFER_COMPLETE_ ? "OK" : "UNVOLLSTÄNDIG");
+    TRACE("Region storage %ux%u (bits %#x) -> %s\n", w, h, r->bits, status == GL_FRAMEBUFFER_COMPLETE_ ? "OK" : "INCOMPLETE");
     return status == GL_FRAMEBUFFER_COMPLETE_;
 }
 
-/* Puffer des Standard-Framebuffers zu den Farb-Bits (einfach gepuffert: immer GL_FRONT). */
+/* Default framebuffer buffer for the color bits (single-buffered: always GL_FRONT). */
 static GLenum standard_puffer(unsigned bits)
 {
     GLboolean doppelt = GL_FALSE;
@@ -186,7 +186,7 @@ static GLenum standard_puffer(unsigned bits)
     return (bits & WGL_BACK_COLOR_BUFFER_BIT_ARB) ? GL_BACK : GL_FRONT;
 }
 
-/* Kopiert ein Rechteck zwischen Standard-Framebuffer und Region. speichern = TRUE: Fenster → Region. */
+/* Copies a rectangle between the default framebuffer and the region. speichern = TRUE: window -> region. */
 static BOOL region_blit(struct region *r, BOOL speichern, int sx, int sy, int w, int h, int dx, int dy)
 {
     GLint read_fb = 0, draw_fb = 0, read_buf = GL_BACK, draw_buf = GL_BACK;
@@ -247,7 +247,7 @@ static BOOL region_blit(struct region *r, BOOL speichern, int sx, int sy, int w,
     p_BlitFramebuffer(sx, sy, sx + w, sy + h, dx, dy, dx + w, dy + h, maske, GL_NEAREST);
     fehler = r_glGetError();
 
-    /* Zustand wiederherstellen: erst Lese-/Zeichenpuffer des Standard-Framebuffers, dann Bindungen. */
+    /* Restore state: first read/draw buffers of the default framebuffer, then bindings. */
     p_BindFramebuffer(GL_FRAMEBUFFER_, 0);
     r_glReadBuffer(read_buf);
     p_DrawBuffer(draw_buf);
@@ -262,8 +262,8 @@ static BOOL region_blit(struct region *r, BOOL speichern, int sx, int sy, int w,
     if (srgb) p_Enable(GL_FRAMEBUFFER_SRGB_);
 
     if (speichern ? OFT_PROTOKOLLIEREN(br_saves) : OFT_PROTOKOLLIEREN(br_restores))
-        TRACE("Region %s #%u: (%d,%d %dx%d) → (%d,%d), Bits %#x, Puffer %#x, GL-Fehler %#x\n",
-              speichern ? "speichern" : "wiederherstellen", speichern ? br_saves : br_restores,
+        TRACE("Region %s #%u: (%d,%d %dx%d) -> (%d,%d), bits %#x, buffer %#x, GL error %#x\n",
+              speichern ? "save" : "restore", speichern ? br_saves : br_restores,
               sx, sy, w, h, dx, dy, r->bits, puffer, fehler);
     return fehler == GL_NO_ERROR;
 }
@@ -281,7 +281,7 @@ static GLuint APIENTRY ktx_NewBufferRegion(GLenum typ)
     unsigned id;
     if (!br_bereit() || typ > KTX_STENCIL) return 0;
     id = region_neu(bits[typ]);
-    TRACE("glNewBufferRegion(Typ %u) → %u\n", typ, id);
+    TRACE("glNewBufferRegion(type %u) -> %u\n", typ, id);
     return id;
 }
 
@@ -308,7 +308,7 @@ static HANDLE WINAPI arb_CreateBufferRegion(HDC hdc, int ebene, UINT typ)
     unsigned id;
     if (ebene != 0 || !typ || (typ & ~0xfu) || !br_bereit()) return NULL;
     id = region_neu(typ);
-    TRACE("wglCreateBufferRegionARB(%p, Typ %#x) → %u\n", hdc, typ, id);
+    TRACE("wglCreateBufferRegionARB(%p, type %#x) -> %u\n", hdc, typ, id);
     return id ? (HANDLE)(UINT_PTR)id : NULL;
 }
 
@@ -329,7 +329,7 @@ static BOOL WINAPI arb_RestoreBufferRegion(HANDLE h, int x, int y, int w, int hh
     return r ? region_blit(r, FALSE, xs, ys, w, hh, x, y) : FALSE;
 }
 
-/* ---- Erweiterungs-Strings ---- */
+/* ---- Extension strings ---- */
 static const char *(WINAPI *r_GetExtensionsStringARB)(HDC);
 static const char *(WINAPI *r_GetExtensionsStringEXT)(void);
 
@@ -372,7 +372,7 @@ static const GLubyte *gl_extensions_mit_ktx(const GLubyte *s)
     return (const GLubyte *)mit_zusatz((const char *)s, "GL_KTX_buffer_region", &b, &c);
 }
 
-/* Liefert eigene Funktionen für alle Buffer-Region-Namen (mit/ohne ARB/EXT-Suffix), sonst NULL. */
+/* Returns our own functions for all buffer-region names (with/without ARB/EXT suffix), otherwise NULL. */
 static PROC bufregion_proc(const char *name, PROC mesa)
 {
     static const struct { const char *name; PROC f; } tab[] = {

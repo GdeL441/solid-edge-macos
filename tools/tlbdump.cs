@@ -1,5 +1,5 @@
-// Gibt Enums und Schnittstellen (Methoden/Eigenschaften mit Parametern) einer Typbibliothek als Text aus.
-// Aufruf: tlbdump.exe <datei.tlb> > ausgabe.txt   (Nachschlagen der Solid-Edge-API ohne SDK)
+// Prints enums and interfaces (methods/properties with parameters) of a type library as text.
+// Usage: tlbdump.exe <file.tlb> > output.txt   (for looking up the Solid Edge API without SDK)
 using System;
 using System.Runtime.InteropServices;
 using TYPEDESC = System.Runtime.InteropServices.ComTypes.TYPEDESC;

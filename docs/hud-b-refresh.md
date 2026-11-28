@@ -1,186 +1,186 @@
-# Spur (b): Wie das HUD das Neuzeichnen anstößt, und wo es unter Wine abreißt
+# Track (b): How the HUD Triggers Redraws, and Where It Breaks Under Wine
 
-Stand 2026-11-01. Statische Analyse (objdump, Python `-I`) plus Auswertung des vorhandenen Relay-Logs
-`logs/mesa-zink-trace-mesa-22.0.3-p.log` (Ziehphase ab Zeile 1592872, Prozess `016c`). Kein eigener Wine-Lauf.
-Adressen sind RVAs (Image-Basis 0x180000000), „belegt“ = im Code bzw. Log gelesen, „vermutet“ = Schluss ohne
-vollständigen Beleg.
+As of 2026-11-01. Static analysis (`objdump`, Python `-I`) plus evaluation of the existing relay log
+`logs/mesa-zink-trace-mesa-22.0.3-p.log` (drag phase starting at line 1592872, process `016c`). No separate Wine run.
+Addresses are RVAs (image base 0x180000000); “verified” = read in code or log, “inferred” = conclusion without
+complete proof.
 
-## Kurzfassung
+## Summary
 
-1. **HUD_REFRESH wird nicht von FlushBuffers abgearbeitet, sondern vom HUDController selbst.** Jede Nachricht an das
-   3D-Fenster läuft zuerst durch `JView`-vtable+0x80 (view 0x19740). Dieser Vorfilter reicht unbehandelte Nachrichten
-   an **`IHUDController::OnMessage`** (Visual 0x1f8120) weiter. Bei HUD_REFRESH zeichnet `OnMessage` die betroffene
-   Region **sofort** über den Hilite-Weg von `render.dll`, also über denselben Weg wie die funktionierende
-   Hover-Hervorhebung.
-2. **Diese Weitergabe gibt es nur, wenn JView+0x4d0 (der HUD-Controller der Ansicht) gesetzt ist** (view 0x19e09–0x19e14).
-   JView+0x4d0 wird nur in view 0x19b0b–0x19c0a gesetzt, unter `JGetBufferRegionLevel(Merkmale) > 1`. Das ist genau
-   die Würfel-Bedingung aus Spur (c).
-   - **Vermutet, gut begründet:** Würfel und Rechteck haben **eine** gemeinsame Ursache: JView+0x4d0 bleibt 0.
-   - Das Rechteck legt sich seinen Controller zwar über corevw selbst an (JCoreView+0x4408), und corevw postet auch
-     HUD_REFRESH (gemessen: 4×). Aber die Nachricht erreicht den Controller nie, weil JView sie ohne +0x4d0 nicht
-     weiterreicht. Danach schluckt sie `JView::WindowProc`.
-3. Die Wine-typischen Fallen sind laut Log **ausgeschlossen**: Die registrierte Nachricht wird zugestellt
-   (4× `window proc … msg=c1d6` an 000500DE), es gibt nur einen Thread, keinen PostThreadMessage und keinen Timer im
-   Spiel. Die 44 `InvalidateRect` zielen nicht auf das 3D-Fenster, und es kommt kein `WM_PAINT` an 000500DE.
-4. **Ein Relay-Lauf (nur user32/gdi32) entscheidet**, ob `HUDController::OnMessage` erreicht wird. Siehe Abschnitt 5.
+1. **HUD_REFRESH is not handled by FlushBuffers, but by HUDController itself.** Every message to the
+   3D window first passes through `JView`-vtable+0x80 (view 0x19740). This pre-filter forwards unhandled messages
+   to **`IHUDController::OnMessage`** (Visual 0x1f8120). On HUD_REFRESH, `OnMessage` redraws the affected
+   region **immediately** via `render.dll`'s hilite path — the exact same path as the working
+   hover highlighting.
+2. **This forwarding only happens when JView+0x4d0 (the view's HUD controller) is set** (view 0x19e09–0x19e14).
+   JView+0x4d0 is only set in view 0x19b0b–0x19c0a, when `JGetBufferRegionLevel(features) > 1`. That is the exact
+   view-cube condition from Track (c).
+   - **Inferred, well-supported:** View cube and selection rectangle share **one** root cause: JView+0x4d0 stays 0.
+   - The rectangle does create its own controller via corevw (JCoreView+0x4408), and corevw also posts
+     HUD_REFRESH (measured: 4×). However, the message never reaches the controller because JView does not forward it
+     without +0x4d0. Afterward `JView::WindowProc` swallows it.
+3. The typical Wine pitfalls are **ruled out** according to the log: the registered message is delivered
+   (4× `window proc … msg=c1d6` to 000500DE), there is only one thread, no PostThreadMessage, and no timer
+   involved. The 44 `InvalidateRect` calls do not target the 3D window, and no `WM_PAINT` arrives at 000500DE.
+4. **One relay run (user32/gdi32 only) will decide** whether `HUDController::OnMessage` is reached. See Section 5.
 
-## 1. Zuordnung der Messwerte (belegt)
+## 1. Mapping the Measurements (Verified)
 
-Modulbasen aus den `trace:loaddll`-Zeilen des Logs (Prozess 016c; 21d0 ist ein zweiter Prozess):
+Module bases from the `trace:loaddll` lines of the log (process 016c; 21d0 is a second process):
 Visual.dll 0x1030C0000, render.dll 0x1042B0000, corevw.dvx 0x109740000, view.dvx 0x159010000,
 jengine.dll 0x100A20000, control.dll 0x101320000, ACASM.DCX 0x10A2F0000.
 
-| Log | Modul+RVA | Bedeutung |
+| Log | Module+RVA | Meaning |
 |---|---|---|
-| `RegisterWindowMessageW(HUD_REFRESH)` → 0xC1D6, ret 1030d3cb1 | Visual+0x13cb1 | statischer Initialisierer (je Modul eigene Variable) |
-| `PostMessageW(000500de, c1d6)` ret 10979eaea | corevw+0x5eaea | `IHUDTransient::Add` (0x5e970), Rechteck-Start |
-| `PostMessageW(000500de, c1d6)` ret 10979f282 | corevw+0x5f282 | Gegenstück `Remove` (Funktion 0x5f110), bei WM_LBUTTONUP |
-| `ReleaseCapture` ret 103508612 | Visual+0x448612 | in `JDisplayWindowProc`-Umfeld, bei WM_LBUTTONUP |
+| `RegisterWindowMessageW(HUD_REFRESH)` → 0xC1D6, ret 1030d3cb1 | Visual+0x13cb1 | static initializer (each module has its own variable) |
+| `PostMessageW(000500de, c1d6)` ret 10979eaea | corevw+0x5eaea | `IHUDTransient::Add` (0x5e970), rectangle start |
+| `PostMessageW(000500de, c1d6)` ret 10979f282 | corevw+0x5f282 | counterpart `Remove` (function 0x5f110), on WM_LBUTTONUP |
+| `ReleaseCapture` ret 103508612 | Visual+0x448612 | in `JDisplayWindowProc` area, on WM_LBUTTONUP |
 | `PostMessageW(…, c07f/c0c8/c0b3)` ret 10aa8ec21/10aa97791/10aa8fb37 | ACASM.DCX+0x79ec21/0x7a7791/0x79fb37 | `SetFocusToGraphicView`, `SelectToolNoObjectLocated`, `FenceObjectsLocated` |
-| 1320× `KillTimer`, 104× `SetTimer(000500de)` | ACASM.DCX+0x79fe58…0x7a01e5 | Timer des Auswahlbefehls je Mausbewegung |
-| Fensterprozedur von 000500DE = 0x159033E40 | view+0x23e40 | **000500DE ist das JView-Fenster (3D-Ansicht)** |
+| 1320× `KillTimer`, 104× `SetTimer(000500de)` | ACASM.DCX+0x79fe58…0x7a01e5 | select command's timer per mouse move |
+| Window proc of 000500DE = 0x159033E40 | view+0x23e40 | **000500DE is the JView window (3D viewport)** |
 
-Nebenbefund (belegt): Der aktive Auswahlbefehl ist **`JAsmSmartLocateCmd` in ACASM.DCX** (RTTI
-`.?AVJAsmSmartLocateCmd@@`, `.?AVHUDGraphic@@`, `.?AVHUDClient@@`, Quelle `aLocate\DEV\SMLOCATE.CPP`) und nicht
-`JMSmartLocateCmd` in partDcx.dll. Der Aufbau ist gleich (HUDGraphic + HUDClient + IHUDTransient), die
-partDcx-Adressen im Hauptdokument passen aber nicht zu diesem Lauf.
+Side finding (verified): The active select command is **`JAsmSmartLocateCmd` in ACASM.DCX** (RTTI
+`.?AVJAsmSmartLocateCmd@@`, `.?AVHUDGraphic@@`, `.?AVHUDClient@@`, source `aLocate\DEV\SMLOCATE.CPP`) and not
+`JMSmartLocateCmd` in partDcx.dll. The structure is identical (HUDGraphic + HUDClient + IHUDTransient), but the
+partDcx addresses in the main document do not match this run.
 
-Ablauf je Zug (Log-Zeilen relativ zu 1592872): WM_LBUTTONDOWN (1825) → c07f → WM_TIMER 2 → c0c8 → **Add + Post
-HUD_REFRESH (2520)** → rund 165× WM_NCHITTEST/WM_SETCURSOR/WM_MOUSEMOVE → WM_LBUTTONUP (7607) → ReleaseCapture →
-**Remove + Post HUD_REFRESH** → c0b3. Die Nachricht c1d6 wird jedes Mal an view+0x23e40 zugestellt. Danach gibt es
-**keinen** einzigen GL-Aufruf, kein `WM_PAINT` an 000500DE und kein `InvalidateRect` auf 000500DE.
-Die 44 `InvalidateRect` gehen an Fenster der Toolkit-Oberfläche (ret ToolkitPro2410…+0x1bd8dc usw.).
+Sequence per drag (log lines relative to 1592872): WM_LBUTTONDOWN (1825) → c07f → WM_TIMER 2 → c0c8 → **Add + Post
+HUD_REFRESH (2520)** → ~165× WM_NCHITTEST/WM_SETCURSOR/WM_MOUSEMOVE → WM_LBUTTONUP (7607) → ReleaseCapture →
+**Remove + Post HUD_REFRESH** → c0b3. Message c1d6 is delivered to view+0x23e40 every time. Afterward there is
+**not a single** GL call, no `WM_PAINT` to 000500DE, and no `InvalidateRect` on 000500DE.
+The 44 `InvalidateRect` calls target Toolkit UI windows (ret ToolkitPro2410…+0x1bd8dc, etc.).
 
-## 2. Die Kette HUD_REFRESH → Zeichnen
+## 2. The Chain HUD_REFRESH → Drawing
 
 ```
-corevw 0x5e970  IHUDTransient::Add: Container {…-8006}->Add, dann PeekMessageW(hwnd=JCoreView+0x1e40,
-                HUD_REFRESH, PM_NOREMOVE) und, falls nichts ansteht, PostMessageW(hwnd, HUD_REFRESH, 0, 0)  [belegt]
-        │  Nachrichtenschleife (Thread 016c) → DispatchMessage
+corevw 0x5e970  IHUDTransient::Add: container {…-8006}->Add, then PeekMessageW(hwnd=JCoreView+0x1e40,
+                HUD_REFRESH, PM_NOREMOVE) and, if none pending, PostMessageW(hwnd, HUD_REFRESH, 0, 0)     [verified]
+        │  message loop (thread 016c) → DispatchMessage
         ▼
-view 0x23f30    JView::WindowProc. Vor jeder Fallunterscheidung (0x242af–0x242cc):
-                r = this->vtbl[0x80](this, hwnd, msg, wParam, lParam); r ≠ 0 → DefWindowProc, fertig   [belegt]
+view 0x23f30    JView::WindowProc. Before any switch (0x242af–0x242cc):
+                r = this->vtbl[0x80](this, hwnd, msg, wParam, lParam); r ≠ 0 → DefWindowProc, done        [verified]
         ▼
-view 0x19740    JView-vtable+0x80 („Vorfilter“, vtable .?AVJView@@ 0x5ee18 Slot +0x80)                [belegt]
-                · 0x19b0b–0x19c0a: holt den HUD-Controller nach JView+0x4d0, nur bei
-                  JGetBufferRegionLevel(JView+0x48c) > 1 (sonst bleibt +0x4d0 = 0; Details: hud-c-controller.md)
-                · 0x19e09–0x19e14: **JView+0x4d0 == 0 → Sprung 0x1bdfb, Rückgabe „nicht behandelt“**
-                · 0x1a32c ff.: Vergleich mit weiteren registrierten Nachrichten, Rest landet bei 0x1bb30
+view 0x19740    JView-vtable+0x80 (“pre-filter”, vtable .?AVJView@@ 0x5ee18 slot +0x80)                   [verified]
+                · 0x19b0b–0x19c0a: fetches HUD controller into JView+0x4d0, only if
+                  JGetBufferRegionLevel(JView+0x48c) > 1 (otherwise +0x4d0 stays 0; details: hud-c-controller.md)
+                · 0x19e09–0x19e14: **JView+0x4d0 == 0 → jump 0x1bdfb, returns “not handled”**
+                · 0x1a32c ff.: comparison with other registered messages, rest lands at 0x1bb30
                 · 0x1bb63–0x1bb92: JView+0x4d0 → IHUDController vtable+0x48 (hwnd, msg, wParam, lParam)
         ▼
-Visual 0x1f9240 XIHUDController Slot +0x48 = Sprung auf HUDController-vtable+0x40                         [belegt]
-Visual 0x1f8120 HUDController::OnMessage (vtable .?AVHUDController@@ 0x67d418 Slot +0x40)                 [belegt]
+Visual 0x1f9240 XIHUDController slot +0x48 = jump to HUDController-vtable+0x40                              [verified]
+Visual 0x1f8120 HUDController::OnMessage (vtable .?AVHUDController@@ 0x67d418 slot +0x40)                 [verified]
                 msg == HUD_REFRESH (0x1f8263):
-                · alle anstehenden HUD_REFRESH mit PeekMessageW(PM_REMOVE) entfernen (0x1f82a2)
-                · GetUpdateRect(hwnd, NULL, FALSE) ≠ 0 → nichts tun (WM_PAINT zeichnet ohnehin alles) (0x1f82c6)
+                · drain all pending HUD_REFRESH with PeekMessageW(PM_REMOVE) (0x1f82a2)
+                · GetUpdateRect(hwnd, NULL, FALSE) ≠ 0 → do nothing (WM_PAINT redraws everything anyway) (0x1f82c6)
                 · view->vtbl[0x38] → QI {cb038050-…} → QI {ff156300-…} = IJRHilite;
-                  nur wenn dieses IJRHilite in der Controller-Liste +0x70 steht (also per Attach angemeldet):
-                · IJRHilite->vtbl[0x90](id) (0x1f847e), Rückgabe 0x41001 („behandelt“)
-                WM_MOUSEMOVE/Buttons/WM_MOUSEHOVER/-LEAVE: Treffertest der Widgets; bei Änderung selbst
-                PostMessageW(HUD_REFRESH) (0x1f8f82/0x1f8fd0) oder direkt IJRHilite+0x90 (0x1f901e)
+                  only if this IJRHilite is in controller list +0x70 (i.e., registered via Attach):
+                · IJRHilite->vtbl[0x90](id) (0x1f847e), returns 0x41001 (“handled”)
+                WM_MOUSEMOVE/Buttons/WM_MOUSEHOVER/-LEAVE: hit-test widgets; on change either
+                PostMessageW(HUD_REFRESH) (0x1f8f82/0x1f8fd0) or directly IJRHilite+0x90 (0x1f901e)
         ▼
-render 0x1afd00 IJRHiliteImp@JRenderRec Slot +0x90 (JRenderRec+0x18, Konstruktor 0x1ae5ba):
-                JRenderRec::SendRecorderOpcode(12, id−1) (0x1b1930)                                       [belegt]
+render 0x1afd00 IJRHiliteImp@JRenderRec slot +0x90 (JRenderRec+0x18, constructor 0x1ae5ba):
+                JRenderRec::SendRecorderOpcode(12, id−1) (0x1b1930)                                       [verified]
         ▼
-render 0x1a3d0  JCanvas::SendOpcode (JCanvas-vtable 0x1d79c8 Slot +0x60), Opcode 12 → 0x1a822
-                → JCanvas+8 vtable+0x10 = 0x18ff0                                                          [belegt]
-render 0x18ff0  Rechteck der Grafik holen; nur bei JCanvas+0x108 ≠ 0: JCanvas vtable+0xc0 = 0x1b310        [belegt]
-render 0x1b310  Region sofort neu zeichnen (Backing-Store-Restore, Overlay, SwapBuffers 0x1b4a8)           [belegt: Aufrufe;
-                                                                                                          Einzelheiten nicht analysiert]
+render 0x1a3d0  JCanvas::SendOpcode (JCanvas-vtable 0x1d79c8 slot +0x60), opcode 12 → 0x1a822
+                → JCanvas+8 vtable+0x10 = 0x18ff0                                                         [verified]
+render 0x18ff0  fetch graphic's rect; only if JCanvas+0x108 ≠ 0: JCanvas vtable+0xc0 = 0x1b310            [verified]
+render 0x1b310  redraw region immediately (backing-store restore, overlay, SwapBuffers 0x1b4a8)           [verified: calls;
+                                                                                                           details not analyzed]
 ```
 
-Damit ist auch geklärt, **wer `FlushBuffers` aufruft**:
-- `JCanvas::FlushBuffers` (0x15800, vtable+0x180) wird von `JCanvas::SendOpcode` bei **Opcode 5** (0x1a575–0x1a58c)
-  und von JCanvas-vtable+0x140 (0x153d0, Puffer-Auffrischung, Schalter `ENABLE_LEGACY_BUFFER_REFRESH`) aufgerufen.
-  Der Weg ist also derselbe Recorder-Opcode-Weg (`SendRecorderOpcode`), nur mit einem anderen Opcode. [belegt]
-- FlushBuffers ist die **volle** Ausgabe. Es entfernt anstehende HUD_REFRESH nur, weil ein vollständiges Bild das HUD
-  ohnehin enthält. Am Ende stellt es bei Bedarf `InvalidateRect` + `PostMessageW(DeferPaint)` ein (0x163ec–0x16423).
-  **Es ist nicht der Verbraucher von HUD_REFRESH.** Die Annahme in `rechteck-und-wuerfel.md` 6.2, gezeichnet werde
-  „erst über FlushBuffers“, ist damit überholt. [belegt]
-- `DeferPaint` (0xC094) verarbeitet `JView::WindowProc` bei 0x246e1: Zähler JView+0x488, beim ersten Mal
-  `InvalidateRect(hwnd, NULL, TRUE)`. Im Ziehbereich wird DeferPaint nicht gepostet (nur in der Ladephase,
-  jengine+0x56110). [belegt]
+This also clarifies **who calls `FlushBuffers`**:
+- `JCanvas::FlushBuffers` (0x15800, vtable+0x180) is called by `JCanvas::SendOpcode` on **opcode 5** (0x1a575–0x1a58c)
+  and by JCanvas-vtable+0x140 (0x153d0, buffer refresh, switch `ENABLE_LEGACY_BUFFER_REFRESH`).
+  So it uses the same recorder-opcode path (`SendRecorderOpcode`), just with a different opcode. [verified]
+- FlushBuffers is the **full** render pass. It removes pending HUD_REFRESH messages only because a full frame already
+  includes the HUD. At the end it posts `InvalidateRect` + `PostMessageW(DeferPaint)` if needed (0x163ec–0x16423).
+  **It is not the consumer of HUD_REFRESH.** The assumption in `rechteck-und-wuerfel.md` 6.2 that drawing happens
+  “only via FlushBuffers” is therefore superseded. [verified]
+- `DeferPaint` (0xC094) is handled by `JView::WindowProc` at 0x246e1: counter JView+0x488, on first occurrence
+  `InvalidateRect(hwnd, NULL, TRUE)`. During dragging, DeferPaint is not posted (only in the load phase,
+  jengine+0x56110). [verified]
 
-## 3. Wo es abreißt
+## 3. Where It Breaks
 
-| Glied | Bewertung |
+| Link | Assessment |
 |---|---|
-| Post von HUD_REFRESH (corevw Add/Remove) | **läuft** (Log) |
-| Zustellung an JView::WindowProc (registrierte Nachricht, gleicher Thread) | **läuft** (Log: 4× `msg=c1d6` an view+0x23e40) |
-| Vorfilter view 0x19740 → HUDController::OnMessage | **Hauptkandidat:** nur mit JView+0x4d0 ≠ 0. Ohne diesen Wert endet der Vorfilter bei 0x19e14, und die Nachricht fällt bis 0x26570 durch, wo sie geschluckt wird |
-| `GetUpdateRect ≠ 0` blockiert | unwahrscheinlich: Im Ziehbereich kommt kein WM_PAINT an 000500DE, die Update-Region ist also leer |
-| IJRHilite nicht in Controller-Liste +0x70 (kein Attach) | Folgefehler desselben Kandidaten: Das Attach (view 0x19e3f) hängt ebenfalls an JView+0x4d0 |
-| JCanvas+0x108 == 0 | unwahrscheinlich: Dasselbe Feld prüft FlushBuffers, und die Szene wird ausgegeben |
-| Zeichnen in 0x1b310 | unwahrscheinlich: dieselbe Maschinerie wie Hover, und Hover funktioniert |
+| Post of HUD_REFRESH (corevw Add/Remove) | **works** (log) |
+| Delivery to JView::WindowProc (registered message, same thread) | **works** (log: 4× `msg=c1d6` to view+0x23e40) |
+| Pre-filter view 0x19740 → HUDController::OnMessage | **Main suspect:** only when JView+0x4d0 ≠ 0. Without this value, the pre-filter exits at 0x19e14, and the message falls through to 0x26570 where it is swallowed |
+| Blocked by `GetUpdateRect ≠ 0` | unlikely: during dragging no WM_PAINT arrives at 000500DE, so the update region is empty |
+| IJRHilite not in controller list +0x70 (no Attach) | Consequence of the same suspect: Attach (view 0x19e3f) also depends on JView+0x4d0 |
+| JCanvas+0x108 == 0 | unlikely: FlushBuffers checks the same field, and the scene is rendered |
+| Drawing in 0x1b310 | unlikely: same machinery as hover, and hover works |
 
-**Stützendes Indiz (belegt, aber nicht beweisend):** Während der Mausbewegungen postet `HUDController::OnMessage`
-selbst nie HUD_REFRESH (kein `PostMessageW` aus Visual+0x1f8f82 bzw. 0x1f8fd0, also ret 1032b8f88 bzw. 1032b8fd6).
-Ohne Würfel-Widget wäre das allerdings auch bei laufendem OnMessage möglich.
+**Supporting clue (verified, though not conclusive):** During mouse moves, `HUDController::OnMessage` never posts
+HUD_REFRESH itself (no `PostMessageW` from Visual+0x1f8f82 or 0x1f8fd0, i.e., ret 1032b8f88 or 1032b8fd6).
+Without a view-cube widget, however, that could also happen with OnMessage running.
 
-**Warum genau Wine (vermutet, gehört zu Spur c):** `JGetBufferRegionLevel` verlangt Merkmal-Bit 16
-(`JRENDER_HARDWARE_BACKINGSTORE`). Unter Mesa fehlen `WGL_ARB_buffer_region` und `GL_KTX_buffer_region`, siehe
-`hud-c-controller.md` 3.3. Ergänzend zu Spur (c): JView liest die Merkmale nur einmal. Bei view 0x198f8 holt es
-+0x48c nur, solange der Wert 0 ist. Der Startwert des Render-Managers 0x0100D007 ist aber ≠ 0. Liest JView die Merkmale
-bei seiner ersten Nachricht, bevor render 0x194269 den endgültigen Wert schreibt, bleibt der Wert ohne Bit 16 für immer
-im Zwischenspeicher. Wer Bit 16 per Vorschaltung nachrüstet, muss deshalb sicherstellen, dass es **vor** der ersten
-JView-Nachricht feststeht, oder JView+0x48c muss neu gelesen werden.
+**Why specifically Wine (inferred, belongs to Track c):** `JGetBufferRegionLevel` requires feature bit 16
+(`JRENDER_HARDWARE_BACKINGSTORE`). Under Mesa, `WGL_ARB_buffer_region` and `GL_KTX_buffer_region` are missing, see
+`hud-c-controller.md` 3.3. In addition to Track (c): JView reads the features only once. At view 0x198f8 it fetches
++0x48c only as long as the value is 0. However, the RenderManager's initial value 0x0100D007 is ≠ 0. If JView reads
+the features on its first message before render 0x194269 writes the final value, the value without bit 16 remains
+cached forever. Anyone retrofitting bit 16 via the wrapper must therefore ensure it is set **before** the first
+JView message, or JView+0x48c must be re-read.
 
-Nicht zutreffend (belegt): eine Nachrichtenschleife ohne Idle-Lauf (im Ziehbereich laufen 11× `WM_IDLEUPDATECMDUI`,
-OnIdle läuft also), `PostThreadMessage`, Zeichnen aus einem Nebenthread (alles auf 016c), Timerauflösung (das HUD nutzt
-keinen Timer; die Timer gehören zu ACASM) und der `PM_QS_PAINT`-Filter (kommt nicht vor).
+Ruled out (verified): a message loop without idle processing (11× `WM_IDLEUPDATECMDUI` run during dragging, so
+OnIdle runs), `PostThreadMessage`, drawing from a secondary thread (everything on 016c), timer resolution (the HUD
+uses no timer; the timers belong to ACASM), and the `PM_QS_PAINT` filter (does not occur).
 
-## 4. Vorschlag
+## 4. Proposal
 
-Es gibt keine eigene Code-Änderung für Spur (b): Der Mechanismus ist intakt, solange JView+0x4d0 gesetzt ist. Die
-Änderung gehört zu Spur (c), also Bit 16 bzw. Buffer-Region melden und emulieren, unter Beachtung des Zwischenspeichers
-JView+0x48c (Abschnitt 3). Vorher bestätigt **ein** Relay-Lauf, dass beide Symptome an derselben Stelle abreißen.
+There is no separate code change for Track (b): the mechanism is intact as long as JView+0x4d0 is set. The fix
+belongs to Track (c), i.e., advertising and emulating bit 16 / buffer regions while accounting for the cache
+JView+0x48c (Section 3). Beforehand, **one** relay run confirms that both symptoms break at the same spot.
 
-## 5. Der eine Messlauf (Relay nur user32/gdi32)
+## 5. The One Measurement Run (Relay user32/gdi32 Only)
 
-Begründung: `HUDController::OnMessage` ruft bei jedem HUD_REFRESH `GetUpdateRect(hwnd, NULL, FALSE)` auf, und zwar
-von Visual+0x1f82c6, Rücksprung **Visual+0x1f82cc**. Sonst ruft im 3D-Fenster nur FlushBuffers diese Funktion auf
-(render+0x16571, Rücksprung render+0x16577); dort steht davor `GetClipBox` (gdi32, render+0x163c3).
+Rationale: `HUDController::OnMessage` calls `GetUpdateRect(hwnd, NULL, FALSE)` on every HUD_REFRESH, from
+Visual+0x1f82c6, return address **Visual+0x1f82cc**. Otherwise in the 3D window only FlushBuffers calls this function
+(render+0x16571, return address render+0x16577); there it is preceded by `GetClipBox` (gdi32, render+0x163c3).
 
-Solid Edge beenden, Filter setzen:
+Quit Solid Edge, set filter:
 
 ```bash
 cd ~/solidedge && source env.sh && "$WINESERVER" -k && "$WINE" reg add 'HKCU\Software\Wine\Debug' /v RelayInclude /t REG_SZ /d 'user32.GetUpdateRect;user32.PostMessageW;user32.InvalidateRect;gdi32.GetClipBox' /f
 ```
 
-Starten wie beim letzten Lauf:
+Launch as in the previous run:
 
 ```bash
 cd ~/solidedge && MEMDC_GL_FRONT_FLUSH=1 MESA_WRAPPER=1 MEMDC_GL_DEBUG=1 MESA_DIR=runtime/mesa-22.0.3-p SE_TESTDATEI='C:\Program Files\Siemens\Solid Edge 2026\Training\block.par' WINEDEBUG_EXTRA=+relay ./mesa-test.sh zink 150
 ```
 
-Nach dem Laden `wc -l` (Wert A), zwei langsame Rechteck-Züge, erneut `wc -l` (Wert B). Danach die Basen prüfen
-(Visual und render können anders liegen):
+After loading, check `wc -l` (value A), perform two slow rectangle drags, check `wc -l` again (value B). Then
+check the module bases (Visual and render may be at different addresses):
 
 ```bash
 L=<Log>; grep -a "trace:loaddll" $L | grep -a -E 'Visual.dll|RENDER.DLL|view.dvx' | grep -a '^016c'
 sed -n 'A,Bp' $L | grep -a '^016c' | grep -a -E 'GetUpdateRect|GetClipBox|PostMessageW\(000500de|msg=0x0000c1d6|msg=c1d6' | head -100
 ```
 
-Erwartete Rücksprungadressen bei den Basen dieses Logs: OnMessage-HUD_REFRESH `ret=1032b82cc`, OnMessage-Mausweg
-`ret=1032b8fe8`, FlushBuffers `GetUpdateRect ret=1042c6577` bzw. `GetClipBox ret=1042c63c9`.
+Expected return addresses for the bases in this log: OnMessage HUD_REFRESH `ret=1032b82cc`, OnMessage mouse path
+`ret=1032b8fe8`, FlushBuffers `GetUpdateRect ret=1042c6577` or `GetClipBox ret=1042c63c9`.
 
-| Befund im Ziehbereich | Bedeutung | Nächster Schritt |
+| Finding in drag range | Meaning | Next step |
 |---|---|---|
-| Nach jedem `msg=c1d6` an 000500DE **kein** `GetUpdateRect(000500de,…) ret=Visual+0x1f82cc` | OnMessage wird nie erreicht: **JView+0x4d0 = 0**, also dieselbe Ursache wie beim Würfel | Änderung aus Spur (c) (Bit 16 bzw. Buffer-Region), Zwischenspeicher +0x48c beachten |
-| `GetUpdateRect … ret=Visual+0x1f82cc` mit `retval=00000000`, aber keine GL-Aktivität | OnMessage läuft, aber das IJRHilite steht nicht in der Controller-Liste (kein Attach) oder JCanvas+0x108 = 0 | statisch Visual 0x1f9740 (Attach) bzw. render 0x18ff0 weiter verfolgen |
-| `GetUpdateRect … ret=Visual+0x1f82cc` mit `retval≠0` | Wine hält im 3D-Fenster eine nicht leere Update-Region, das HUD wird bewusst übersprungen | Update-Region-Behandlung (BeginPaint/ValidateRect) im WM_PAINT-Weg von JView bzw. winemac prüfen |
+| After each `msg=c1d6` to 000500DE, **no** `GetUpdateRect(000500de,…) ret=Visual+0x1f82cc` | OnMessage is never reached: **JView+0x4d0 = 0**, same root cause as the view cube | Change from Track (c) (bit 16 / buffer region), watch cache +0x48c |
+| `GetUpdateRect … ret=Visual+0x1f82cc` with `retval=00000000`, but no GL activity | OnMessage runs, but IJRHilite is not in the controller list (no Attach) or JCanvas+0x108 = 0 | Statically trace Visual 0x1f9740 (Attach) or render 0x18ff0 |
+| `GetUpdateRect … ret=Visual+0x1f82cc` with `retval≠0` | Wine holds a non-empty update region on the 3D window; the HUD is intentionally skipped | Check update-region handling (BeginPaint/ValidateRect) in JView's WM_PAINT path or winemac |
 
-Filter danach entfernen:
+Remove filter afterward:
 
 ```bash
 cd ~/solidedge && source env.sh && "$WINE" reg delete 'HKCU\Software\Wine\Debug' /v RelayInclude /f
 ```
 
-## Arbeitsdateien
+## Working Files
 
-Im Scratchpad `<scratch>/re-b/`:
-- `rwm.py` (RegisterWindowMessage-Aufrufe → String und Variable), `xr.py` (Verwendungen globaler Variablen),
-  `addr.py` + `mods.txt` (Log-Adresse → Modul+RVA);
-- Listings: `v_26570.txt` (JView::WindowProc), `v_19740.txt` (JView-Vorfilter), `vis_1f8120.txt`
-  (HUDController::OnMessage), `cv_5e970.txt`/`cv_5e400.txt`/`cv_5ed10.txt` (corevw HUD-Transient),
+In scratchpad `<scratch>/re-b/`:
+- `rwm.py` (RegisterWindowMessage calls → string and variable), `xr.py` (global variable usages),
+  `addr.py` + `mods.txt` (log address → module+RVA);
+- Listings: `v_26570.txt` (JView::WindowProc), `v_19740.txt` (JView pre-filter), `vis_1f8120.txt`
+  (HUDController::OnMessage), `cv_5e970.txt`/`cv_5e400.txt`/`cv_5ed10.txt` (corevw HUD transient),
   `r_1a3d0.txt` (JCanvas::SendOpcode), `r_op12.txt`, `r_c0.txt`.

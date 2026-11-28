@@ -1,22 +1,22 @@
 /*
- * wglUseFontOutlinesA/W für die Vorschaltung. Mesas opengl32 liefert hier nur einen Platzhalter (`xor eax,eax; ret`),
- * Solid Edge legt aber die Beschriftung des Ansichtswürfels damit an (Visual.dll 0x1f590d: je Zeichen ein Aufruf mit
- * count 1, Format WGL_FONT_POLYGONS, Ergebnis-Metriken in GLYPHMETRICSFLOAT).
+ * wglUseFontOutlinesA/W for the wrapper. Mesa's opengl32 only provides a stub here (`xor eax,eax; ret`),
+ * whereas Solid Edge uses it to create the view-cube labels (Visual.dll 0x1f590d: one call per character
+ * with count 1, format WGL_FONT_POLYGONS, output metrics in GLYPHMETRICSFLOAT).
  *
- * Umriss-Auswertung, Metriken und Listenaufbau übernommen aus Wine, dlls/opengl32/wgl.c (wglUseFontOutlines_common,
- * fixed_to_double, bezier_fits_deviation, bezier_approximate):
+ * Outline evaluation, metrics, and display-list construction taken from Wine, dlls/opengl32/wgl.c
+ * (wglUseFontOutlines_common, fixed_to_double, bezier_fits_deviation, bezier_approximate):
  *   Copyright (c) 1999 Lionel Ulmer
  *   Copyright (c) 2005 Raphael Junqueira
- *   GNU Lesser General Public License 2.1 oder später.
+ *   GNU Lesser General Public License 2.1 or later.
  *
- * Eigene Abweichung: Die Flächen (WGL_FONT_POLYGONS) zerlegt nicht der GLU-Tessellator (Wines glu32 zerlegt konkave
- * Konturen wie E, F, W falsch), sondern eine Trapez-Zerlegung nach der Nonzero-Regel (TrueType-Füllregel): Waagerechte
- * Streifen zwischen allen Eckpunkt- und Schnittpunkt-Höhen, darin die geschnittenen Kanten nach x sortiert und nach
- * Umlaufzahl gepaart, je Spanne zwei Dreiecke (GL_TRIANGLES, gegen den Uhrzeigersinn). Das behandelt Löcher (O, B, R, A),
- * konkave Formen und überlappende Konturen ohne Sonderfälle. Wie bei Wine wird `extrusion` nicht ausgewertet und nur
- * TT_PRIM_LINE/TT_PRIM_QSPLINE verarbeitet.
+ * Custom deviation: the filled faces (WGL_FONT_POLYGONS) are not tessellated by the GLU tessellator (Wine's
+ * glu32 mis-tessellates concave contours such as E, F, W), but by a trapezoid decomposition using the nonzero
+ * winding rule (TrueType fill rule): horizontal strips between all vertex and intersection heights, sorting
+ * intersected edges by x and pairing by winding number, two triangles per span (GL_TRIANGLES, counter-clockwise).
+ * This handles holes (O, B, R, A), concave shapes, and overlapping contours without special cases. As in Wine,
+ * `extrusion` is ignored and only TT_PRIM_LINE/TT_PRIM_QSPLINE are processed.
  *
- * Wird von memdc_gl.c eingebunden (nutzt `real`, TRACE).
+ * Included by memdc_gl.c (uses `real`, TRACE).
  */
 #include <math.h>
 
@@ -52,7 +52,7 @@ static int fo_laden(void)
     return 1;
 }
 
-/* ---- Diagnose (nur MEMDC_GL_DEBUG): wo und mit welchem Zustand werden die Schriftlisten aufgerufen? ---- */
+/* ---- Diagnostics (MEMDC_GL_DEBUG only): where and with what state are the font display lists called? ---- */
 #define FO_MAX_LISTEN 4096
 static struct { GLuint id; HGLRC ctx; } fo_listen[FO_MAX_LISTEN];
 static int fo_nlisten;
@@ -120,7 +120,7 @@ static void fo_zustand_protokoll(GLuint id, const char *wie)
     fo_GetFloatv(GL_MODELVIEW_MATRIX, mv);
     fo_GetFloatv(GL_PROJECTION_MATRIX, pr);
     {
-        /* Händigkeit von Projektion*Modell (3x3): negativ = gespiegelt → Umlaufsinn kehrt sich um */
+        /* Handedness of projection*modelview (3x3): negative = mirrored -> winding order reverses */
         float m[9];
         for (i = 0; i < 3; i++)
             for (j = 0; j < 3; j++)
@@ -128,19 +128,19 @@ static void fo_zustand_protokoll(GLuint id, const char *wie)
         det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
     }
     snprintf(z, sizeof(z),
-             "%s Liste %u: Kontext %p (angelegt in %p) IsList=%d | Cull=%d Modus=%#x Front=%#x | Tiefe=%d Func=%#x Maske=%d |"
-             " Blend=%d Licht=%d Poly=%#x/%#x | Farbe %.2f/%.2f/%.2f/%.2f Farbmaske %d%d%d%d | Puffer %#x | det %s",
+             "%s list %u: context %p (created in %p) IsList=%d | Cull=%d Mode=%#x Front=%#x | Depth=%d Func=%#x Mask=%d |"
+             " Blend=%d Light=%d Poly=%#x/%#x | Color %.2f/%.2f/%.2f/%.2f ColorMask %d%d%d%d | Buffer %#x | det %s",
              wie, id, (void *)ctx, (void *)von, fo_IsList(id), cull, cullmode, front, depth, dfunc, dmask, blend, light,
              pmode[0], pmode[1], col[0], col[1], col[2], col[3], cmask[0], cmask[1], cmask[2], cmask[3], db,
-             det < 0 ? "<0 (gespiegelt)" : ">=0");
-    /* nur neue Zustandskombinationen ausgeben (ohne Listen-Nummer verglichen) */
+             det < 0 ? "<0 (mirrored)" : ">=0");
+    /* only print new state combinations (compared without list number) */
     {
         const char *ohne = strchr(z, ':');
         for (i = 0; i < nzuletzt; i++)
             if (!strcmp(zuletzt[i], ohne)) return;
         if (nzuletzt < 64) strcpy(zuletzt[nzuletzt++], ohne);
     }
-    if (++gesamt <= 200) TRACE("Schriftliste %s\n", z);
+    if (++gesamt <= 200) TRACE("Font list %s\n", z);
 }
 
 void APIENTRY glCallList(GLuint id)
@@ -240,20 +240,20 @@ static int bezier_approximate(const bezier_vector *p, bezier_vector *points, FLO
     return total_vertices;
 }
 
-/* ---- Konturpuffer ---- */
+/* ---- Contour buffer ---- */
 
 struct fo_konturen
 {
-    GLdouble *p;   /* x,y-Paare */
-    int n, kap;    /* Punkte, Kapazität */
-    int *start;    /* Startindex je Kontur, start[nk] = n */
+    GLdouble *p;   /* x,y pairs */
+    int n, kap;    /* points, capacity */
+    int *start;    /* start index per contour, start[nk] = n */
     int nk, kkap;
 };
 
 static int fo_punkt(struct fo_konturen *k, GLdouble x, GLdouble y)
 {
     int s = k->nk ? k->start[k->nk - 1] : 0;
-    if (k->n > s && k->p[2 * (k->n - 1)] == x && k->p[2 * (k->n - 1) + 1] == y) return 1;   /* doppelt */
+    if (k->n > s && k->p[2 * (k->n - 1)] == x && k->p[2 * (k->n - 1) + 1] == y) return 1;   /* duplicate */
     if (k->n == k->kap)
     {
         int neu = k->kap ? k->kap * 2 : 256;
@@ -286,13 +286,13 @@ static int fo_kontur_beginnen(struct fo_konturen *k)
 static void fo_kontur_beenden(struct fo_konturen *k)
 {
     int s = k->start[k->nk - 1];
-    /* Schlusspunkt gleich Startpunkt entfernen */
+    /* Remove closing point if equal to start point */
     if (k->n - s >= 2 && k->p[2 * s] == k->p[2 * (k->n - 1)] && k->p[2 * s + 1] == k->p[2 * (k->n - 1) + 1]) k->n--;
-    if (k->n - s < 3) k->n = s;   /* entartet */
+    if (k->n - s < 3) k->n = s;   /* degenerate */
     k->start[k->nk] = k->n;
 }
 
-/* ---- Trapez-Zerlegung (Nonzero) ---- */
+/* ---- Trapezoid decomposition (nonzero) ---- */
 
 struct fo_kante { double xa, ya, xb, yb; int dir; double xm; };
 
@@ -327,13 +327,13 @@ static void fo_flaechen(const struct fo_konturen *k)
         {
             int nx = i + 1 < e ? i + 1 : s;
             double x0 = k->p[2 * i], y0 = k->p[2 * i + 1], x1 = k->p[2 * nx], y1 = k->p[2 * nx + 1];
-            if (y0 == y1) continue;   /* waagerecht: trägt nichts bei */
+            if (y0 == y1) continue;   /* horizontal: contributes nothing */
             if (y0 < y1) { kanten[ne].xa = x0; kanten[ne].ya = y0; kanten[ne].xb = x1; kanten[ne].yb = y1; kanten[ne].dir = 1; }
             else { kanten[ne].xa = x1; kanten[ne].ya = y1; kanten[ne].xb = x0; kanten[ne].yb = y0; kanten[ne].dir = -1; }
             ne++;
         }
     }
-    /* Streifengrenzen: alle Eckpunkt-Höhen und Höhen innerer Schnittpunkte */
+    /* Strip boundaries: all vertex heights and heights of interior intersections */
     yk = k->n + 16;
     ys = malloc(yk * sizeof(double));
     aktiv = malloc((ne ? ne : 1) * sizeof(*aktiv));
@@ -406,14 +406,14 @@ static BOOL use_font_outlines(HDC hdc, DWORD first, DWORD count, DWORD listBase,
     RECT rc;
     struct fo_konturen k = { 0 };
 
-    TRACE("wglUseFontOutlines%s(%p, %lu, %lu, Liste %lu, Abw. %f, Extr. %f, Format %d, gmf %p)\n", unicode ? "W" : "A",
+    TRACE("wglUseFontOutlines%s(%p, %lu, %lu, list %lu, dev %f, extr %f, format %d, gmf %p)\n", unicode ? "W" : "A",
           hdc, (unsigned long)first, (unsigned long)count, (unsigned long)listBase, deviation, extrusion, format,
           (void *)lpgmf);
     if (debug && fo_diag_laden())
-        TRACE("wglUseFontOutlines: Kontext %p, DC %p\n", (void *)fo_GetCurrentContext(), hdc);
+        TRACE("wglUseFontOutlines: context %p, DC %p\n", (void *)fo_GetCurrentContext(), hdc);
     if (!fo_laden())
     {
-        TRACE("wglUseFontOutlines: GL-Funktionen fehlen\n");
+        TRACE("wglUseFontOutlines: GL functions missing\n");
         return FALSE;
     }
     if (deviation <= 0.0) deviation = 1.0 / em_size;
@@ -454,7 +454,7 @@ static BOOL use_font_outlines(HDC hdc, DWORD first, DWORD count, DWORD listBase,
             lpgmf++;
         }
 
-        /* Umriss in Konturen sammeln (Auswertung wie Wine) */
+        /* Collect outline into contours (evaluation as in Wine) */
         k.n = k.nk = 0;
         pph = (TTPOLYGONHEADER *)buf;
         while ((BYTE *)pph < buf + needed)
@@ -511,7 +511,7 @@ static BOOL use_font_outlines(HDC hdc, DWORD first, DWORD count, DWORD listBase,
                     break;
 
                 default:
-                    TRACE("wglUseFontOutlines: Kurventyp %d nicht unterstützt (Zeichen %u)\n", ppc->wType, glyph);
+                    TRACE("wglUseFontOutlines: curve type %d not supported (glyph %u)\n", ppc->wType, glyph);
                     break;
                 }
                 ppc = (TTPOLYCURVE *)((char *)ppc + sizeof(*ppc) + (ppc->cpfx - 1) * sizeof(POINTFX));

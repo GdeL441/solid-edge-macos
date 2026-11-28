@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Startet memdc_test.exe unter Wine – einmal mit der opengl32-Vorschaltung, einmal (Gegenprobe) nur mit Mesa.
-#   ./run-memdc-test.sh [llvmpipe|zink] [<mesa-ordner>]
-# Nutzt den Prefix aus env.sh, berührt Solid Edge nicht (eigener Prozess, eigener Testordner).
+# Runs memdc_test.exe under Wine – once with the opengl32 wrapper, once (as a control) with Mesa only.
+#   ./run-memdc-test.sh [llvmpipe|zink] [<mesa-dir>]
+# Uses the prefix from env.sh; does not touch Solid Edge (separate process, separate test directory).
 set -uo pipefail
 HIER="$(cd "$(dirname "$0")/.." && pwd)"
 source "$HIER/../env.sh"

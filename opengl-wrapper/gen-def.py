@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Erzeugt opengl32.def für die Vorschaltung: alle Exporte der echten Mesa-opengl32.dll, abgefangene als eigene
-Funktion, alle anderen als Forwarder auf mesaogl32.<name>.
+"""Generates opengl32.def for the wrapper: all exports of the real Mesa opengl32.dll, intercepted ones as our own
+functions, and all others as forwarders to mesaogl32.<name>.
 
-Aufruf: python3 -I gen-def.py <mesa-opengl32.dll> <ausgabe.def>
+Usage: python3 -I gen-def.py <mesa-opengl32.dll> <output.def>
 """
 import struct
 import sys
@@ -12,7 +12,7 @@ ABGEFANGEN = {
     'wglCreateContext', 'wglDeleteContext', 'wglMakeCurrent', 'wglGetCurrentDC', 'wglSwapBuffers',
     'wglGetProcAddress', 'wglShareLists', 'wglUseFontOutlinesA', 'wglUseFontOutlinesW', 'glCallList', 'glCallLists',
     'glFlush', 'glFinish', 'glDrawBuffer', 'glReadBuffer', 'glCopyPixels', 'glDrawPixels', 'glLogicOp', 'glEnable', 'glDisable', 'glBegin',
-    # nur Diagnose (Protokoll, Verhalten unverändert):
+    # diagnostics only (logging, behavior unchanged):
     'glGetString', 'wglCreateLayerContext', 'wglDescribeLayerPlane', 'wglSwapLayerBuffers',
     'wglRealizeLayerPalette', 'wglSetLayerPaletteEntries', 'wglGetLayerPaletteEntries',
 }
@@ -47,12 +47,12 @@ def main():
     namen = exporte(sys.argv[1])
     fehlt = ABGEFANGEN - set(namen)
     if fehlt:
-        sys.exit(f'Mesa-opengl32 exportiert nicht: {sorted(fehlt)}')
+        sys.exit(f'Mesa-opengl32 does not export: {sorted(fehlt)}')
     zeilen = ['LIBRARY opengl32.dll', 'EXPORTS']
     for name in namen:
         zeilen.append(f'    {name}' if name in ABGEFANGEN else f'    {name} = mesaogl32.{name}')
     open(sys.argv[2], 'w').write('\n'.join(zeilen) + '\n')
-    print(f'{len(namen)} Exporte, davon {len(ABGEFANGEN)} abgefangen, {len(namen) - len(ABGEFANGEN)} weitergeleitet')
+    print(f'{len(namen)} exports, {len(ABGEFANGEN)} intercepted, {len(namen) - len(ABGEFANGEN)} forwarded')
 
 
 if __name__ == '__main__':

@@ -1,8 +1,8 @@
-// Dauerhafte Brücke zwischen dem macOS-MCP-Server und Solid Edge (COM-Automatisierung, läuft unter Wine).
-// Liest pro Zeile eine JSON-Anfrage von stdin und schreibt pro Zeile eine JSON-Antwort nach stdout:
-//   {"id":1,"cmd":"status","args":{}}  ->  {"id":1,"ok":true,"result":{...}}  bzw.  {"id":1,"ok":false,"error":"..."}
-// Längen in Millimetern, Winkel in Grad (Solid Edge selbst rechnet in Metern und Bogenmaß).
-// Übersetzen: csc.exe /nologo /r:System.Web.Extensions.dll /r:Microsoft.CSharp.dll /out:sebridge.exe sebridge.cs
+// Persistent bridge between the macOS MCP server and Solid Edge (COM automation, running under Wine).
+// Reads one JSON request per line from stdin and writes one JSON response per line to stdout:
+//   {"id":1,"cmd":"status","args":{}}  ->  {"id":1,"ok":true,"result":{...}}  or  {"id":1,"ok":false,"error":"..."}
+// Lengths in millimeters, angles in degrees (Solid Edge itself uses meters and radians).
+// Compile: csc.exe /nologo /r:System.Web.Extensions.dll /r:Microsoft.CSharp.dll /out:sebridge.exe sebridge.cs
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -29,7 +29,7 @@ class SeBridge
 
     static dynamic app;
     static JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 200 };
-    static Dictionary<string, List<KeyValuePair<string, int>>> enums;   // aus constant.tlb, bei Bedarf geladen
+    static Dictionary<string, List<KeyValuePair<string, int>>> enums;   // loaded on demand from constant.tlb
 
     [STAThread]
     static int Main(string[] a)
@@ -58,13 +58,13 @@ class SeBridge
             antwort["id"] = id;
             string s;
             try { s = json.Serialize(antwort); }
-            catch (Exception e) { s = json.Serialize(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", "Antwort nicht serialisierbar: " + e.Message } }); }
+            catch (Exception e) { s = json.Serialize(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", "Response not serializable: " + e.Message } }); }
             stdout.WriteLine(Ascii(s));
         }
         return 0;
     }
 
-    // Nicht-ASCII als \uXXXX, damit die Pipe unabhängig von Codepages sauber bleibt.
+    // Non-ASCII as \uXXXX so the pipe stays clean regardless of codepages.
     static string Ascii(string s)
     {
         var sb = new StringBuilder(s.Length);
@@ -76,12 +76,12 @@ class SeBridge
     {
         while (e is TargetInvocationException && e.InnerException != null) e = e.InnerException;
         var ce = e as COMException;
-        if (ce != null) return "COM-Fehler 0x" + ce.ErrorCode.ToString("X8") + ": " + ce.Message;
+        if (ce != null) return "COM error 0x" + ce.ErrorCode.ToString("X8") + ": " + ce.Message;
         return e.Message;
     }
 
-    // Solid Edge lehnt Aufrufe ab, solange es beschäftigt ist (RPC_E_CALL_REJECTED) → kurz warten und wiederholen.
-    // Ist die Verbindung weg (Solid Edge neu gestartet), einmal neu verbinden.
+    // Solid Edge rejects calls while busy (RPC_E_CALL_REJECTED) -> wait briefly and retry.
+    // If the connection is lost (Solid Edge restarted), reconnect once.
     static object MitWiederholung(Func<object> f)
     {
         bool neuVerbunden = false;
@@ -103,7 +103,7 @@ class SeBridge
     {
         if (app == null) {
             try { app = Marshal.GetActiveObject("SolidEdge.Application"); }
-            catch (Exception e) { throw new Fehler("Solid Edge läuft nicht oder ist nicht erreichbar (" + e.Message + ")"); }
+            catch (Exception e) { throw new Fehler("Solid Edge is not running or not reachable (" + e.Message + ")"); }
         }
         return app;
     }
@@ -111,11 +111,11 @@ class SeBridge
     static dynamic AktivesDokument()
     {
         dynamic a = App();
-        if ((int)a.Documents.Count == 0) throw new Fehler("Kein Dokument offen.");
+        if ((int)a.Documents.Count == 0) throw new Fehler("No document open.");
         return a.ActiveDocument;
     }
 
-    // ---------- Argument-Helfer ----------
+    // ---------- Argument helpers ----------
     static string S(Dictionary<string, object> a, string k, string def = null)
     {
         object v; return a.TryGetValue(k, out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : def;
@@ -125,7 +125,7 @@ class SeBridge
         object v;
         if (a.TryGetValue(k, out v) && v != null) return Convert.ToDouble(v, CultureInfo.InvariantCulture);
         if (def.HasValue) return def.Value;
-        throw new Fehler("Parameter fehlt: " + k);
+        throw new Fehler("Missing parameter: " + k);
     }
     static bool B(Dictionary<string, object> a, string k, bool def)
     {
@@ -135,11 +135,11 @@ class SeBridge
     {
         if (v is ArrayList) return ((ArrayList)v).ToArray();
         if (v is object[]) return (object[])v;
-        throw new Fehler("Liste erwartet");
+        throw new Fehler("List expected");
     }
     static string Muss(Dictionary<string, object> a, string k)
     {
-        string s = S(a, k); if (string.IsNullOrEmpty(s)) throw new Fehler("Parameter fehlt: " + k); return s;
+        string s = S(a, k); if (string.IsNullOrEmpty(s)) throw new Fehler("Missing parameter: " + k); return s;
     }
 
     static object Ausfuehren(string cmd, Dictionary<string, object> a)
@@ -163,13 +163,13 @@ class SeBridge
             case "konstanten": return Konstanten(a);
             case "com": return Com(a);
             case "bild": return Bild(a);
-            default: throw new Fehler("Unbekannter Befehl: " + cmd);
+            default: throw new Fehler("Unknown command: " + cmd);
         }
     }
 
-    // ---------- Status / Dokumente ----------
-    static readonly string[] DokTypen = { "unbekannt", "Teil", "Zeichnung", "Baugruppe", "Blech", "unbekannt", "Schweißkonstruktion",
-        "Schweißbaugruppe", "Teil (synchron)", "Blech (synchron)", "Baugruppe (synchron)", "Baugruppen-Viewer", "Teil-Viewer", "Zeichnungs-Viewer" };
+    // ---------- Status / Documents ----------
+    static readonly string[] DokTypen = { "unknown", "Part", "Draft", "Assembly", "Sheet Metal", "unknown", "Weldment",
+        "Weldment Assembly", "Part (synchronous)", "Sheet Metal (synchronous)", "Assembly (synchronous)", "Assembly Viewer", "Part Viewer", "Draft Viewer" };
 
     static Dictionary<string, object> DokInfo(dynamic d)
     {
@@ -211,7 +211,7 @@ class SeBridge
         bool geaendert = false;
         try { geaendert = (bool)d.Dirty; } catch { }
         try { App().ActiveWindow.View.Fit(); } catch { }
-        try { if (!geaendert) d.Dirty = false; } catch { }   // Einpassen allein soll keine „Speichern?“-Rückfrage auslösen
+        try { if (!geaendert) d.Dirty = false; } catch { }   // Fit alone should not trigger a "Save?" prompt
         return DokInfo(d);
     }
 
@@ -224,7 +224,7 @@ class SeBridge
             case "blech": case "sheetmetal": progId = "SolidEdge.SheetMetalDocument"; break;
             case "baugruppe": case "assembly": progId = "SolidEdge.AssemblyDocument"; break;
             case "zeichnung": case "draft": progId = "SolidEdge.DraftDocument"; break;
-            default: throw new Fehler("Unbekannter Dokumenttyp: " + typ + " (teil, blech, baugruppe, zeichnung)");
+            default: throw new Fehler("Unknown document type: " + typ + " (teil, blech, baugruppe, zeichnung)");
         }
         string vorlage = S(a, "vorlage");
         dynamic d = vorlage != null ? App().Documents.Add(progId, vorlage) : App().Documents.Add(progId);
@@ -248,7 +248,7 @@ class SeBridge
         string pfad = Muss(a, "pfad");
         string ext = Path.GetExtension(pfad).ToLowerInvariant();
         if (ext == ".jt") d.SaveAsJT(pfad);
-        else d.SaveCopyAs(pfad);   // Format ergibt sich aus der Endung (.stp/.step, .x_t, .igs, .stl, .pdf, .dxf …)
+        else d.SaveCopyAs(pfad);   // Format is determined by the extension (.stp/.step, .x_t, .igs, .stl, .pdf, .dxf ...)
         var r = new Dictionary<string, object>();
         r["pfad"] = pfad;
         r["existiert"] = File.Exists(pfad);
@@ -261,7 +261,7 @@ class SeBridge
         dynamic d = AktivesDokument();
         string name = (string)d.Name;
         d.Close(B(a, "speichern", false));
-        return "geschlossen: " + name;
+        return "closed: " + name;
     }
 
     static object Aktivieren(Dictionary<string, object> a)
@@ -273,24 +273,24 @@ class SeBridge
             if (string.Equals((string)d.Name, name, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals((string)d.FullName, name, StringComparison.OrdinalIgnoreCase)) { d.Activate(); return DokInfo(d); }
         }
-        throw new Fehler("Dokument nicht offen: " + name);
+        throw new Fehler("Document not open: " + name);
     }
 
-    // ---------- Befehle / Ansicht ----------
+    // ---------- Commands / View ----------
     static object Befehl(Dictionary<string, object> a)
     {
         string name = S(a, "name");
         int id;
         if (name != null && !int.TryParse(name, out id)) {
             int? v = KonstanteNachName(name);
-            if (v == null) throw new Fehler("Befehlsname unbekannt: " + name + " (mit 'konstanten' suchen)");
+            if (v == null) throw new Fehler("Unknown command name: " + name + " (search with 'konstanten')");
             id = v.Value;
         } else id = name != null ? int.Parse(name) : (int)D(a, "id");
         App().StartCommand(id);
         return new Dictionary<string, object> { { "gestartet", id } };
     }
 
-    // Befehls-IDs der Standardansichten (gleich für Teil, Blech und Baugruppe, siehe constant.tlb *View*View).
+    // Command IDs of standard views (same for Part, Sheet Metal, and Assembly, see constant.tlb *View*View).
     static readonly Dictionary<string, int> Ansichten = new Dictionary<string, int> {
         { "iso", 32810 }, { "vorne", 32811 }, { "rechts", 32812 }, { "oben", 32813 }, { "links", 33109 },
         { "unten", 33110 }, { "hinten", 45079 }, { "dimetrisch", 45078 }, { "trimetrisch", 45077 } };
@@ -306,13 +306,13 @@ class SeBridge
             double lx, ly, lz, hx, hy, hz;
             view.GetModelRange(out lx, out ly, out lz, out hx, out hy, out hz);
             string achse = (S(a, "achse", "z") ?? "z").ToLowerInvariant();
-            view.RotateCamera(D(a, "winkel", 45),   // RotateCamera erwartet Grad (gemessen)
+            view.RotateCamera(D(a, "winkel", 45),   // RotateCamera expects degrees (measured)
                 (lx + hx) / 2, (ly + hy) / 2, (lz + hz) / 2,
                 achse == "x" ? 1.0 : 0.0, achse == "y" ? 1.0 : 0.0, achse == "z" ? 1.0 : 0.0);
         } else if (art == "zoom") {
             view.ZoomCamera(D(a, "faktor", 1.5));
         } else if (art != "einpassen") {
-            throw new Fehler("Unbekannte Ansicht: " + art + " (iso, vorne, hinten, oben, unten, links, rechts, dimetrisch, trimetrisch, einpassen, drehen, zoom)");
+            throw new Fehler("Unknown view: " + art + " (iso, vorne, hinten, oben, unten, links, rechts, dimetrisch, trimetrisch, einpassen, drehen, zoom)");
         }
         if (art != "zoom" && B(a, "einpassen", true)) view.Fit();
         view.Update();
@@ -357,7 +357,7 @@ class SeBridge
     {
         dynamic view = App().ActiveWindow.View;
         string pfad = Muss(a, "pfad");
-        // Braucht die opengl32-Vorschaltung neben Edge.exe (MESA_WRAPPER=1), sonst nur Hintergrund.
+        // Needs the opengl32 wrapper next to Edge.exe (MESA_WRAPPER=1), otherwise background only.
         if (File.Exists(pfad)) File.Delete(pfad);
         if (a.ContainsKey("breite")) view.SaveAsImage(pfad, (int)D(a, "breite"), (int)D(a, "hoehe"));
         else view.SaveAsImage(pfad);
@@ -366,13 +366,13 @@ class SeBridge
         return r;
     }
 
-    // ---------- Feature-Baum / Variablen ----------
+    // ---------- Feature tree / Variables ----------
     static object Baum(Dictionary<string, object> a)
     {
         dynamic d = AktivesDokument();
         int typ = (int)d.Type;
         var liste = new List<object>();
-        if (typ == 3 || typ == 7 || typ == 10) {          // Baugruppe: Bauteile
+        if (typ == 3 || typ == 7 || typ == 10) {          // Assembly: components
             dynamic occ = d.Occurrences;
             for (int i = 1; i <= (int)occ.Count; i++) {
                 dynamic o = occ.Item(i);
@@ -384,7 +384,7 @@ class SeBridge
             return new Dictionary<string, object> { { "bauteile", liste } };
         }
         dynamic feats;
-        try { feats = d.DesignEdgebarFeatures; } catch { throw new Fehler("Dieser Dokumenttyp hat keinen Feature-Baum."); }
+        try { feats = d.DesignEdgebarFeatures; } catch { throw new Fehler("This document type has no feature tree."); }
         for (int i = 1; i <= (int)feats.Count; i++) {
             dynamic f = feats.Item(i);
             var e = new Dictionary<string, object>();
@@ -402,7 +402,7 @@ class SeBridge
         dynamic d = AktivesDokument();
         dynamic vars = d.Variables;
         string filter = S(a, "filter", "*");
-        // NamedBy: 2 = Benutzer- und Systemname; VarType: 3 = Bemaßungen und Variablen
+        // NamedBy: 2 = user and system name; VarType: 3 = dimensions and variables
         dynamic list = vars.Query(filter, 2, 3, true);
         var r = new List<object>();
         for (int i = 1; i <= (int)list.Count; i++) {
@@ -417,7 +417,7 @@ class SeBridge
             try { if (e.ContainsKey("einheitentyp") && (int)e["einheitentyp"] == 1) e["wert_mm"] = Math.Round((double)e["wert"] / MM, 6); } catch { }
             r.Add(e);
         }
-        return new Dictionary<string, object> { { "hinweis", "wert in SI-Einheiten (m, rad); einheitentyp 1 = Länge" }, { "variablen", r } };
+        return new Dictionary<string, object> { { "hinweis", "wert in SI units (m, rad); einheitentyp 1 = length" }, { "variablen", r } };
     }
 
     static object VariableSetzen(Dictionary<string, object> a)
@@ -428,7 +428,7 @@ class SeBridge
         dynamic list = vars.Query(name, 2, 3, true);
         if ((int)list.Count == 0) {
             if (B(a, "anlegen", false)) { vars.Add(name, Muss(a, "formel")); }
-            else throw new Fehler("Variable/Bemaßung nicht gefunden: " + name);
+            else throw new Fehler("Variable/dimension not found: " + name);
         } else {
             dynamic v = list.Item(1);
             if (a.ContainsKey("formel")) v.Formula = S(a, "formel");
@@ -439,7 +439,7 @@ class SeBridge
         return Variablen(new Dictionary<string, object> { { "filter", name } });
     }
 
-    // ---------- Modellieren: Skizze auf Ebene + Extrusion (Aufsatz oder Ausschnitt) ----------
+    // ---------- Modeling: sketch on plane + extrusion (protrusion or cutout) ----------
     static dynamic Ebene(dynamic d, string ebene)
     {
         dynamic planes = d.RefPlanes;
@@ -454,7 +454,7 @@ class SeBridge
                         dynamic p = planes.Item(i);
                         try { if (string.Equals((string)p.Name, ebene, StringComparison.OrdinalIgnoreCase)) return p; } catch { }
                     }
-                    throw new Fehler("Ebene unbekannt: " + ebene + " (xy, yz, xz, Nummer oder Name)");
+                    throw new Fehler("Unknown plane: " + ebene + " (xy, yz, xz, number, or name)");
                 }
                 break;
         }
@@ -468,17 +468,17 @@ class SeBridge
             double[] p = pkt[i], q = pkt[(i + 1) % pkt.Count];
             obj.Add(lines.AddBy2Points(p[0] * MM, p[1] * MM, q[0] * MM, q[1] * MM));
         }
-        for (int i = 0; i < obj.Count; i++) rel.AddKeypoint(obj[i], 1, obj[(i + 1) % obj.Count], 0);   // igLineEnd → igLineStart
+        for (int i = 0; i < obj.Count; i++) rel.AddKeypoint(obj[i], 1, obj[(i + 1) % obj.Count], 0);   // igLineEnd -> igLineStart
     }
 
     static object Extrusion(Dictionary<string, object> a)
     {
         dynamic d = AktivesDokument();
         int typ = (int)d.Type;
-        if (typ != 1 && typ != 4 && typ != 8 && typ != 9) throw new Fehler("Extrusion geht nur im Teil- oder Blechdokument.");
-        try { if ((int)d.ModelingMode != 2) d.ModelingMode = 2; } catch { }   // API-Features brauchen die geordnete Umgebung
+        if (typ != 1 && typ != 4 && typ != 8 && typ != 9) throw new Fehler("Extrusion is only supported in part or sheet metal documents.");
+        try { if ((int)d.ModelingMode != 2) d.ModelingMode = 2; } catch { }   // API features require the ordered environment
 
-        object roh; if (!a.TryGetValue("elemente", out roh) || roh == null) throw new Fehler("Parameter fehlt: elemente");
+        object roh; if (!a.TryGetValue("elemente", out roh) || roh == null) throw new Fehler("Missing parameter: elemente");
         var elemente = Liste(roh);
         dynamic ps = d.ProfileSets.Add();
         dynamic profile = ps.Profiles.Add(Ebene(d, S(a, "ebene", "xy")));
@@ -495,12 +495,12 @@ class SeBridge
             } else if (t == "polygon" || t == "linienzug") {
                 var pkt = new List<double[]>();
                 foreach (object p in Liste(e["punkte"])) { var l = Liste(p); pkt.Add(new[] { Convert.ToDouble(l[0]), Convert.ToDouble(l[1]) }); }
-                if (pkt.Count < 3) throw new Fehler("Polygon braucht mindestens 3 Punkte.");
+                if (pkt.Count < 3) throw new Fehler("Polygon requires at least 3 points.");
                 Linienzug(lines, rel, pkt);
-            } else throw new Fehler("Unbekanntes Skizzenelement: " + t + " (rechteck, kreis, polygon)");
+            } else throw new Fehler("Unknown sketch element: " + t + " (rechteck, kreis, polygon)");
         }
         int status = (int)profile.End(1 | 8192);   // igProfileClosed | igProfileAllowNested
-        if (status != 0) { try { profile.Delete(); } catch { } throw new Fehler("Profil ungültig (End-Status " + status + "): geschlossene, überschneidungsfreie Konturen nötig."); }
+        if (status != 0) { try { profile.Delete(); } catch { } throw new Fehler("Invalid profile (End status " + status + "): closed, non-intersecting contours required."); }
 
         string richtung = (S(a, "richtung", "normal") ?? "normal").ToLowerInvariant();
         int seite = richtung == "symmetrisch" ? 3 : richtung == "umgekehrt" ? 1 : 2;   // igSymmetric / igLeft / igRight
@@ -511,21 +511,21 @@ class SeBridge
         dynamic models = d.Models;
         if (art == "aufsatz") {
             if ((int)models.Count == 0) {
-                // Erster Körper. AddFiniteExtrudedProtrusion liefert unter Wine nur E_FAIL; die ausführliche Variante
-                // geht, braucht aber das Profil-Array als SAFEARRAY(IDispatch) → Roh-Invoke (siehe DispAufruf).
+                // First body. AddFiniteExtrudedProtrusion only returns E_FAIL under Wine; the verbose variant
+                // works, but needs the profile array as SAFEARRAY(IDispatch) -> raw Invoke (see DispAufruf).
                 object N = new DispatchWrapper(null);
                 dynamic model = DispAufruf(models, "AddExtrudedProtrusion", 1, new DispArray(profile), 2, 13 /*igFinite*/, seite, tiefe,
-                    N, new RefInt(), N, 44, 0.0, 44, 44, 0.0, 0, 44, 44, 0.0, 0.0,      // Richtung 1: keine Schräge/Bombierung
+                    N, new RefInt(), N, 44, 0.0, 44, 44, 0.0, 0, 44, 44, 0.0, 0.0,      // Direction 1: no draft/crown
                     44 /*igNone*/, 44, 0.0, N, new RefInt(), N, 44, 0.0, 44, 44, 0.0, 0, 44, 44, 0.0, 0.0);
                 feature = model.ExtrudedProtrusions.Item(1);
             }
-            else feature = models.Item(1).ExtrudedProtrusions.AddFinite(profile, 2, seite, tiefe);   // ProfileSide igRight: Material innerhalb der Kontur
+            else feature = models.Item(1).ExtrudedProtrusions.AddFinite(profile, 2, seite, tiefe);   // ProfileSide igRight: material inside the contour
         } else if (art == "ausschnitt") {
-            if ((int)models.Count == 0) throw new Fehler("Ausschnitt braucht einen vorhandenen Körper.");
+            if ((int)models.Count == 0) throw new Fehler("Cutout requires an existing body.");
             dynamic cut = models.Item(1).ExtrudedCutouts;
-            // ProfileSide igLeft (1): innerhalb der geschlossenen Kontur schneiden
+            // ProfileSide igLeft (1): cut inside the closed contour
             feature = durchAlles ? cut.AddThroughAll(profile, 1, seite) : cut.AddFinite(profile, 1, seite, tiefe);
-        } else throw new Fehler("Unbekannte Art: " + art + " (aufsatz, ausschnitt)");
+        } else throw new Fehler("Unknown art: " + art + " (aufsatz, ausschnitt)");
         try { profile.Visible = false; } catch { }
         try { App().ActiveWindow.View.Fit(); } catch { }
 
@@ -542,9 +542,9 @@ class SeBridge
         return r;
     }
 
-    // ---------- Roh-IDispatch::Invoke für Parameter, die der dynamic-Binder unter Wine nicht richtig übergibt ----------
-    // Der Binder macht aus object[] ein SAFEARRAY(VARIANT); Solid Edge erwartet SAFEARRAY(IDispatch) → Typfehler.
-    // Byref übergeben stürzt Wines IDispatch-Proxy ab; by value wandelt Wines ITypeInfo::Invoke im Server korrekt um.
+    // ---------- Raw IDispatch::Invoke for parameters that the dynamic binder under Wine does not pass properly ----------
+    // The binder turns object[] into a SAFEARRAY(VARIANT); Solid Edge expects SAFEARRAY(IDispatch) -> type mismatch.
+    // Passing byref crashes Wine's IDispatch proxy; by value is converted properly by Wine's ITypeInfo::Invoke in the server.
     class DispArray { public object[] Elemente; public DispArray(params object[] e) { Elemente = e; } }
     class RefInt { public int Wert; }
 
@@ -563,11 +563,11 @@ class SeBridge
 
     static object DispAufruf(object obj, string name, params object[] args)
     {
-        const int VS = 24;   // sizeof(VARIANT) unter x64
+        const int VS = 24;   // sizeof(VARIANT) on x64
         var disp = (IDispatchRoh)obj;
         Guid leer = Guid.Empty; int id;
         int hr = disp.GetIDsOfNames(ref leer, new[] { name }, 1, 0, out id);
-        if (hr != 0) throw new COMException("Unbekannte Methode " + name, hr);
+        if (hr != 0) throw new COMException("Unknown method " + name, hr);
         int n = args.Length;
         IntPtr va = Marshal.AllocCoTaskMem(VS * Math.Max(n, 1)), ints = Marshal.AllocCoTaskMem(8 * Math.Max(n, 1));
         IntPtr dp = Marshal.AllocCoTaskMem(24), res = Marshal.AllocCoTaskMem(VS), ex = Marshal.AllocCoTaskMem(64), argErr = Marshal.AllocCoTaskMem(4);
@@ -575,7 +575,7 @@ class SeBridge
             for (int b = 0; b < VS; b++) Marshal.WriteByte(res, b, 0);
             for (int b = 0; b < 64; b++) Marshal.WriteByte(ex, b, 0);
             for (int i = 0; i < n; i++) {
-                IntPtr v = va + VS * (n - 1 - i);   // DISPPARAMS erwartet die Argumente rückwärts
+                IntPtr v = va + VS * (n - 1 - i);   // DISPPARAMS expects arguments in reverse order
                 for (int b = 0; b < VS; b++) Marshal.WriteByte(v, b, 0);
                 object a = args[i];
                 if (a is DispArray) {
@@ -583,7 +583,7 @@ class SeBridge
                     IntPtr psa = SafeArrayCreateVector(9 /*VT_DISPATCH*/, 0, (uint)el.Length);
                     for (int k = 0; k < el.Length; k++) {
                         IntPtr pd = Marshal.GetIDispatchForObject(el[k]);
-                        SafeArrayPutElement(psa, new[] { k }, pd);   // erhöht den Referenzzähler selbst
+                        SafeArrayPutElement(psa, new[] { k }, pd);   // increments the reference count itself
                         Marshal.Release(pd);
                     }
                     Marshal.WriteInt16(v, (short)(0x2000 | 9));   // VT_ARRAY | VT_DISPATCH, by value
@@ -600,9 +600,9 @@ class SeBridge
                 IntPtr desc = Marshal.ReadIntPtr(ex, 16);
                 int scode = Marshal.ReadInt32(ex, 56);
                 string text = desc != IntPtr.Zero ? Marshal.PtrToStringBSTR(desc) : "";
-                throw new COMException(name + " fehlgeschlagen" + (text.Length > 0 ? ": " + text : ""), scode != 0 ? scode : hr);
+                throw new COMException(name + " failed" + (text.Length > 0 ? ": " + text : ""), scode != 0 ? scode : hr);
             }
-            if (hr != 0) throw new COMException(name + " fehlgeschlagen (Argument " + Marshal.ReadInt32(argErr) + ")", hr);
+            if (hr != 0) throw new COMException(name + " failed (argument " + Marshal.ReadInt32(argErr) + ")", hr);
             object r = Marshal.GetObjectForNativeVariant(res);
             for (int i = 0; i < n; i++) if (args[i] is RefInt) ((RefInt)args[i]).Wert = Marshal.ReadInt32(ints + 8 * i);
             return r;
@@ -613,7 +613,7 @@ class SeBridge
         }
     }
 
-    // ---------- Konstanten aus constant.tlb (Befehls-IDs, Enums) ----------
+    // ---------- Constants from constant.tlb (command IDs, enums) ----------
     [DllImport("oleaut32.dll", CharSet = CharSet.Unicode)]
     static extern int LoadTypeLibEx(string file, int regKind, out ITypeLib lib);
 
@@ -649,7 +649,7 @@ class SeBridge
             }
             return;
         }
-        throw new Fehler("constant.tlb nicht gefunden.");
+        throw new Fehler("constant.tlb not found.");
     }
 
     static object EnumName(string aufzaehlung, int wert)
@@ -695,7 +695,7 @@ class SeBridge
         return new Dictionary<string, object> { { "treffer", treffer } };
     }
 
-    // ---------- Generischer COM-Zugriff: Pfad wie ActiveDocument.Models.Item(1).Name ----------
+    // ---------- Generic COM access: path like ActiveDocument.Models.Item(1).Name ----------
     static object Com(Dictionary<string, object> a)
     {
         string pfad = Muss(a, "pfad");
@@ -706,10 +706,10 @@ class SeBridge
         for (int i = 0; i < teile.Count; i++) {
             string name = teile[i].Key; object[] parm = teile[i].Value;
             bool letztes = i == teile.Count - 1;
-            if (cur == null) throw new Fehler("null bei " + name);
+            if (cur == null) throw new Fehler("null at " + name);
             if (letztes && setzen) {
                 cur.GetType().InvokeMember(name, BindingFlags.SetProperty, null, cur, new[] { wert });
-                return "gesetzt";
+                return "set";
             }
             if (letztes && args != null) parm = Liste(args);
             cur = Rufen(cur, name, parm);
@@ -731,7 +731,7 @@ class SeBridge
         int pos = 0;
         while (pos < pfad.Length) {
             var m = rx.Match(pfad, pos);
-            if (!m.Success || m.Length == 0) throw new Fehler("Pfad nicht lesbar ab: " + pfad.Substring(pos));
+            if (!m.Success || m.Length == 0) throw new Fehler("Path not readable starting at: " + pfad.Substring(pos));
             object[] parm = new object[0];
             if (m.Groups[2].Success) {
                 string inner = m.Groups[3].Value.Trim();

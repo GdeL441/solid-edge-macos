@@ -1,18 +1,18 @@
-/* Mini-Tracer für Edge.exe: int3-Haltepunkte + Vectored Exception Handler, Protokoll in eine Datei.
- * Steuerdatei C:\setrace\cmd.txt (wird nach dem Lesen gelöscht), eine Anweisung pro Zeile:
- *   bp <modul> <0xRVA|export> [max=N] [bt=N] [stk=N] [str=1] [vt=OFF] [rcx=X] [rdx=X] [r8=X] [r9=X] [label=TEXT]
- *        max = nach N Treffern abschalten, bt = Aufrufkette mit N Rahmen, stk = Stack-Argumente 5..N ausgeben,
- *        str = Register/Argumente als Zeichenkette zeigen, wenn lesbar, vt = Ziel von (*(rcx))[OFF] (virtuelle Methode),
- *        rcx/rdx/r8/r9 = nur bei diesem Registerwert protokollieren (Hex). Mehrere bp auf derselben Adresse sind erlaubt.
- *   clear                    alle Haltepunkte entfernen
- *   mark <text>              Markierung ins Protokoll
- * Protokoll: C:\setrace\log.txt (Zeit, Thread, Treffer, rax/rcx/rdx/r8/r9, Rücksprung als Modul+RVA).
- * Bauen:  x86_64-w64-mingw32-gcc -shared -O2 -o setrace.dll setrace.c   (ohne libgcc, nur KERNEL32 + UCRT)
- * Laden:  DLL nach prefix/drive_c/setrace/ kopieren, dann
+/* Mini-tracer for Edge.exe: int3 breakpoints + Vectored Exception Handler, logging to a file.
+ * Control file C:\setrace\cmd.txt (deleted after reading), one directive per line:
+ *   bp <module> <0xRVA|export> [max=N] [bt=N] [stk=N] [str=1] [vt=OFF] [rcx=X] [rdx=X] [r8=X] [r9=X] [label=TEXT]
+ *        max = disable after N hits, bt = call stack with N frames, stk = print stack arguments 5..N,
+ *        str = show registers/arguments as string if readable, vt = target of (*(rcx))[OFF] (virtual method),
+ *        rcx/rdx/r8/r9 = log only when register equals this hex value. Multiple bp on the same address are allowed.
+ *   clear                    remove all breakpoints
+ *   mark <text>              write a marker into the log
+ * Log: C:\setrace\log.txt (time, thread, hit, rax/rcx/rdx/r8/r9, return address as module+RVA).
+ * Build:  x86_64-w64-mingw32-gcc -shared -O2 -o setrace.dll setrace.c   (no libgcc, KERNEL32 + UCRT only)
+ * Load:   copy DLL to prefix/drive_c/setrace/, then
  *         wine mcp/capture/secapture-inject.exe 'C:\setrace\setrace.dll'
- * Nach einer Änderung neuen Dateinamen wählen (eine geladene DLL lässt sich nicht ersetzen).
- * Haltepunkte: int3 + Einzelschritt (Trap-Flag) zum Wiedereinsetzen, funktioniert unter Wine/Rosetta.
- * Siehe docs/skizze-schliessen.md.
+ * Choose a new filename after any change (a loaded DLL cannot be replaced).
+ * Breakpoints: int3 + single-step (Trap Flag) for re-arming; works under Wine/Rosetta.
+ * See docs/skizze-schliessen.md.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -131,7 +131,7 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *e)
                     schreib("      vtbl=%s  [+0x%x]=%s\n", nv, b->vt - 1, nm);
                 }
                 if (b->bt) backtrace(c, b->bt);
-                if (b->max && b->treffer >= b->max) { b->aktiv = 0; schreib("  (%s deaktiviert)\n", b->label); }
+                if (b->max && b->treffer >= b->max) { b->aktiv = 0; schreib("  (%s disabled)\n", b->label); }
             }
             if (b->aktiv) noch = 1;
         }
@@ -162,10 +162,10 @@ static void anweisung(char *z)
         HMODULE m = GetModuleHandleA(mod); BYTE *a = NULL; BP *b = &bps[nbp];
         char *rest = z + n, *tok;
         if (!m) m = LoadLibraryExA(mod, NULL, 0);
-        if (!m) { schreib("!! Modul %s fehlt\n", mod); return; }
+        if (!m) { schreib("!! module %s missing\n", mod); return; }
         if (wo[0] == '0' && wo[1] == 'x') a = (BYTE *)m + strtoull(wo, NULL, 16);
         else a = (BYTE *)GetProcAddress(m, wo);
-        if (!a) { schreib("!! %s!%s fehlt\n", mod, wo); return; }
+        if (!a) { schreib("!! %s!%s missing\n", mod, wo); return; }
         memset(b, 0, sizeof *b);
         b->addr = a; b->orig = *a;
         snprintf(b->label, sizeof b->label, "%s!%s", mod, wo);
@@ -182,7 +182,7 @@ static void anweisung(char *z)
             else if (!strncmp(tok, "label=", 6)) snprintf(b->label, sizeof b->label, "%s", tok + 6);
         }
         { int j; for (j = 0; j < nbp; j++) if (bps[j].aktiv && bps[j].addr == a) { b->orig = bps[j].orig; break; } }
-        if (b->orig == 0xCC) { schreib("!! %s: schon int3\n", b->label); return; }
+        if (b->orig == 0xCC) { schreib("!! %s: already int3\n", b->label); return; }
         b->aktiv = 1; nbp++;
         setz(b, 1);
         schreib("== bp %s @%p orig=%02x\n", b->label, a, b->orig);
@@ -217,7 +217,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD grund, LPVOID res)
         InitializeCriticalSection(&cs); tlsi = TlsAlloc();
         CreateDirectoryA("C:\\setrace", NULL);
         logf = fopen("C:\\setrace\\log.txt", "a");
-        schreib("== setrace geladen pid %lu\n", GetCurrentProcessId());
+        schreib("== setrace loaded pid %lu\n", GetCurrentProcessId());
         AddVectoredExceptionHandler(1, veh);
         CloseHandle(CreateThread(NULL, 0, waechter, NULL, 0, NULL));
     }

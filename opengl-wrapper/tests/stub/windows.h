@@ -1,4 +1,4 @@
-/* Minimaler Ersatz für <windows.h> – nur für die Syntax-/Typprüfung ohne mingw (clang -fsyntax-only). */
+/* Minimal replacement for <windows.h> – only for syntax/type checking without mingw (clang -fsyntax-only). */
 #pragma once
 #include <stddef.h>
 #define WINAPI __attribute__((ms_abi))
