@@ -17,19 +17,22 @@ else
   MAC_RETINA="n"
 fi
 GL_BACKEND="${SE_GL_BACKEND:-mesa}"
+D3D_BACKEND="${SE_D3D_BACKEND:-dxvk}"
 PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
 
 STATE="retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;gl=${GL_BACKEND};ui=snappy-v1;profile=${PERF_PROFILE};tier1=default"
+[ "$D3D_BACKEND" != "dxvk" ] && STATE="${STATE};d3d=${D3D_BACKEND}"
 STAMP="$WINEPREFIX/.se-config-state"
 FONTS_DIR="$WINEPREFIX/drive_c/windows/Fonts"
 OLD_STATE="$(cat "$STAMP" 2>/dev/null || true)"
 
 # Do not mutate Solid Edge HKCU keys or replace active DLLs while Edge.exe is still running.
-if pgrep -qf 'Program/Edge\.exe'; then
+if pgrep -qf 'Program[/\\]Edge\.exe'; then
   exit 0
 fi
 
 WINE_LIB="$(cd "$(dirname "$WINE")/.." && pwd)/lib/wine"
+[ -d "$WINE_LIB" ] || WINE_LIB="$(cd "$(dirname "$WINE")/.." && pwd)/Resources/wine/lib/wine"
 PD="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Program"
 
 # Check if state stamp matches AND deployed OpenGL wrapper matches build output.
@@ -71,14 +74,25 @@ if [ -d "$PD" ]; then
       cp -f "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "$PD/opengl32.dll"
   fi
   if [ "$GL_BACKEND" = "winemetalgl" ]; then
-    if [ ! -f "$WINE_LIB/x86_64-unix/libwinemetalgl.dylib" ] && [ -x "$SE_ROOT/install-winemetalgl.sh" ]; then
-      "$SE_ROOT/install-winemetalgl.sh"
-    fi
-    for cand in "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
-      [ -f "$cand" ] || continue
-      cmp -s "$cand" "$PD/mesaogl32.dll" || cp -f "$cand" "$PD/mesaogl32.dll"
-      break
-    done
+    case "$WINE" in
+      *MetalSharp-Wine*)
+        for cand in "$WINE_LIB/../winemetalgl/x86_64-windows/opengl32.dll" "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
+          [ -f "$cand" ] || continue
+          cmp -s "$cand" "$PD/mesaogl32.dll" || cp -f "$cand" "$PD/mesaogl32.dll"
+          break
+        done
+        ;;
+      *)
+        if [ ! -f "$WINE_LIB/x86_64-unix/libwinemetalgl.dylib" ] && [ -x "$SE_ROOT/install-winemetalgl.sh" ]; then
+          "$SE_ROOT/install-winemetalgl.sh"
+        fi
+        for cand in "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
+          [ -f "$cand" ] || continue
+          cmp -s "$cand" "$PD/mesaogl32.dll" || cp -f "$cand" "$PD/mesaogl32.dll"
+          break
+        done
+        ;;
+    esac
     if [ -f "$WINE_LIB/x86_64-windows/winemetalgl.dll" ]; then
       cmp -s "$WINE_LIB/x86_64-windows/winemetalgl.dll" "$WINEPREFIX/drive_c/windows/system32/winemetalgl.dll" || \
         cp -f "$WINE_LIB/x86_64-windows/winemetalgl.dll" "$WINEPREFIX/drive_c/windows/system32/winemetalgl.dll"
@@ -92,15 +106,44 @@ if [ -d "$PD" ]; then
   fi
 fi
 
-# Ensure DXVK Direct3D DLLs are present in system32 / syswow64 for Direct2D SVG rasterization.
-for dx in "$SE_ROOT"/runtime/dxvk/dxvk-*; do
-  [ -d "$dx/x64" ] || continue
-  for f in d3d10core.dll d3d11.dll dxgi.dll; do
-    [ -f "$dx/x64/$f" ] && { cmp -s "$dx/x64/$f" "$WINEPREFIX/drive_c/windows/system32/$f" || cp -f "$dx/x64/$f" "$WINEPREFIX/drive_c/windows/system32/$f"; }
-    [ -f "$dx/x32/$f" ] && { cmp -s "$dx/x32/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f" || cp -f "$dx/x32/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f"; }
-  done
-  break
-done
+# Ensure D3D10/D3D11/DXGI DLLs match the active D3D backend for Direct2D SVG rasterization.
+_MS_CONTENTS="$(cd "$(dirname "$WINE")/.." && pwd)"
+case "$WINE:$D3D_BACKEND" in
+  *MetalSharp-Wine*:mullion|*MetalSharp-Wine*:dxmt)
+    for f in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
+      [ -f "$_MS_CONTENTS/lib/dxmt/x86_64-windows/$f" ] && {
+        cmp -s "$_MS_CONTENTS/lib/dxmt/x86_64-windows/$f" "$WINEPREFIX/drive_c/windows/system32/$f" || \
+          cp -f "$_MS_CONTENTS/lib/dxmt/x86_64-windows/$f" "$WINEPREFIX/drive_c/windows/system32/$f"
+      }
+      [ -f "$_MS_CONTENTS/lib/dxmt/i386-windows/$f" ] && {
+        cmp -s "$_MS_CONTENTS/lib/dxmt/i386-windows/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f" || \
+          cp -f "$_MS_CONTENTS/lib/dxmt/i386-windows/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f"
+      }
+    done
+    ;;
+  *MetalSharp-Wine*:vkd3d-dxvk)
+    for f in d3d10core.dll d3d11.dll dxgi.dll; do
+      [ -f "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/x86_64-windows/$f" ] && {
+        cmp -s "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/x86_64-windows/$f" "$WINEPREFIX/drive_c/windows/system32/$f" || \
+          cp -f "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/x86_64-windows/$f" "$WINEPREFIX/drive_c/windows/system32/$f"
+      }
+      [ -f "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/i386-windows/$f" ] && {
+        cmp -s "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/i386-windows/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f" || \
+          cp -f "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/i386-windows/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f"
+      }
+    done
+    ;;
+  *)
+    for dx in "$SE_ROOT"/runtime/dxvk/dxvk-*; do
+      [ -d "$dx/x64" ] || continue
+      for f in d3d10core.dll d3d11.dll dxgi.dll; do
+        [ -f "$dx/x64/$f" ] && { cmp -s "$dx/x64/$f" "$WINEPREFIX/drive_c/windows/system32/$f" || cp -f "$dx/x64/$f" "$WINEPREFIX/drive_c/windows/system32/$f"; }
+        [ -f "$dx/x32/$f" ] && { cmp -s "$dx/x32/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f" || cp -f "$dx/x32/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f"; }
+      done
+      break
+    done
+    ;;
+esac
 
 REG_TMP="$(mktemp /tmp/se-config.XXXXXX)"
 trap 'rm -f "$REG_TMP"' EXIT
@@ -108,7 +151,7 @@ trap 'rm -f "$REG_TMP"' EXIT
 PY=(python3)
 [ -d /Library/Apple/usr/libexec/oah ] && PY=(arch -arm64 python3)
 
-"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$GL_BACKEND" "$PERF_PROFILE" <<'PY'
+"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$GL_BACKEND" "$PERF_PROFILE" "$D3D_BACKEND" <<'PY'
 import glob, os, struct, sys
 
 dpi = int(sys.argv[1])
@@ -118,6 +161,7 @@ out_reg = sys.argv[4]
 revert_tier1 = sys.argv[5] == "1"
 gl_backend = sys.argv[6]
 perf_profile = sys.argv[7]
+d3d_backend = sys.argv[8]
 
 def read_ttf_full_name(path):
     data = open(path, "rb").read()
@@ -241,10 +285,21 @@ with open(out_reg, "w", encoding="utf-8") as f:
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\r\n")
     f.write('"d2d1"="native"\r\n')
-    f.write('"d3d10core"="native"\r\n')
-    f.write('"d3d11"="native"\r\n')
-    f.write('"dxgi"="native"\r\n')
-    f.write('"winemetal"=-\r\n')
+    if d3d_backend in ("mullion", "dxmt"):
+        f.write('"d3d10core"="native,builtin"\r\n')
+        f.write('"d3d11"="native,builtin"\r\n')
+        f.write('"dxgi"="native,builtin"\r\n')
+        f.write('"winemetal"="native,builtin"\r\n')
+    elif d3d_backend == "vkd3d-dxvk":
+        f.write('"d3d10core"="native,builtin"\r\n')
+        f.write('"d3d11"="native,builtin"\r\n')
+        f.write('"dxgi"="native,builtin"\r\n')
+        f.write('"winemetal"=-\r\n')
+    else:
+        f.write('"d3d10core"="native"\r\n')
+        f.write('"d3d11"="native"\r\n')
+        f.write('"dxgi"="native"\r\n')
+        f.write('"winemetal"=-\r\n')
 
     if perf_profile == "fast":
         f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\PrefSets\\Options-View]\r\n")

@@ -12,6 +12,7 @@ _OVR_DPI="${SE_DPI-}"
 _OVR_RETINA_VP="${SE_RETINA_VIEWPORT-}"
 _OVR_FAST_FINISH="${SE_FAST_FINISH-}"
 _OVR_GL_BACKEND="${SE_GL_BACKEND-}"
+_OVR_D3D_BACKEND="${SE_D3D_BACKEND-}"
 _OVR_VULKAN_ICD="${SE_VULKAN_ICD-}"
 [ -f "$SE_ROOT/config.conf" ] && source "$SE_ROOT/config.conf"
 [ -n "$_OVR_RUNTIME" ] && SE_RUNTIME="$_OVR_RUNTIME"
@@ -22,6 +23,7 @@ _OVR_VULKAN_ICD="${SE_VULKAN_ICD-}"
 [ -n "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT="$_OVR_RETINA_VP"
 [ -n "$_OVR_FAST_FINISH" ] && SE_FAST_FINISH="$_OVR_FAST_FINISH"
 [ -n "$_OVR_GL_BACKEND" ] && SE_GL_BACKEND="$_OVR_GL_BACKEND"
+[ -n "$_OVR_D3D_BACKEND" ] && SE_D3D_BACKEND="$_OVR_D3D_BACKEND"
 [ -n "$_OVR_VULKAN_ICD" ] && SE_VULKAN_ICD="$_OVR_VULKAN_ICD"
 
 export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
@@ -34,7 +36,7 @@ case "$SE_PERF_PROFILE" in
     [ -z "$_OVR_DPI" ] && SE_DPI=144
     ;;
 esac
-unset _OVR_RUNTIME _OVR_PREFIX _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_GL_BACKEND _OVR_VULKAN_ICD
+unset _OVR_RUNTIME _OVR_PREFIX _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_GL_BACKEND _OVR_D3D_BACKEND _OVR_VULKAN_ICD
 
 export SE_RETINA_UI="${SE_RETINA_UI:-1}"
 export SE_DPI="${SE_DPI:-192}"
@@ -66,6 +68,38 @@ case "$SE_RUNTIME" in
     export WINE="$WINE_BIN/wine"
     export WINEPREFIX="${WINEPREFIX:-$SE_ROOT/prefix-exp}"
     ;;
+  metalsharp-x64)
+    WINE_BIN="$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app/Contents/MacOS"
+    export WINE="$WINE_BIN/wine"
+    export WINEPREFIX="${WINEPREFIX:-$SE_ROOT/prefix-ms-x64}"
+    export SE_D3D_BACKEND="${SE_D3D_BACKEND:-mullion}"
+    ;;
+  metalsharp-arm64)
+    WINE_BIN="$SE_ROOT/runtime/MetalSharp-Wine.app/Contents/MacOS"
+    export WINE="$WINE_BIN/wine"
+    export WINEPREFIX="${WINEPREFIX:-$SE_ROOT/prefix-ms-arm64}"
+    export SE_D3D_BACKEND="${SE_D3D_BACKEND:-mullion}"
+    ;;
+esac
+
+export SE_D3D_BACKEND="${SE_D3D_BACKEND:-dxvk}"
+case "$SE_RUNTIME" in
+  metalsharp-x64|metalsharp-arm64)
+    _MS_CONTENTS="$(cd "$WINE_BIN/.." && pwd)"
+    case "$SE_D3D_BACKEND" in
+      mullion|dxmt)
+        export GRAPHICS_BACKEND="dxmt"
+        export WINEDLLPATH="$_MS_CONTENTS/lib/dxmt/x86_64-windows:$_MS_CONTENTS/lib/dxmt/i386-windows:$_MS_CONTENTS/lib/wine/x86_64-windows:$_MS_CONTENTS/lib/wine/i386-windows"
+        export DYLD_FALLBACK_LIBRARY_PATH="$_MS_CONTENTS/lib/dxmt/x86_64-unix:$_MS_CONTENTS/lib/wine/x86_64-unix:$_MS_CONTENTS/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+        ;;
+      vkd3d-dxvk|dxvk)
+        export GRAPHICS_BACKEND="vkd3d"
+        export WINEDLLPATH="$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/x86_64-windows:$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/i386-windows:$_MS_CONTENTS/lib/wine/x86_64-windows:$_MS_CONTENTS/lib/wine/i386-windows"
+        export DYLD_FALLBACK_LIBRARY_PATH="$_MS_CONTENTS/lib/moltenvk-vkmt:$_MS_CONTENTS/lib/wine/x86_64-unix:$_MS_CONTENTS/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+        ;;
+    esac
+    unset _MS_CONTENTS
+    ;;
 esac
 
 export PATH="$WINE_BIN:$PATH"
@@ -80,13 +114,28 @@ if [ "$_MSYNC_CACHED" = "$WINE_BIN:active" ]; then
 elif [ "$_MSYNC_CACHED" = "$WINE_BIN:unavailable" ]; then
   unset WINEMSYNC WINEESYNC
   export SE_MSYNC_STATUS=unavailable
-elif LC_ALL=C grep -a -q WINEMSYNC "$WINE_BIN/../lib/wine/x86_64-unix/ntdll.so" 2>/dev/null; then
-  export WINEMSYNC=1 SE_MSYNC_STATUS=active
-  [ -d "$WINEPREFIX" ] && printf '%s\n' "$WINE_BIN:active" > "$_MSYNC_STAMP" 2>/dev/null || true
 else
-  unset WINEMSYNC WINEESYNC
-  export SE_MSYNC_STATUS=unavailable
-  [ -d "$WINEPREFIX" ] && printf '%s\n' "$WINE_BIN:unavailable" > "$_MSYNC_STAMP" 2>/dev/null || true
+  _MSYNC_FOUND=0
+  for _ntdll in \
+    "$WINE_BIN/../lib/wine/x86_64-unix/ntdll.so" \
+    "$WINE_BIN/../Resources/wine/lib/wine/x86_64-unix/ntdll.so" \
+    "$WINE_BIN/../lib/wine/aarch64-unix/ntdll.so" \
+    "$WINE_BIN/../Resources/wine/lib/wine/aarch64-unix/ntdll.so" \
+    "$WINE_BIN/../lib/wine/arm64-unix/ntdll.so"; do
+    if [ -f "$_ntdll" ] && LC_ALL=C grep -a -Eq 'WINEMSYNC|WINEUSYNC|WINEWFUSYNC' "$_ntdll" 2>/dev/null; then
+      _MSYNC_FOUND=1
+      break
+    fi
+  done
+  if [ "$_MSYNC_FOUND" = "1" ]; then
+    export WINEMSYNC=1 SE_MSYNC_STATUS=active
+    [ -d "$WINEPREFIX" ] && printf '%s\n' "$WINE_BIN:active" > "$_MSYNC_STAMP" 2>/dev/null || true
+  else
+    unset WINEMSYNC WINEESYNC
+    export SE_MSYNC_STATUS=unavailable
+    [ -d "$WINEPREFIX" ] && printf '%s\n' "$WINE_BIN:unavailable" > "$_MSYNC_STAMP" 2>/dev/null || true
+  fi
+  unset _MSYNC_FOUND _ntdll
 fi
 unset _MSYNC_STAMP _MSYNC_CACHED
 

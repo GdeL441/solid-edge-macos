@@ -95,7 +95,7 @@ def mac_pfade_ergaenzen(obj):
 
 
 def solid_edge_laeuft():
-    return subprocess.run(["pgrep", "-qf", r"Program/Edge\.exe"]).returncode == 0
+    return subprocess.run(["pgrep", "-qf", r"Program[/\\]Edge\.exe"]).returncode == 0
 
 
 # ---------------------------------------------------------------- Bridge
