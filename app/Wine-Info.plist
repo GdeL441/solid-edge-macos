@@ -31,5 +31,9 @@
 	<string>WineApplication</string>
 	<key>LSUIElement</key>
 	<string>1</string>
+	<key>NSAppSleepDisabled</key>
+	<true/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.graphics-design</string>
 </dict>
 </plist>

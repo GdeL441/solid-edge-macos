@@ -191,7 +191,7 @@ installation already exists in the working folder (`prefix/`), Installed is assu
       installer folder is temporarily mapped as drive `S:` — Wine's msiexec crashes with long Unix paths.
    10. **OpenGL** (`install-opengl.sh`): download Mesa 22.0.3, patch `libgallium_wgl.dll` with
        `patches/patch-mesa-sampler-name.py`, place wrapper + Mesa next to `Edge.exe`, override for Edge.exe only.
-   11. **Solid Edge settings:** no IE start window, no “Ordered/Synchronous” popup, DIN templates.
+   11. **Solid Edge settings:** no IE start window, no “Ordered/Synchronous” popup, ISO Metric templates.
 7. **Build app** (`build-dmg.sh --app`): `app/launcher.sh` as launcher, `app/warten.js` as wait window, and
    `app/deinstallieren.sh` as uninstaller app into the bundle; Wine and prefix via APFS clone as “content” into
    `…/SolidEdge2026/neu`, strip personal data (`app/prefix-anonymisieren.py`), copy app to /Applications. App and

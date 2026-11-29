@@ -1,0 +1,215 @@
+--- a/dlls/d2d1/svg.c	2026-11-29 00:01:56
++++ b/dlls/d2d1/svg.c	2026-11-29 00:01:56
+@@ -21,7 +21,140 @@
+ #include "nanosvgrast.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d2d);
++WINE_DECLARE_DEBUG_CHANNEL(d2dstat);
+ 
++
++/* ---- SVG rasterization cache (256-entry LRU, disable with D2D1_SVG_CACHE=0) ---- */
++#define SVG_CACHE_CAP 256
++
++struct svg_cache_entry
++{
++    ULONGLONG hash1, hash2;
++    size_t xml_len;
++    unsigned int w, h;
++    UINT32 img_w_bits, img_h_bits, vp_w_bits, vp_h_bits;
++    unsigned char *bgra;
++    ULONGLONG last_used;
++};
++
++static CRITICAL_SECTION svg_cache_cs;
++static CRITICAL_SECTION svg_rast_cs;
++static INIT_ONCE svg_cache_once = INIT_ONCE_STATIC_INIT;
++static BOOL svg_cache_enabled = TRUE;
++static NSVGrasterizer *svg_shared_rast;
++static struct svg_cache_entry svg_cache[SVG_CACHE_CAP];
++static ULONGLONG svg_cache_clock;
++static ULONG svg_cache_hits, svg_cache_misses;
++
++static BOOL WINAPI svg_cache_init(INIT_ONCE *once, void *param, void **context)
++{
++    const char *e = getenv("D2D1_SVG_CACHE");
++    InitializeCriticalSection(&svg_cache_cs);
++    InitializeCriticalSection(&svg_rast_cs);
++    svg_cache_enabled = !(e && *e == '0');
++    return TRUE;
++}
++
++static void svg_hash_xml(const char *s, size_t len, ULONGLONG *h1_out, ULONGLONG *h2_out)
++{
++    ULONGLONG h1 = 14695981039346656037ULL;
++    ULONGLONG h2 = 5381ULL;
++    for (size_t i = 0; i < len; ++i)
++    {
++        unsigned char c = (unsigned char)s[i];
++        h1 ^= c;
++        h1 *= 1099511628211ULL;
++        h2 = ((h2 << 5) + h2) ^ c;
++    }
++    *h1_out = h1;
++    *h2_out = h2;
++}
++
++static UINT32 float_bits(float f)
++{
++    UINT32 u;
++    memcpy(&u, &f, sizeof(u));
++    return u;
++}
++
++static unsigned char *svg_cache_lookup(ULONGLONG h1, ULONGLONG h2, size_t xml_len,
++        unsigned int w, unsigned int h, float img_w, float img_h, D2D1_SIZE_F vp)
++{
++    UINT32 iwb = float_bits(img_w), ihb = float_bits(img_h);
++    UINT32 vwb = float_bits(vp.width), vhb = float_bits(vp.height);
++    unsigned char *copy = NULL;
++
++    EnterCriticalSection(&svg_cache_cs);
++    for (int i = 0; i < SVG_CACHE_CAP; ++i)
++    {
++        struct svg_cache_entry *e = &svg_cache[i];
++        if (!e->bgra) continue;
++        if (e->hash1 == h1 && e->hash2 == h2 && e->xml_len == xml_len &&
++                e->w == w && e->h == h && e->img_w_bits == iwb && e->img_h_bits == ihb &&
++                e->vp_w_bits == vwb && e->vp_h_bits == vhb)
++        {
++            e->last_used = ++svg_cache_clock;
++            if ((copy = malloc((size_t)w * h * 4)))
++                memcpy(copy, e->bgra, (size_t)w * h * 4);
++            break;
++        }
++    }
++    LeaveCriticalSection(&svg_cache_cs);
++    return copy;
++}
++
++static void svg_cache_insert(ULONGLONG h1, ULONGLONG h2, size_t xml_len,
++        unsigned int w, unsigned int h, float img_w, float img_h, D2D1_SIZE_F vp,
++        const unsigned char *pixels)
++{
++    UINT32 iwb = float_bits(img_w), ihb = float_bits(img_h);
++    UINT32 vwb = float_bits(vp.width), vhb = float_bits(vp.height);
++    unsigned char *stored = malloc((size_t)w * h * 4);
++    int victim = 0;
++    ULONGLONG oldest = (ULONGLONG)-1;
++
++    if (!stored) return;
++    memcpy(stored, pixels, (size_t)w * h * 4);
++
++    EnterCriticalSection(&svg_cache_cs);
++    for (int i = 0; i < SVG_CACHE_CAP; ++i)
++    {
++        struct svg_cache_entry *e = &svg_cache[i];
++        if (!e->bgra)
++        {
++            victim = i;
++            break;
++        }
++        if (e->hash1 == h1 && e->hash2 == h2 && e->xml_len == xml_len &&
++                e->w == w && e->h == h && e->img_w_bits == iwb && e->img_h_bits == ihb &&
++                e->vp_w_bits == vwb && e->vp_h_bits == vhb)
++        {
++            e->last_used = ++svg_cache_clock;
++            LeaveCriticalSection(&svg_cache_cs);
++            free(stored);
++            return;
++        }
++        if (e->last_used < oldest)
++        {
++            oldest = e->last_used;
++            victim = i;
++        }
++    }
++    free(svg_cache[victim].bgra);
++    svg_cache[victim].hash1 = h1;
++    svg_cache[victim].hash2 = h2;
++    svg_cache[victim].xml_len = xml_len;
++    svg_cache[victim].w = w;
++    svg_cache[victim].h = h;
++    svg_cache[victim].img_w_bits = iwb;
++    svg_cache[victim].img_h_bits = ihb;
++    svg_cache[victim].vp_w_bits = vwb;
++    svg_cache[victim].vp_h_bits = vhb;
++    svg_cache[victim].bgra = stored;
++    svg_cache[victim].last_used = ++svg_cache_clock;
++    LeaveCriticalSection(&svg_cache_cs);
++}
++
+ static const IID IID_ID2D1SvgDocument_ = {0x86b88e4d, 0xafa4, 0x4d7b, {0x88, 0xe4, 0x68, 0xa5, 0x1c, 0x4a, 0x0a, 0xec}};
+ 
+ struct svg_doc;
+@@ -311,26 +444,54 @@
+     tx = (w - img_w * scale) / 2.0f;
+     ty = (h - img_h * scale) / 2.0f;
+ 
+-    if (!(pixels = calloc(w * h, 4)))
+-        return;
+-    if (!(rast = nsvgCreateRasterizer()))
+-    {
+-        free(pixels);
+-        return;
++    InitOnceExecuteOnce(&svg_cache_once, svg_cache_init, NULL, NULL);
++    pixels = NULL;
++    ULONGLONG h1 = 0, h2 = 0;
++    size_t xml_len = doc->xml ? strlen(doc->xml) : 0;
++    if (svg_cache_enabled && doc->xml)
++    {
++        svg_hash_xml(doc->xml, xml_len, &h1, &h2);
++        pixels = svg_cache_lookup(h1, h2, xml_len, w, h, img_w, img_h, doc->viewport);
+     }
+-    nsvgRasterize(rast, doc->image, tx, ty, scale, pixels, w, h, w * 4);
+-    nsvgDeleteRasterizer(rast);
+-
+-    /* RGBA straight -> BGRA premultiplied. */
+-    for (i = 0; i < w * h; ++i)
++    if (pixels)
++    {
++        ULONG hits = InterlockedIncrement(&svg_cache_hits);
++        if (hits == 1 || hits % 50 == 0)
++            TRACE_(d2dstat)("svg_cache hit=%lu miss=%lu.\n", hits, svg_cache_misses);
++    }
++    else
+     {
+-        unsigned char *p = pixels + i * 4;
+-        unsigned int r = p[0], g = p[1], b = p[2], a = p[3];
++        ULONG misses = InterlockedIncrement(&svg_cache_misses);
++        if (misses == 1 || misses % 50 == 0)
++            TRACE_(d2dstat)("svg_cache hit=%lu miss=%lu.\n", svg_cache_hits, misses);
++        if (!(pixels = calloc(w * h, 4)))
++            return;
++        EnterCriticalSection(&svg_rast_cs);
++        if (!svg_shared_rast)
++            svg_shared_rast = nsvgCreateRasterizer();
++        rast = svg_shared_rast;
++        if (rast)
++            nsvgRasterize(rast, doc->image, tx, ty, scale, pixels, w, h, w * 4);
++        LeaveCriticalSection(&svg_rast_cs);
++        if (!rast)
++        {
++            free(pixels);
++            return;
++        }
+ 
+-        p[0] = (b * a + 127) / 255;
+-        p[1] = (g * a + 127) / 255;
+-        p[2] = (r * a + 127) / 255;
+-        p[3] = a;
++        /* RGBA straight -> BGRA premultiplied. */
++        for (i = 0; i < w * h; ++i)
++        {
++            unsigned char *p = pixels + i * 4;
++            unsigned int r = p[0], g = p[1], b = p[2], a = p[3];
++
++            p[0] = (b * a + 127) / 255;
++            p[1] = (g * a + 127) / 255;
++            p[2] = (r * a + 127) / 255;
++            p[3] = a;
++        }
++        if (svg_cache_enabled && doc->xml)
++            svg_cache_insert(h1, h2, xml_len, w, h, img_w, img_h, doc->viewport, pixels);
+     }
+ 
+     size.width = w;

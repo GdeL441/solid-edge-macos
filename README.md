@@ -34,7 +34,7 @@ If you prefer to clone manually: `git clone https://github.com/JustNotesa/solid-
 
 Working: installation, launch, ribbon with all icons, GPU-accelerated 3D viewport, view cube with
 labels, selection rectangle, hover highlighting, dimension values, context menus, closing sketches incl.
-Profile Error Assistant, image export (`View.SaveAsImage`), DIN templates, Mac keyboard, opening/saving in
+Profile Error Assistant, image export (`View.SaveAsImage`), ISO Metric templates, Mac keyboard, opening/saving in
 Mac folders, DMG for other Macs. Known gap: start page (“Start”/“Learn”) remains blank.
 
 | Issue | Cause | Solution | Details |
@@ -86,6 +86,26 @@ git clone https://github.com/JustNotesa/solid-edge-macos.git && cd solid-edge-ma
 - Opening/saving files: In the Solid Edge dialog use “Documents”, “Desktop”, or “Downloads” (= the Mac folders
   of the same name) or any path via `Z:\Users\<name>\…`.
 - Full guide: [ANLEITUNG-DMG.md](ANLEITUNG-DMG.md).
+
+## Configuration, Sharp Fonts & Performance (`config.conf`)
+
+Settings live in `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdge2026/config.conf` (Installed app mode; restart Solid Edge after editing):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SE_PERF_PROFILE` | `quality` | Presets for sharpness vs. throughput. `quality` (default) keeps full 2× Retina UI (`192` DPI) and full 2× Retina 3D viewport (`SE_RETINA_VIEWPORT=1`). Opt-in presets: `balanced` (`SE_RETINA_VIEWPORT=0`), `fast` (`SE_RETINA_VIEWPORT=0`, `SE_DPI=144`, plus `apply-config.sh` disables floor reflection, highlight glow, and dynamic VHL). |
+| `SE_RETINA_UI` | `1` | Enables Wine macOS `RetinaMode` at `SE_DPI` (`192` = 200%), base `WindowMetrics` for Wine DPI scaling, and `~ HIGHDPIAWARE` so UI text and `nanosvg` ribbon icons render at 2× Retina. |
+| `SE_DPI` | `192` | UI DPI when `SE_RETINA_UI=1` (`192` = 200%, `144` = 150%). |
+| `SE_GL_BACKEND` | `mesa` | 3D OpenGL backend: `mesa` (Mesa 22.0.3 Zink → MoltenVK → Metal; faster than WineMetalGL 4.1.0 at full 2× Retina in `bench/run.sh`) or `winemetalgl` (WineMetalGL 4.1.0 → Apple Metal directly). |
+| `SE_RETINA_VIEWPORT` | `1` | **Default on (`1`):** renders the 3D CAD viewport and ViewCube at full 2× Retina resolution alongside the UI. Note: on Mesa 22.0.3, `0` (`1×`) triggers CPU upscaling in Wine GDI during `StretchDIBits` (`stretch_ms` peak jumps substantially). |
+| `SE_FAST_FINISH` | `1` | Converts window-DC `glFinish()` pipeline stalls in `Visual.dll!uglCopyBuffer` into `glFlush()` (`MEMDC_GL_FAST_FINISH=1`). |
+| `SE_VULKAN_ICD` | `moltenvk` | Vulkan driver used by Zink/DXVK: `moltenvk` (default) or `kosmickrisp` (experimental Mesa KosmicKrisp Vulkan 1.4 over Metal 4 when unpacked under `runtime/kosmickrisp-x86_64/`). |
+
+Additional defaults & optimizations applied automatically by `set-standard.sh`, `install-fonts.sh`, `apply-config.sh`, `env.sh`, `app/launcher.sh`, and `d2d1-build/`:
+- **Drafting standard & Solid Edge View defaults:** New prefixes default to **`ISO Metric`** templates (`SE_STANDARD="ISO Metric"`), while all Solid Edge in-app View options (`Options-View`) stay at factory defaults under `SE_PERF_PROFILE=quality`.
+- **Responsive Win32 menus & UI + SVG raster cache:** `apply-config.sh` sets `MenuShowDelay=0`, `DragFullWindows=0`, and disables sluggish menu/combo animations (`UserPreferencesMask`). `d2d1.dll` (`d2d1-build/patches/0003-d2d1-svg-raster-cache.patch`) caches 256 premultiplied BGRA SVG icon rasters globally and reuses one `NSVGrasterizer` across Solid Edge's per-icon factory churn (`D2D1_SVG_CACHE=1`).
+- **Sharp UI fonts:** Installs **Microsoft Selawik** (`microsoft/Selawik`, metric-compatible with `Segoe UI`, no 1-bit bitmap strikes), maps `Segoe UI` / `Tahoma` / `MS Shell Dlg` / `MS Sans Serif` to Selawik, enables ClearType smoothing (`FontSmoothingType=2`, `FontSmoothingGamma=1400`), and sets `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
+- **MoltenVK / DXVK / Zink / Wrapper tuning:** Sets `ZINK_DESCRIPTORS=lazy`, async MoltenVK queue/fence/fast-math flags (`MVK_CONFIG_*`, `MVK_CONFIG_LOG_LEVEL=1`), `DXVK_ASYNC=1` with `dxvk.conf` (`dxvk.enableAsync = True`, `maxFrameLatency = 1`), cached runtime `WINEMSYNC` capability detection, `!debug` hot-path bypasses in `opengl-wrapper`, and `DXVK-macOS 1.10.3` for Direct2D SVG rasterization (`DXMT v0.80` lacks `IDXGISurface1` needed by `d2d1.dll`; `Wine Staging 11.18` remains the active runtime).
 
 ## Development Log
 
@@ -327,3 +347,11 @@ The file `D3DMetal.framework/Versions/A/Resources/LICENSE` in the Gcenx build on
 bundled xxHash library, no terms from Apple. Apple's own license for the Game Porting Toolkit is not
 included in the Gcenx build (it belongs to the download on developer.apple.com); redistribution of D3DMetal is
 therefore unclear. The DMG does not use D3DMetal.
+
+### Performance, MSync & Metal 4 Findings (Phases 0–6)
+
+Full benchmark methodology (`bench/run.sh`, `MEMDC_GL_PERF=1`), A/B results, and failure notes are recorded in [docs/performance-log.md](docs/performance-log.md):
+- **2× Retina preserved as default:** Keeps `SE_RETINA_UI=1`, `SE_RETINA_VIEWPORT=1`, `SE_DPI=192`, `SE_PERF_PROFILE=quality`. On Mesa 22.0.3, lowering only `SE_RETINA_VIEWPORT=0` triggers Wine GDI CPU upscaling (`1×`→`2×`) in `StretchDIBits`.
+- **MSync evaluation:** `Wine Staging 11.18` `ntdll.so` has no `WINEMSYNC` support (`WINEMSYNC=1` was previously a silent no-op). `env.sh`, `start.sh`, and `app/launcher.sh` now check and cache `ntdll.so` MSync capability. Tested prebuilt MSync engines (`WS12WineCX24.0.7_7`, `WS12WineSikarugir10.0_8`) run `wine cmd` with MSync, but `Edge.exe` fails COM registration on Wine 9.0 and page-faults on Wine 10.0.
+- **Graphics translators:** `WineMetalGL 4.1.0` remained slower (~`277 ms` vs Mesa ~`200–245 ms`) on a full 2× Retina window; `DXMT v0.80` still lacks `IDXGISurface1`; `KosmicKrisp` (`20261102`, Vulkan 1.4 over Metal 4) passes `run-memdc-test.sh zink` but `Edge.exe` crashes with a null-pointer page fault on startup.
+- **Direct2D SVG cache & wrapper hot paths:** Added `!debug` fast paths in `opengl-wrapper/memdc_gl.c` and a process-wide 256-entry premultiplied BGRA SVG cache + shared `NSVGrasterizer` in `d2d1-build/patches/0003-d2d1-svg-raster-cache.patch`. (`MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1` was tested and explicitly reverted after breaking Zink offscreen `glReadPixels`.)

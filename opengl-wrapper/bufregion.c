@@ -103,7 +103,16 @@ static void zeichenbereich(int *w, int *h)
     RECT rc;
     HWND hwnd = WindowFromDC(r_GetCurrentDC());
     *w = *h = 0;
-    if (hwnd && GetClientRect(hwnd, &rc)) { *w = rc.right - rc.left; *h = rc.bottom - rc.top; }
+    if (hwnd && (orig_GetClientRect ? orig_GetClientRect(hwnd, &rc) : GetClientRect(hwnd, &rc)))
+    {
+        *w = rc.right - rc.left;
+        *h = rc.bottom - rc.top;
+        if (is_scaled_ctx())
+        {
+            if (*w > 0) *w = (*w + 1) >> 1;
+            if (*h > 0) *h = (*h + 1) >> 1;
+        }
+    }
 }
 
 static struct region *region_holen(unsigned id)
@@ -293,13 +302,34 @@ static void APIENTRY ktx_DeleteBufferRegion(GLuint id)
 static void APIENTRY ktx_ReadBufferRegion(GLuint id, GLint x, GLint y, GLsizei w, GLsizei h)
 {
     struct region *r = region_holen(id);
-    if (r) region_blit(r, TRUE, x, y, w, h, x, y);
+    if (!r) return;
+    if (is_scaled_ctx() && w > 0 && h > 0)
+    {
+        int nx = x >> 1, ny = y >> 1;
+        w = ((x + w + 1) >> 1) - nx;
+        h = ((y + h + 1) >> 1) - ny;
+        if (w < 1) w = 1;
+        if (h < 1) h = 1;
+        x = nx; y = ny;
+    }
+    region_blit(r, TRUE, x, y, w, h, x, y);
 }
 
 static void APIENTRY ktx_DrawBufferRegion(GLuint id, GLint x, GLint y, GLsizei w, GLsizei h, GLint xd, GLint yd)
 {
     struct region *r = region_holen(id);
-    if (r) region_blit(r, FALSE, x, y, w, h, xd, yd);
+    if (!r) return;
+    if (is_scaled_ctx() && w > 0 && h > 0)
+    {
+        int nx = x >> 1, ny = y >> 1;
+        w = ((x + w + 1) >> 1) - nx;
+        h = ((y + h + 1) >> 1) - ny;
+        if (w < 1) w = 1;
+        if (h < 1) h = 1;
+        x = nx; y = ny;
+        xd >>= 1; yd >>= 1;
+    }
+    region_blit(r, FALSE, x, y, w, h, xd, yd);
 }
 
 /* ---- WGL_ARB_buffer_region ---- */
@@ -320,13 +350,34 @@ static VOID WINAPI arb_DeleteBufferRegion(HANDLE h)
 static BOOL WINAPI arb_SaveBufferRegion(HANDLE h, int x, int y, int w, int hh)
 {
     struct region *r = region_holen((unsigned)(UINT_PTR)h);
-    return r ? region_blit(r, TRUE, x, y, w, hh, x, y) : FALSE;
+    if (!r) return FALSE;
+    if (is_scaled_ctx() && w > 0 && hh > 0)
+    {
+        int nx = x >> 1, ny = y >> 1;
+        w = ((x + w + 1) >> 1) - nx;
+        hh = ((y + hh + 1) >> 1) - ny;
+        if (w < 1) w = 1;
+        if (hh < 1) hh = 1;
+        x = nx; y = ny;
+    }
+    return region_blit(r, TRUE, x, y, w, hh, x, y);
 }
 
 static BOOL WINAPI arb_RestoreBufferRegion(HANDLE h, int x, int y, int w, int hh, int xs, int ys)
 {
     struct region *r = region_holen((unsigned)(UINT_PTR)h);
-    return r ? region_blit(r, FALSE, xs, ys, w, hh, x, y) : FALSE;
+    if (!r) return FALSE;
+    if (is_scaled_ctx() && w > 0 && hh > 0)
+    {
+        int nxs = xs >> 1, nys = ys >> 1;
+        w = ((xs + w + 1) >> 1) - nxs;
+        hh = ((ys + hh + 1) >> 1) - nys;
+        if (w < 1) w = 1;
+        if (hh < 1) hh = 1;
+        xs = nxs; ys = nys;
+        x >>= 1; y >>= 1;
+    }
+    return region_blit(r, FALSE, xs, ys, w, hh, x, y);
 }
 
 /* ---- Extension strings ---- */

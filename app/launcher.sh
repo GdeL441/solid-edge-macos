@@ -262,6 +262,15 @@ elif [ "$NOETIG" = 1 ]; then
         cp "$QUELLE/prefix/$f" "$PREFIX/$f"; echo "updated: $f"
       fi
     done
+    for f in "$QUELLE/prefix/drive_c/windows/Fonts"/selawk*.ttf; do
+      [ -f "$f" ] || continue
+      bf="drive_c/windows/Fonts/$(basename "$f")"
+      if [ ! -f "$PREFIX/$bf" ] || ! cmp -s "$f" "$PREFIX/$bf"; then
+        mkdir -p "$PREFIX/drive_c/windows/Fonts"
+        cp "$f" "$PREFIX/$bf"; echo "updated: $bf"
+      fi
+    done
+    rm -f "$PREFIX/.se-config-state"
     fertig
   fi
 
@@ -278,6 +287,102 @@ elif [ "$NOETIG" = 1 ]; then
 fi
 [ "$NOETIG" = 0 ] && ordner_verknuepfen "$PREFIX"   # fast when everything is already set up
 
+export PATH="$WINE_BIN:$PATH"
+export WINEPREFIX="$PREFIX"
+# Windows user = profile in prefix, not the Mac name. Wine's ntdll reads the name from USER (WINEUSERNAME is
+# derived from it automatically and only passed to the Windows side) – set both.
+WINEUSERNAME="$(profil "$PREFIX")"; export WINEUSERNAME USER="$WINEUSERNAME"
+
+# Load user config.conf (preserving explicit CLI overrides), apply Retina/Selawik/backend settings if changed.
+_OVR_PERF_PROFILE="${SE_PERF_PROFILE-}"
+_OVR_RETINA_UI="${SE_RETINA_UI-}"
+_OVR_DPI="${SE_DPI-}"
+_OVR_RETINA_VP="${SE_RETINA_VIEWPORT-}"
+_OVR_FAST_FINISH="${SE_FAST_FINISH-}"
+_OVR_GL_BACKEND="${SE_GL_BACKEND-}"
+_OVR_VULKAN_ICD="${SE_VULKAN_ICD-}"
+CONF_FILE="$ARBEIT/config.conf"
+if [ ! -f "$CONF_FILE" ] && [ -f "$RES/config.conf.default" ]; then
+  cp "$RES/config.conf.default" "$CONF_FILE"
+fi
+[ -f "$CONF_FILE" ] && source "$CONF_FILE"
+[ -n "$_OVR_PERF_PROFILE" ] && SE_PERF_PROFILE="$_OVR_PERF_PROFILE"
+[ -n "$_OVR_RETINA_UI" ] && SE_RETINA_UI="$_OVR_RETINA_UI"
+[ -n "$_OVR_DPI" ] && SE_DPI="$_OVR_DPI"
+[ -n "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT="$_OVR_RETINA_VP"
+[ -n "$_OVR_FAST_FINISH" ] && SE_FAST_FINISH="$_OVR_FAST_FINISH"
+[ -n "$_OVR_GL_BACKEND" ] && SE_GL_BACKEND="$_OVR_GL_BACKEND"
+[ -n "$_OVR_VULKAN_ICD" ] && SE_VULKAN_ICD="$_OVR_VULKAN_ICD"
+
+export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
+case "$SE_PERF_PROFILE" in
+  balanced)
+    [ -z "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT=0
+    ;;
+  fast)
+    [ -z "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT=0
+    [ -z "$_OVR_DPI" ] && SE_DPI=144
+    ;;
+esac
+unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_GL_BACKEND _OVR_VULKAN_ICD
+
+export SE_RETINA_UI="${SE_RETINA_UI:-1}"
+export SE_DPI="${SE_DPI:-192}"
+export SE_RETINA_VIEWPORT="${SE_RETINA_VIEWPORT:-1}"
+export SE_FAST_FINISH="${SE_FAST_FINISH:-1}"
+export SE_GL_BACKEND="${SE_GL_BACKEND:-mesa}"
+export SE_VULKAN_ICD="${SE_VULKAN_ICD:-moltenvk}"
+if [ "$SE_VULKAN_ICD" = "kosmickrisp" ] && [ -f "$RES/kosmickrisp/kosmickrisp_mesa_icd.json" ]; then
+  export VK_DRIVER_FILES="$RES/kosmickrisp/kosmickrisp_mesa_icd.json"
+fi
+export WINEDEBUG="${WINEDEBUG:--all}"
+# Enable Mach-semaphore sync (WINEMSYNC) only when the active Wine runtime's ntdll.so supports it.
+_MSYNC_STAMP="$PREFIX/.se-msync-cap"
+_MSYNC_CACHED=""
+[ -f "$_MSYNC_STAMP" ] && read -r _MSYNC_CACHED < "$_MSYNC_STAMP" || true
+if [ "$_MSYNC_CACHED" = "$WINE_BIN:active" ]; then
+  export WINEMSYNC=1 SE_MSYNC_STATUS=active
+elif [ "$_MSYNC_CACHED" = "$WINE_BIN:unavailable" ]; then
+  unset WINEMSYNC WINEESYNC
+  export SE_MSYNC_STATUS=unavailable
+elif LC_ALL=C grep -a -q WINEMSYNC "$WINE_BIN/../lib/wine/x86_64-unix/ntdll.so" 2>/dev/null; then
+  export WINEMSYNC=1 SE_MSYNC_STATUS=active
+  printf '%s\n' "$WINE_BIN:active" > "$_MSYNC_STAMP" 2>/dev/null || true
+else
+  unset WINEMSYNC WINEESYNC
+  export SE_MSYNC_STATUS=unavailable
+  printf '%s\n' "$WINE_BIN:unavailable" > "$_MSYNC_STAMP" 2>/dev/null || true
+fi
+unset _MSYNC_STAMP _MSYNC_CACHED
+export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"   # 3D view on GPU (Mesa-Zink), llvmpipe = CPU
+# opengl32 wrapper (opengl-wrapper/): adapt view.dvx view table to Wine's CRITICAL_SECTION semantics
+# (otherwise no HUD: no view cube, no selection rectangle). See README for switches.
+export MEMDC_GL_HUD_VIEW="${MEMDC_GL_HUD_VIEW:-fix}"
+# Wine's OleSetMenuDescriptor returns E_FAIL on the second removal -> "Close Sketch" aborts (docs/skizze-schliessen.md).
+export MEMDC_GL_OLEMENU="${MEMDC_GL_OLEMENU:-fix}"
+export MEMDC_GL_FAST_FINISH="${MEMDC_GL_FAST_FINISH:-$SE_FAST_FINISH}"
+export MEMDC_GL_RETINA_UI="${MEMDC_GL_RETINA_UI:-$SE_RETINA_UI}"
+export MEMDC_GL_RETINA_VIEWPORT="${MEMDC_GL_RETINA_VIEWPORT:-$SE_RETINA_VIEWPORT}"
+export WINEMETALGL_EMULATE_MODES="${WINEMETALGL_EMULATE_MODES:-0}"
+export WINEMETALGL_EXTENSIONS_LENGTH="${WINEMETALGL_EXTENSIONS_LENGTH:-0}"
+export MVK_CONFIG_LOG_LEVEL="${MVK_CONFIG_LOG_LEVEL:-1}"
+export MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS="${MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS:-0}"
+export MVK_CONFIG_ALLOW_METAL_FENCES="${MVK_CONFIG_ALLOW_METAL_FENCES:-1}"
+export MVK_CONFIG_ALLOW_METAL_EVENTS="${MVK_CONFIG_ALLOW_METAL_EVENTS:-1}"
+export MVK_CONFIG_FAST_MATH_ENABLED="${MVK_CONFIG_FAST_MATH_ENABLED:-1}"
+export MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION="${MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION:-1}"
+export MVK_CONFIG_PREALLOCATE_DESCRIPTORS="${MVK_CONFIG_PREALLOCATE_DESCRIPTORS:-1}"
+export DXVK_ASYNC="${DXVK_ASYNC:-1}"
+export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-none}"
+export DXVK_LOG_PATH="${DXVK_LOG_PATH:-none}"
+export DXVK_CONFIG_FILE="${DXVK_CONFIG_FILE:-$RES/dxvk.conf}"
+export ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-lazy}"
+export FREETYPE_PROPERTIES="${FREETYPE_PROPERTIES:-truetype:interpreter-version=40}"
+
+if [ -x "$RES/apply-config.sh" ]; then
+  WINE="$WINE_BIN/wine" WINESERVER="$WINE_BIN/wineserver" SE_APP_RESOURCES="$RES" "$RES/apply-config.sh"
+fi
+
 # Dock name "Solid Edge 2026" instead of "wine" (app/wine-umbenennen.sh): build-dmg.sh already builds Wine this way;
 # apply here for Wine from older packages. Fast if already done.
 if [ -x "$RES/wine-umbenennen.sh" ] && [ -w "$RES/wine/lib/wine" ] \
@@ -285,23 +390,10 @@ if [ -x "$RES/wine-umbenennen.sh" ] && [ -w "$RES/wine/lib/wine" ] \
   "$RES/wine-umbenennen.sh" "$RES/wine" "$RES/Wine-Info.plist" "$RES/AppIcon.icns" && echo "Dock name configured"
 fi
 [ -n "${SE_NUR_EINRICHTEN:-}" ] && { echo "Set up ($MODUS)."; exit 0; }
-
-export PATH="$WINE_BIN:$PATH"
-export WINEPREFIX="$PREFIX"
-# Windows user = profile in prefix, not the Mac name. Wine's ntdll reads the name from USER (WINEUSERNAME is
-# derived from it automatically and only passed to the Windows side) – set both.
-WINEUSERNAME="$(profil "$PREFIX")"; export WINEUSERNAME USER="$WINEUSERNAME"
-export WINEDEBUG="${WINEDEBUG:--all}"
-export WINEMSYNC=1
-export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"   # 3D view on GPU (Mesa-Zink), llvmpipe = CPU
-# opengl32 wrapper (opengl-wrapper/): adapt view.dvx view table to Wine's CRITICAL_SECTION semantics
-# (otherwise no HUD: no view cube, no selection rectangle). See README for switches.
-export MEMDC_GL_HUD_VIEW="${MEMDC_GL_HUD_VIEW:-fix}"
-# Wine's OleSetMenuDescriptor returns E_FAIL on the second removal -> "Close Sketch" aborts (docs/skizze-schliessen.md).
-export MEMDC_GL_OLEMENU="${MEMDC_GL_OLEMENU:-fix}"
 unset SE_MODUS SE_NUR_EINRICHTEN
 
 EDGE="$PREFIX/drive_c/$(cat "$RES/edge-path.txt")"
 cd "$(dirname "$EDGE")"
+echo "msync: ${SE_MSYNC_STATUS:-unavailable} ($WINE_BIN)"
 schritt "Starting Windows environment (Wine) and loading Solid Edge – the Solid Edge splash screen will follow shortly"
 exec "$WINE_BIN/wine" "$EDGE" "$@"

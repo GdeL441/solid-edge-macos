@@ -163,6 +163,7 @@ class SeBridge
             case "konstanten": return Konstanten(a);
             case "com": return Com(a);
             case "bild": return Bild(a);
+            case "bench": return Bench(a);
             default: throw new Fehler("Unknown command: " + cmd);
         }
     }
@@ -317,6 +318,38 @@ class SeBridge
         if (art != "zoom" && B(a, "einpassen", true)) view.Fit();
         view.Update();
         return KameraLesen(view);
+    }
+
+    static object Bench(Dictionary<string, object> a)
+    {
+        dynamic view = App().ActiveWindow.View;
+        int n = (int)D(a, "n", 36);
+        if (n < 1) n = 1;
+        double step = D(a, "winkel", 10);
+        double lx, ly, lz, hx, hy, hz;
+        view.GetModelRange(out lx, out ly, out lz, out hx, out hy, out hz);
+        double cx = (lx + hx) / 2.0, cy = (ly + hy) / 2.0, cz = (lz + hz) / 2.0;
+        var t = new List<double>(n);
+        var sw = new System.Diagnostics.Stopwatch();
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) {
+            sw.Restart();
+            view.RotateCamera(step, cx, cy, cz, 0.0, 0.0, 1.0);
+            view.Update();
+            double ms = sw.Elapsed.TotalMilliseconds;
+            t.Add(ms);
+            sum += ms;
+        }
+        t.Sort();
+        int p95Idx = Math.Min(n - 1, (int)(n * 0.95));
+        return new Dictionary<string, object> {
+            { "n", n },
+            { "median_ms", Math.Round(t[n / 2], 2) },
+            { "mean_ms", Math.Round(sum / n, 2) },
+            { "p95_ms", Math.Round(t[p95Idx], 2) },
+            { "max_ms", Math.Round(t[n - 1], 2) },
+            { "total_ms", Math.Round(sum, 2) }
+        };
     }
 
     static Dictionary<string, object> KameraLesen(dynamic view)

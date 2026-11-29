@@ -1,0 +1,31 @@
+# Solid Edge on macOS — Performance Log
+
+Baseline and A/B measurements collected on Apple Silicon (M4 Pro, macOS 27.2.1), keeping 2× Retina UI (`SE_RETINA_UI=1`, `SE_DPI=192`) and 2× Retina 3D viewport (`SE_RETINA_VIEWPORT=1`) as the default configuration unless explicitly noted for reference.
+
+## Results
+
+| Date / Commit | Phase / Change | Config Overrides | `bench` median (ms) | `bench` p95 (ms) | `StretchDIBits/s` | `MB/s` blitted | `stretch_ms/s` | `copy_back/s` (`cb_ms/s`) | Ribbon / UI latency | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-11-28 20:36 `c101740` | baseline-mesa-retina | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **59.55** | 62.12 | avg 40.9 / peak 121 | avg 175.1 / peak 517.3 | avg 5.3 / peak 16.6 | avg 0.1 (1.0 ms) | cmd 460.2 ms | quit=False(36.06s), wmgl_fswap_peak=0 |
+| 2026-11-28 20:38 `c101740` | baseline-mesa-1x-ref | `gl=mesa, r_ui=1, r_vp=0, dpi=192` | **88.12** | 90.9 | avg 27.4 / peak 95 | avg 162.4 / peak 561.6 | avg 60.5 / peak 210.7 | avg 0.1 (0.8 ms) | cmd 582.22 ms | quit=False(36.09s), wmgl_fswap_peak=0 |
+| 2026-11-28 20:41 `c101740` | baseline-winemetalgl-retina | `gl=winemetalgl, r_ui=1, r_vp=1, dpi=192` | **277.31** | 282.02 | avg 0 / peak 0 | avg 0.0 / peak 0.0 | avg 0.0 / peak 0.0 | avg 0 (0.0 ms) | cmd 613.38 ms | quit=False(36.07s), wmgl_fswap_peak=100 |
+| 2026-11-28 20:45 `c101740` | phase1-base | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **243** | 246.35 | avg 12.8 / peak 91 | avg 304.0 / peak 2164.1 | avg 8.5 / peak 64.1 | avg 0.0 (0.3 ms) | cmd 599.0 ms | dxvk_async+snappy_ui+mvk_log1 |
+| 2026-11-28 20:48 `c101740` | baseline-mesa-retina-fullwin | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **245.4** | 252.73 | avg 12.8 / peak 97 | avg 304.0 / peak 2306.8 | avg 8.8 / peak 67.6 | avg 0.0 (0.3 ms) | cmd 573.42 ms | apples-to-apples 23.78MB window |
+| 2026-11-28 20:50 `c101740` | phase1-ab-mvk-argbuf | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **248.34** | 254.2 | avg 12.3 / peak 79 | avg 291.2 / peak 1878.7 | avg 8.4 / peak 56.5 | avg 0.0 (0.3 ms) | cmd 652.89 ms | quit=True(8.44s), wmgl_fswap_peak=0 |
+| 2026-11-28 20:52 `c101740` | phase1-ab-mvk-mtlheap | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **247.97** | 251.58 | avg 12.7 / peak 76 | avg 302.6 / peak 1807.4 | avg 8.8 / peak 53.7 | avg 0.0 (0.3 ms) | cmd 573.2 ms | quit=True(7.97s), wmgl_fswap_peak=0 |
+| 2026-11-28 20:53 `c101740` | phase1-ab-mvk-prefill | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **197.47** | 245 | avg 14.8 / peak 99 | avg 352.4 / peak 2354.3 | avg 10.0 / peak 69.8 | avg 0.0 (0.2 ms) | cmd 630.78 ms | **REVERTED:** breaks Zink offscreen `glReadPixels` (`0,0,0` black pixels in `memdc_test`) |
+| 2026-11-28 20:55 `c101740` | phase1-ab-mvk-maxcmd64 | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **242.25** | 245.33 | avg 12.7 / peak 92 | avg 302.6 / peak 2187.9 | avg 8.4 / peak 63.1 | avg 0.0 (0.3 ms) | cmd 552.88 ms | quit=True(7.8s), wmgl_fswap_peak=0 |
+| 2026-11-28 20:57 `c101740` | phase1-ab-mesa-glthread | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **247.94** | 254.06 | avg 12.3 / peak 95 | avg 292.6 / peak 2259.2 | avg 8.6 / peak 68.7 | avg 0.0 (0.3 ms) | cmd 567.7 ms | quit=True(7.86s), wmgl_fswap_peak=0 |
+| 2026-11-28 23:33 `c101740` | phase2-msync-cx24 (`WineCX 24.0.7`) | `SE_RUNTIME=msync, prefix-exp` | FAIL | - | - | - | - | - | - | Real `WINEMSYNC` works (`cmd` OK), but `Edge.exe` never registers COM on Wine 9.0 + Wine 11 prefix |
+| 2026-11-28 23:45 `c101740` | phase2-msync-sikarugir10 (`Sikarugir 10.0_8`) | `SE_RUNTIME=msync, prefix-exp` | FAIL | - | - | - | - | - | - | Real `WINEMSYNC` works (`cmd` OK), `Edge.exe` crashes with null-pointer page fault on startup |
+| 2026-11-28 23:50 `c101740` | phase3-fastpaths | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **198.34** | 247.48 | avg 15.1 / peak 96 | avg 370.2 / peak 2355.7 | avg 10.1 / peak 65.0 | avg 0.0 (0.2 ms) | cmd 484.21 ms | wrapper !debug fastpaths |
+| 2026-11-28 23:52 `c101740` | phase3-skip-back-finish | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **200.05** | 207.28 | avg 14.5 / peak 84 | avg 355.0 / peak 2061.3 | avg 9.8 / peak 58.8 | avg 0.0 (0.2 ms) | cmd 574.03 ms | MEMDC_GL_SKIP_BACK_FINISH=1 |
+| 2026-11-28 23:56 `c101740` | phase4-wmgl-coalesce | `gl=winemetalgl, r_ui=1, r_vp=1, dpi=192` | **395.14** | 450.66 | avg 0 / peak 0 | avg 0.0 / peak 0.0 | avg 0.0 / peak 0.0 | avg 0 (0.0 ms) | cmd 682.69 ms | wmgl+skip_back_finish+coalesce4ms |
+| 2026-11-28 23:58 `c101740` | phase4-wmgl-tuned | `gl=winemetalgl, r_ui=1, r_vp=1, dpi=192` | **277.3** | 413.26 | avg 0 / peak 0 | avg 0.0 / peak 0.0 | avg 0.0 / peak 0.0 | avg 0 (0.0 ms) | cmd 625.65 ms | wmgl+coalesce+waitflush0+caches |
+| 2026-11-29 00:00 `c101740` | phase4-mesa-skip-dup | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **250.11** | 255.62 | avg 5.9 / peak 49 | avg 144.2 / peak 1202.4 | avg 4.0 / peak 33.7 | avg 0.0 (0.3 ms) | cmd 577.35 ms | mesa+MEMDC_GL_SKIP_DUP=1 |
+| 2026-11-29 00:08 `c101740` | phase6-kosmickrisp-retina (`20261102`) | `gl=mesa, SE_VULKAN_ICD=kosmickrisp, prefix-exp` | FAIL | - | - | - | - | - | - | `run-memdc-test.sh zink` OK, but Zink warns `Apple M4 Pro` lacks `fillModeNonSolid`/`wideLines`/`EXT_custom_border_color` and `Edge.exe` hits null-pointer page fault on startup |
+| 2026-11-29 00:11 `c101740` | final-default-retina | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **251.93** | 566.51 | avg 11.8 / peak 97 | avg 288.8 / peak 2380.3 | avg 8.1 / peak 67.3 | avg 0.0 (0.3 ms) | cmd 566.24 ms | d2d1_svg_cache+phase1-4_defaults |
+
+## Notes on Tested Upstream Alternatives (Phases 5–6)
+- **DXMT (`3Shain/dxmt` `v0.80`, released 2026-04-23):** Still the latest release and already confirmed to lack `IDXGISurface1` needed by `d2d1.dll` for `WICBitmapRenderTarget` / SVG rendering; `DXVK-macOS 1.10.3` remains required. Instead, `d2d1-build/patches/0003-d2d1-svg-raster-cache.patch` adds a process-wide 256-entry premultiplied BGRA SVG raster cache + reused `NSVGrasterizer` (`D2D1_SVG_CACHE=1`).
+- **KosmicKrisp (`Sikarugir-App/mesa-kosmickrisp` `20261102`, Vulkan 1.4.366):** Passed standalone `run-memdc-test.sh zink` offscreen/BitBlt tests, but `Edge.exe` crashed at startup with an unhandled null-pointer page fault while Zink warned of missing `fillModeNonSolid`, `wideLines`, and `EXT_custom_border_color`. `SE_VULKAN_ICD=moltenvk` stays the default (`SE_VULKAN_ICD=kosmickrisp` kept opt-in).

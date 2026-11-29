@@ -279,6 +279,10 @@ def t_ansicht(a):
     return bruecke.aufruf("ansicht", a)
 
 
+def t_bench(a):
+    return bruecke.aufruf("bench", a, timeout=300)
+
+
 def t_kamera(a):
     return bruecke.aufruf("kamera", a)
 
@@ -641,6 +645,10 @@ TOOLS = [
      {"pfad": {"type": "string"},
       "argumente": {"type": "array", "description": "optional: arguments for the last path segment (instead of parentheses)"},
       "setzen": {"description": "optional: value assigned to the last path segment (property)"}}, ["pfad"]),
+    ("bench", t_bench,
+     "In-process 3D viewport benchmark: rotates the camera N times and measures View.Update() latency (median/mean/p95/max ms).",
+     {"n": {"type": "integer", "description": "number of iterations (default 36)"},
+      "winkel": {"type": "number", "description": "rotation angle per step in degrees (default 10)"}}, []),
 ]
 TOOL_INDEX = {name: fn for name, fn, _, _, _ in TOOLS}
 

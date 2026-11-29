@@ -2,16 +2,21 @@
 """Generates opengl32.def for the wrapper: all exports of the real Mesa opengl32.dll, intercepted ones as our own
 functions, and all others as forwarders to mesaogl32.<name>.
 
-Usage: python3 -I gen-def.py <mesa-opengl32.dll> <output.def>
+Usage: python3 -I gen-def.py <mesa-opengl32.dll> <output.def> [<alt-opengl32.dll>]
 """
 import struct
 import sys
+
+# ICD driver callbacks and Win9x multiple-swap API never used by OpenGL applications;
+# omitted when intersecting with alternate backends like WineMetalGL.
+NICHT_WEITERLEITEN = {'DrvSwapBuffers', 'wglSwapMultipleBuffers'}
 
 ABGEFANGEN = {
     'wglChoosePixelFormat', 'wglDescribePixelFormat', 'wglGetPixelFormat', 'wglSetPixelFormat',
     'wglCreateContext', 'wglDeleteContext', 'wglMakeCurrent', 'wglGetCurrentDC', 'wglSwapBuffers',
     'wglGetProcAddress', 'wglShareLists', 'wglUseFontOutlinesA', 'wglUseFontOutlinesW', 'glCallList', 'glCallLists',
     'glFlush', 'glFinish', 'glDrawBuffer', 'glReadBuffer', 'glCopyPixels', 'glDrawPixels', 'glLogicOp', 'glEnable', 'glDisable', 'glBegin',
+    'glViewport', 'glScissor', 'glGetIntegerv', 'glGetFloatv', 'glReadPixels', 'glTexImage2D', 'glBindTexture',
     # diagnostics only (logging, behavior unchanged):
     'glGetString', 'wglCreateLayerContext', 'wglDescribeLayerPlane', 'wglSwapLayerBuffers',
     'wglRealizeLayerPalette', 'wglSetLayerPaletteEntries', 'wglGetLayerPaletteEntries',
@@ -45,9 +50,14 @@ def exporte(pfad):
 
 def main():
     namen = exporte(sys.argv[1])
+    if len(sys.argv) > 3 and sys.argv[3]:
+        erlaubt = set(exporte(sys.argv[3]))
+        namen = [n for n in namen if n in erlaubt or n in ABGEFANGEN]
+    else:
+        namen = [n for n in namen if not n.startswith('Drv') and n not in NICHT_WEITERLEITEN]
     fehlt = ABGEFANGEN - set(namen)
     if fehlt:
-        sys.exit(f'Mesa-opengl32 does not export: {sorted(fehlt)}')
+        sys.exit(f'opengl32 backend does not export: {sorted(fehlt)}')
     zeilen = ['LIBRARY opengl32.dll', 'EXPORTS']
     for name in namen:
         zeilen.append(f'    {name}' if name in ABGEFANGEN else f'    {name} = mesaogl32.{name}')

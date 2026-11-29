@@ -6,7 +6,13 @@
 set -euo pipefail
 
 HIER="$(cd "$(dirname "$0")" && pwd)"
-MESA="${1:-$HIER/../runtime/mesa-22.0.3-p}"
+if [ -n "${1:-}" ]; then
+  MESA="$1"
+elif [ -d "$HIER/../runtime/mesa-22.0.3-p" ]; then
+  MESA="$HIER/../runtime/mesa-22.0.3-p"
+else
+  MESA="$HIER/../runtime/mesa-22.0.3"
+fi
 AUS="$HIER/out"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
 NIEDRIG="$HOME/.claude/tools/niedrig.sh"
@@ -16,7 +22,11 @@ command -v "$CC" >/dev/null || { echo "$CC missing – first run: brew install m
 [ -f "$MESA/x64/opengl32.dll" ] || { echo "Mesa-opengl32 missing: $MESA/x64/opengl32.dll" >&2; exit 1; }
 
 mkdir -p "$AUS"
-python3 -I "$HIER/gen-def.py" "$MESA/x64/opengl32.dll" "$AUS/opengl32.def"
+ALT_GL=""
+for cand in "$HIER"/../runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
+  [ -f "$cand" ] && { ALT_GL="$cand"; break; }
+done
+python3 -I "$HIER/gen-def.py" "$MESA/x64/opengl32.dll" "$AUS/opengl32.def" "$ALT_GL"
 $NIEDRIG "$CC" -O2 -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type -Wno-missing-field-initializers -shared \
   -o "$AUS/opengl32.dll" "$HIER/memdc_gl.c" "$AUS/opengl32.def" -I"$HIER" \
   -lgdi32 -luser32 -static-libgcc

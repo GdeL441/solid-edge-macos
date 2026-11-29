@@ -124,8 +124,10 @@ cp "$WINEPREFIX/drive_c/windows/temp/msi-install.log" "$SE_LOGS/msi-install.log"
 rm -f "$LW_S"
 
 if [ -f "$SE_EXE" ]; then
-  step "OpenGL for the 3D viewport: Mesa-Zink (GPU)"
+  step "OpenGL for the 3D viewport: Mesa + WineMetalGL"
+  "$SE_ROOT/opengl-wrapper/build.sh" "$SE_ROOT/runtime/mesa-22.0.3" || true
   "$SE_ROOT/install-opengl.sh"
+  [ -x "$SE_ROOT/install-winemetalgl.sh" ] && "$SE_ROOT/install-winemetalgl.sh"
 
   step "Solid Edge: disable IE start window (otherwise covers 3D viewport), disable Ordered/Synchronous popup"
   # From JustNotesa/solid-edge-wine-fixes.
@@ -136,6 +138,9 @@ if [ -f "$SE_EXE" ]; then
 
   step "Drafting standard for new documents: $SE_STANDARD"
   "$SE_ROOT/set-standard.sh"
+  step "UI fonts (Selawik) and Retina DPI"
+  "$SE_ROOT/install-fonts.sh"
+  "$SE_ROOT/apply-config.sh"
   step "Done. Launch with: ./start.sh"
 else
   echo "Edge.exe not found – see $SE_LOGS/msi-install.log" >&2

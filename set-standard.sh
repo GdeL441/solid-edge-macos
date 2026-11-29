@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Switches Solid Edge's default templates to $SE_STANDARD (default from env.sh: "DIN Metric").
+# Switches Solid Edge's default templates to $SE_STANDARD (default from env.sh: "ISO Metric").
 # Solid Edge must be closed for this (values are stored in HKCU; Solid Edge overwrites them on exit).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"

@@ -3,29 +3,92 @@
 
 SE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Load config.conf while preserving any explicit caller-supplied environment overrides.
+_OVR_RUNTIME="${SE_RUNTIME-}"
+_OVR_PREFIX="${WINEPREFIX-}"
+_OVR_PERF_PROFILE="${SE_PERF_PROFILE-}"
+_OVR_RETINA_UI="${SE_RETINA_UI-}"
+_OVR_DPI="${SE_DPI-}"
+_OVR_RETINA_VP="${SE_RETINA_VIEWPORT-}"
+_OVR_FAST_FINISH="${SE_FAST_FINISH-}"
+_OVR_GL_BACKEND="${SE_GL_BACKEND-}"
+_OVR_VULKAN_ICD="${SE_VULKAN_ICD-}"
+[ -f "$SE_ROOT/config.conf" ] && source "$SE_ROOT/config.conf"
+[ -n "$_OVR_RUNTIME" ] && SE_RUNTIME="$_OVR_RUNTIME"
+[ -n "$_OVR_PREFIX" ] && WINEPREFIX="$_OVR_PREFIX"
+[ -n "$_OVR_PERF_PROFILE" ] && SE_PERF_PROFILE="$_OVR_PERF_PROFILE"
+[ -n "$_OVR_RETINA_UI" ] && SE_RETINA_UI="$_OVR_RETINA_UI"
+[ -n "$_OVR_DPI" ] && SE_DPI="$_OVR_DPI"
+[ -n "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT="$_OVR_RETINA_VP"
+[ -n "$_OVR_FAST_FINISH" ] && SE_FAST_FINISH="$_OVR_FAST_FINISH"
+[ -n "$_OVR_GL_BACKEND" ] && SE_GL_BACKEND="$_OVR_GL_BACKEND"
+[ -n "$_OVR_VULKAN_ICD" ] && SE_VULKAN_ICD="$_OVR_VULKAN_ICD"
+
+export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
+case "$SE_PERF_PROFILE" in
+  balanced)
+    [ -z "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT=0
+    ;;
+  fast)
+    [ -z "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT=0
+    [ -z "$_OVR_DPI" ] && SE_DPI=144
+    ;;
+esac
+unset _OVR_RUNTIME _OVR_PREFIX _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_GL_BACKEND _OVR_VULKAN_ICD
+
+export SE_RETINA_UI="${SE_RETINA_UI:-1}"
+export SE_DPI="${SE_DPI:-192}"
+export SE_RETINA_VIEWPORT="${SE_RETINA_VIEWPORT:-1}"
+export SE_FAST_FINISH="${SE_FAST_FINISH:-1}"
+export SE_GL_BACKEND="${SE_GL_BACKEND:-mesa}"
+export SE_VULKAN_ICD="${SE_VULKAN_ICD:-moltenvk}"
+if [ "$SE_VULKAN_ICD" = "kosmickrisp" ] && [ -f "$SE_ROOT/runtime/kosmickrisp-x86_64/kosmickrisp_mesa_icd.json" ]; then
+  export VK_DRIVER_FILES="$SE_ROOT/runtime/kosmickrisp-x86_64/kosmickrisp_mesa_icd.json"
+fi
+
 # Runtime: staging = WineHQ Staging 11.18 + DXVK-macOS + patched d2d1 (default, works)
 #          gptk    = Gcenx's Game Porting Toolkit Wine 7.7 with D3DMetal – however Direct2D requires D3D10,
 #                    which D3DMetal does not support, and DXVK does not work there (Wine without Vulkan) → for comparison only
-SE_RUNTIME="${SE_RUNTIME:-staging}"
+export SE_RUNTIME="${SE_RUNTIME:-staging}"
 case "$SE_RUNTIME" in
   gptk)
     WINE_BIN="$SE_ROOT/runtime/gptk/Game Porting Toolkit.app/Contents/Resources/wine/bin"
     export WINE="$WINE_BIN/wine64"
-    export WINEPREFIX="$SE_ROOT/prefix-gptk"
+    export WINEPREFIX="${WINEPREFIX:-$SE_ROOT/prefix-gptk}"
     ;;
   staging)
     WINE_BIN="$SE_ROOT/runtime/Wine Staging.app/Contents/Resources/wine/bin"
     export WINE="$WINE_BIN/wine"
-    export WINEPREFIX="$SE_ROOT/prefix"
+    export WINEPREFIX="${WINEPREFIX:-$SE_ROOT/prefix}"
+    ;;
+  msync)
+    WINE_BIN="$SE_ROOT/runtime/Wine Msync.app/Contents/Resources/wine/bin"
+    export WINE="$WINE_BIN/wine"
+    export WINEPREFIX="${WINEPREFIX:-$SE_ROOT/prefix-exp}"
     ;;
 esac
 
 export PATH="$WINE_BIN:$PATH"
 export WINESERVER="$WINE_BIN/wineserver"
 export WINEDEBUG="${WINEDEBUG:--all}"
-# Faster synchronization via Mach semaphores (macOS equivalent to esync/fsync).
-export WINEMSYNC=1
-export WINEESYNC=1
+# Enable Mach-semaphore sync (WINEMSYNC) only when the active Wine runtime's ntdll.so supports it.
+_MSYNC_STAMP="$WINEPREFIX/.se-msync-cap"
+_MSYNC_CACHED=""
+[ -f "$_MSYNC_STAMP" ] && read -r _MSYNC_CACHED < "$_MSYNC_STAMP" || true
+if [ "$_MSYNC_CACHED" = "$WINE_BIN:active" ]; then
+  export WINEMSYNC=1 SE_MSYNC_STATUS=active
+elif [ "$_MSYNC_CACHED" = "$WINE_BIN:unavailable" ]; then
+  unset WINEMSYNC WINEESYNC
+  export SE_MSYNC_STATUS=unavailable
+elif LC_ALL=C grep -a -q WINEMSYNC "$WINE_BIN/../lib/wine/x86_64-unix/ntdll.so" 2>/dev/null; then
+  export WINEMSYNC=1 SE_MSYNC_STATUS=active
+  [ -d "$WINEPREFIX" ] && printf '%s\n' "$WINE_BIN:active" > "$_MSYNC_STAMP" 2>/dev/null || true
+else
+  unset WINEMSYNC WINEESYNC
+  export SE_MSYNC_STATUS=unavailable
+  [ -d "$WINEPREFIX" ] && printf '%s\n' "$WINE_BIN:unavailable" > "$_MSYNC_STAMP" 2>/dev/null || true
+fi
+unset _MSYNC_STAMP _MSYNC_CACHED
 
 # OpenGL for the 3D viewport (Mesa next to Edge.exe, see install-opengl.sh):
 #   zink = GPU via Vulkan/MoltenVK/Metal (default), llvmpipe = CPU renderer (fallback for graphics glitches)
@@ -37,8 +100,28 @@ export MEMDC_GL_HUD_VIEW="${MEMDC_GL_HUD_VIEW:-fix}"
 # The wrapper turns this into S_OK for jengine.dll, otherwise Solid Edge stays stuck in sketch mode (docs/skizze-schliessen.md).
 export MEMDC_GL_OLEMENU="${MEMDC_GL_OLEMENU:-fix}"
 
-# Drafting/drawing standard for new documents (folder name under Template\, e.g. "ISO Metric", "ANSI Inch").
-SE_STANDARD="${SE_STANDARD:-DIN Metric}"
+# Performance & font sharpness (Tier 2 + Tier 3 WineMetalGL flags):
+export MEMDC_GL_FAST_FINISH="${MEMDC_GL_FAST_FINISH:-$SE_FAST_FINISH}"
+export MEMDC_GL_RETINA_UI="${MEMDC_GL_RETINA_UI:-$SE_RETINA_UI}"
+export MEMDC_GL_RETINA_VIEWPORT="${MEMDC_GL_RETINA_VIEWPORT:-$SE_RETINA_VIEWPORT}"
+export WINEMETALGL_EMULATE_MODES="${WINEMETALGL_EMULATE_MODES:-0}"
+export WINEMETALGL_EXTENSIONS_LENGTH="${WINEMETALGL_EXTENSIONS_LENGTH:-0}"
+export MVK_CONFIG_LOG_LEVEL="${MVK_CONFIG_LOG_LEVEL:-1}"
+export MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS="${MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS:-0}"
+export MVK_CONFIG_ALLOW_METAL_FENCES="${MVK_CONFIG_ALLOW_METAL_FENCES:-1}"
+export MVK_CONFIG_ALLOW_METAL_EVENTS="${MVK_CONFIG_ALLOW_METAL_EVENTS:-1}"
+export MVK_CONFIG_FAST_MATH_ENABLED="${MVK_CONFIG_FAST_MATH_ENABLED:-1}"
+export MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION="${MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION:-1}"
+export MVK_CONFIG_PREALLOCATE_DESCRIPTORS="${MVK_CONFIG_PREALLOCATE_DESCRIPTORS:-1}"
+export DXVK_ASYNC="${DXVK_ASYNC:-1}"
+export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-none}"
+export DXVK_LOG_PATH="${DXVK_LOG_PATH:-none}"
+export DXVK_CONFIG_FILE="${DXVK_CONFIG_FILE:-$SE_ROOT/dxvk.conf}"
+export ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-lazy}"
+export FREETYPE_PROPERTIES="${FREETYPE_PROPERTIES:-truetype:interpreter-version=40}"
+
+# Drafting/drawing standard for new documents (folder name under Template\, e.g. "ISO Metric", "DIN Metric", "ANSI Inch").
+SE_STANDARD="${SE_STANDARD:-ISO Metric}"
 
 SE_INSTALLER="$SE_ROOT/installer/Solid Edge"
 SE_EXE="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Program/Edge.exe"

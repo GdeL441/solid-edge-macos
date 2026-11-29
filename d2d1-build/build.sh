@@ -5,6 +5,7 @@
 #   0002  one shared D3D device per thread instead of per factory, compile shaders only once,
 #         release order in WIC render target (replaces patches/patch-d2d1.py), statistics (+d2dstat)
 #         → docs/threads-und-haenger.md
+#   0003  256-entry LRU rasterization cache + persistent NSVGrasterizer for SVG icons (D2D1_SVG_CACHE=0 disables)
 #
 #   ./build.sh             builds out/d2d1.dll
 #   ./build.sh --install   builds and copies to prefix/…/system32/d2d1.dll (close Solid Edge first)
@@ -59,7 +60,8 @@ if [ ! -f "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch" ]; then
     "https://raw.githubusercontent.com/JustNotesa/solid-edge-wine-fixes/HEAD/patches/0001-d2d1-implement-svg-documents-with-nanosvg.patch"
 fi
 ( cd "$W" && patch -p1 -s < "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch" \
-          && patch -p1 -s < "$HIER/patches/0002-d2d1-geteiltes-d3d-geraet.patch" )
+          && patch -p1 -s < "$HIER/patches/0002-d2d1-geteiltes-d3d-geraet.patch" \
+          && patch -p1 -s < "$HIER/patches/0003-d2d1-svg-raster-cache.patch" )
 cp "$NANOSVG/nanosvg.h" "$NANOSVG/nanosvgrast.h" "$W/dlls/d2d1/"
 
 # 3. Headers from IDL files (some IDL fragments cannot be compiled standalone – harmless)

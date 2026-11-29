@@ -40,6 +40,10 @@ cp "$SE_ROOT/app/launcher.sh" "$APP/Contents/MacOS/SolidEdge2026"
 chmod +x "$APP/Contents/MacOS/SolidEdge2026"
 cp "$SE_ROOT/app/Info.plist" "$APP/Contents/Info.plist"
 cp "$SE_ROOT/app/warten.js" "$APP/Contents/Resources/warten.js"   # Progress window on startup
+cp "$SE_ROOT/config.conf" "$APP/Contents/Resources/config.conf.default"
+cp "$SE_ROOT/dxvk.conf" "$APP/Contents/Resources/dxvk.conf"
+cp "$SE_ROOT/apply-config.sh" "$APP/Contents/Resources/apply-config.sh"
+chmod +x "$APP/Contents/Resources/apply-config.sh"
 # "Solid Edge deinstallieren.app" – placed next to the app by the launcher in "installed" mode.
 D="$APP/Contents/Resources/Solid Edge deinstallieren.app"
 mkdir -p "$D/Contents/MacOS" "$D/Contents/Resources"
