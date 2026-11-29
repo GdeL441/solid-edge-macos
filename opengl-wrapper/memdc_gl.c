@@ -91,6 +91,15 @@ static volatile LONG perf_wmgl_front_swap;
 static volatile LONG perf_dup_skipped;
 static volatile LONG perf_flush;
 static volatile LONG perf_finish;
+static volatile LONG perf_readpix_calls;
+static volatile LONGLONG perf_readpix_qpc;
+static volatile LONG perf_reg_save_calls;
+static volatile LONG perf_reg_restore_calls;
+static volatile LONGLONG perf_reg_qpc;
+static volatile LONG perf_blit_calls;
+static volatile LONGLONG perf_blit_qpc;
+static volatile LONGLONG perf_wmgl_fswap_qpc;
+static volatile LONGLONG perf_finish_qpc;
 
 static void perf_tick(void);
 
@@ -199,7 +208,11 @@ static BOOL wmgl_coalesce;
 static BOOL skip_dup;
 static BOOL wmgl_vsync;
 static BOOL wmgl_backstage = TRUE;
+static BOOL fast_bgr = TRUE;
 static BOOL vp_scale_half;
+static CRITICAL_SECTION bgr_lock;
+static BYTE *bgr_scratch;
+static size_t bgr_scratch_cap;
 static BOOL is_wmgl;
 static HINSTANCE self_inst;
 static int (WINAPI *r_SwapIntervalEXT)(int);
@@ -266,6 +279,108 @@ static struct wmgl_view wmgl_views[MAX_WMGL_VIEWS];
 static HWINEVENTHOOK wmgl_win_hook;
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
+
+#define MAX_REMOTE_CHILDREN 16
+struct remote_child
+{
+    HWND hwnd;
+    BOOL forced_hidden;
+};
+static struct remote_child remote_children[MAX_REMOTE_CHILDREN];
+static DWORD last_remote_scan_tick;
+
+static BOOL CALLBACK enum_remote_child_cb(HWND child, LPARAM lp)
+{
+    wchar_t cls[32] = { 0 };
+    DWORD cpid = 0;
+    int i, free_slot = -1;
+    GetWindowThreadProcessId(child, &cpid);
+    if (!cpid || cpid == (DWORD)lp) return TRUE;
+    if (!GetClassNameW(child, cls, 31) || wcsncmp(cls, L"Chrome_", 7) != 0) return TRUE;
+    for (i = 0; i < MAX_REMOTE_CHILDREN; i++)
+    {
+        if (remote_children[i].hwnd == child) return TRUE;
+        if (free_slot < 0 && (!remote_children[i].hwnd || !IsWindow(remote_children[i].hwnd)))
+            free_slot = i;
+    }
+    if (free_slot >= 0)
+    {
+        remote_children[free_slot].hwnd = child;
+        remote_children[free_slot].forced_hidden = FALSE;
+    }
+    return TRUE;
+}
+
+static void wmgl_sync_remote_children(HWND any_hwnd, BOOL force_scan)
+{
+    HWND root = any_hwnd ? GetAncestor(any_hwnd, GA_ROOT) : NULL;
+    DWORD now = GetTickCount();
+    int i;
+
+    if (!wmgl_backstage || prozess_endet()) return;
+    if (!root)
+    {
+        for (i = 0; i < MAX_WMGL_VIEWS; i++)
+        {
+            if (wmgl_views[i].gl_hwnd && IsWindow(wmgl_views[i].gl_hwnd))
+            {
+                root = GetAncestor(wmgl_views[i].gl_hwnd, GA_ROOT);
+                if (root) break;
+            }
+        }
+    }
+    if (root && (force_scan || (now - last_remote_scan_tick) >= 250))
+    {
+        last_remote_scan_tick = now;
+        EnumChildWindows(root, enum_remote_child_cb, (LPARAM)GetCurrentProcessId());
+    }
+    for (i = 0; i < MAX_REMOTE_CHILDREN; i++)
+    {
+        struct remote_child *rc = &remote_children[i];
+        HWND par;
+        BOOL par_vis, child_vis;
+        if (!rc->hwnd) continue;
+        if (!IsWindow(rc->hwnd))
+        {
+            rc->hwnd = NULL;
+            rc->forced_hidden = FALSE;
+            continue;
+        }
+        par = GetAncestor(rc->hwnd, GA_PARENT);
+        par_vis = par && IsWindowVisible(par);
+        child_vis = (GetWindowLongPtrW(rc->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+        if (!par_vis && child_vis)
+        {
+            rc->forced_hidden = TRUE;
+            ShowWindowAsync(rc->hwnd, SW_HIDE);
+            SetWindowPos(rc->hwnd, NULL, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS);
+            TRACE("wmgl remote child %p hidden (parent %p invisible)\n", rc->hwnd, par);
+        }
+        else if (par_vis && rc->forced_hidden)
+        {
+            rc->forced_hidden = FALSE;
+            ShowWindowAsync(rc->hwnd, SW_SHOWNA);
+            SetWindowPos(rc->hwnd, NULL, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+            TRACE("wmgl remote child %p restored (parent %p visible)\n", rc->hwnd, par);
+        }
+    }
+}
+
+static UINT_PTR wmgl_remote_poll_timer_id;
+
+static void CALLBACK wmgl_remote_poll_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
+{
+    (void)hwnd; (void)msg; (void)time;
+    if (!wmgl_backstage || prozess_endet())
+    {
+        KillTimer(NULL, id);
+        if (wmgl_remote_poll_timer_id == id) wmgl_remote_poll_timer_id = 0;
+        return;
+    }
+    wmgl_sync_remote_children(NULL, TRUE);
+}
 
 static void wmgl_force_placement_sync(struct wmgl_view *v)
 {
@@ -377,6 +492,7 @@ static void CALLBACK wmgl_deferred_sync_timer(HWND hwnd, UINT msg, UINT_PTR id, 
         if (wmgl_views[i].gl_hwnd && wmgl_views[i].tid == cur_tid)
             wmgl_update_view_covers(&wmgl_views[i], NULL);
     }
+    wmgl_sync_remote_children(NULL, FALSE);
 }
 
 static void wmgl_update_view_covers(struct wmgl_view *v, HWND hiding_hwnd)
@@ -514,6 +630,12 @@ static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND h
         if (wmgl_views[i].tid == cur_tid)
             wmgl_update_view_covers(&wmgl_views[i], hiding);
     }
+    if (wmgl_backstage)
+    {
+        wmgl_sync_remote_children(hwnd, event == EVENT_OBJECT_CREATE);
+        if (event == EVENT_OBJECT_HIDE && !wmgl_deferred_timer_id)
+            wmgl_deferred_timer_id = SetTimer(NULL, 0, 16, wmgl_deferred_sync_timer);
+    }
 }
 
 static void wmgl_register_view(HWND gl_hwnd, HDC hdc, HGLRC rc)
@@ -566,7 +688,11 @@ static void wmgl_register_view(HWND gl_hwnd, HDC hdc, HGLRC rc)
     LeaveCriticalSection(&lock);
 
     if (free_slot >= 0 && tid == GetCurrentThreadId())
+    {
         wmgl_update_view_covers(&wmgl_views[free_slot], NULL);
+        if (!wmgl_remote_poll_timer_id)
+            wmgl_remote_poll_timer_id = SetTimer(NULL, 0, 250, wmgl_remote_poll_timer);
+    }
 }
 static DWORD tls_glstate = TLS_OUT_OF_INDEXES;
 static int  (WINAPI *orig_StretchDIBits)(HDC, int, int, int, int, int, int, int, int, const VOID *, const BITMAPINFO *, UINT, DWORD);
@@ -1224,7 +1350,17 @@ static void APIENTRY my_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint s
             if (orig_sh == orig_dh) dy1 = dy0 + (sy1 - sy0);
         }
     }
-    r_BlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+    if (perf)
+    {
+        LARGE_INTEGER t0, t1;
+        QueryPerformanceCounter(&t0);
+        r_BlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+        QueryPerformanceCounter(&t1);
+        InterlockedIncrement(&perf_blit_calls);
+        InterlockedExchangeAdd64(&perf_blit_qpc, t1.QuadPart - t0.QuadPart);
+    }
+    else
+        r_BlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
     if (debug || is_wmgl)
     {
         GLint dfb = 0;
@@ -1353,9 +1489,84 @@ void APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalformat, GLs
     r_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 }
 
+static BOOL readpixels_bgr_fast(GLint x, GLint y, GLsizei w, GLsizei h, void *pixels)
+{
+    GLint pack_buf = 0, align = 4, row_len = 0, skip_rows = 0, skip_px = 0;
+    size_t need, row_px, dst_stride;
+    BYTE *dst_base;
+    int dy;
+
+    if (!fast_bgr || !is_wmgl || !pixels || w <= 0 || h <= 0) return FALSE;
+    r_glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING_, &pack_buf);
+    if (pack_buf) return FALSE;
+
+    need = (size_t)w * (size_t)h * 4;
+    EnterCriticalSection(&bgr_lock);
+    if (need > bgr_scratch_cap)
+    {
+        BYTE *nb = realloc(bgr_scratch, need);
+        if (!nb) { LeaveCriticalSection(&bgr_lock); return FALSE; }
+        bgr_scratch = nb;
+        bgr_scratch_cap = need;
+    }
+
+    r_glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+    r_glGetIntegerv(GL_PACK_ROW_LENGTH_, &row_len);
+    r_glGetIntegerv(GL_PACK_SKIP_ROWS_, &skip_rows);
+    r_glGetIntegerv(GL_PACK_SKIP_PIXELS_, &skip_px);
+    r_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    r_glPixelStorei(GL_PACK_ROW_LENGTH_, 0);
+    r_glPixelStorei(GL_PACK_SKIP_ROWS_, 0);
+    r_glPixelStorei(GL_PACK_SKIP_PIXELS_, 0);
+    r_glReadPixels(x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE, bgr_scratch);
+    r_glPixelStorei(GL_PACK_ALIGNMENT, align);
+    r_glPixelStorei(GL_PACK_ROW_LENGTH_, row_len);
+    r_glPixelStorei(GL_PACK_SKIP_ROWS_, skip_rows);
+    r_glPixelStorei(GL_PACK_SKIP_PIXELS_, skip_px);
+
+    row_px = (row_len > 0) ? (size_t)row_len : (size_t)w;
+    dst_stride = row_px * 3;
+    if (align > 1) dst_stride = (dst_stride + (size_t)align - 1) & ~((size_t)align - 1);
+    dst_base = (BYTE *)pixels + (size_t)skip_rows * dst_stride + (size_t)skip_px * 3;
+
+    for (dy = 0; dy < h; dy++)
+    {
+        const BYTE *s = bgr_scratch + (size_t)dy * (size_t)w * 4;
+        BYTE *d = dst_base + (size_t)dy * dst_stride;
+        int n4 = w >> 2, rem = w & 3;
+        while (n4--)
+        {
+            uint32_t p0, p1, p2, p3, w0, w1, w2;
+            memcpy(&p0, s, 4);
+            memcpy(&p1, s + 4, 4);
+            memcpy(&p2, s + 8, 4);
+            memcpy(&p3, s + 12, 4);
+            w0 = (p0 & 0x00FFFFFFu) | (p1 << 24);
+            w1 = ((p1 >> 8) & 0x0000FFFFu) | ((p2 & 0x0000FFFFu) << 16);
+            w2 = ((p2 >> 16) & 0x000000FFu) | ((p3 & 0x00FFFFFFu) << 8);
+            memcpy(d, &w0, 4);
+            memcpy(d + 4, &w1, 4);
+            memcpy(d + 8, &w2, 4);
+            s += 16;
+            d += 12;
+        }
+        while (rem--)
+        {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            s += 4;
+            d += 3;
+        }
+    }
+    LeaveCriticalSection(&bgr_lock);
+    return TRUE;
+}
+
 void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *pixels)
 {
     struct gl_scale_state *st;
+    BOOL use_fast_bgr = (format == GL_BGR && type == GL_UNSIGNED_BYTE);
     if (is_scaled_ctx() && (st = cur_glstate()) && fbo_is_scaled(st->read_fbo) && w > 0 && h > 0)
     {
         GLint pack_buf = 0;
@@ -1418,7 +1629,36 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format
         r_glReadPixels(x >> 1, y >> 1, (w + 1) >> 1, (h + 1) >> 1, format, type, pixels);
         return;
     }
-    r_glReadPixels(x, y, w, h, format, type, pixels);
+    if (perf)
+    {
+        static int rp_logged;
+        LARGE_INTEGER t0, t1;
+        double ms;
+        QueryPerformanceCounter(&t0);
+        if (!use_fast_bgr || !readpixels_bgr_fast(x, y, w, h, pixels))
+            r_glReadPixels(x, y, w, h, format, type, pixels);
+        QueryPerformanceCounter(&t1);
+        InterlockedIncrement(&perf_readpix_calls);
+        InterlockedExchangeAdd64(&perf_readpix_qpc, t1.QuadPart - t0.QuadPart);
+        ms = perf_qpc_freq.QuadPart > 0 ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)perf_qpc_freq.QuadPart : 0.0;
+        if (ms > 5.0 && rp_logged < 20)
+        {
+            GLint rfb = -1, rb = -1, pbo = -1, align = -1;
+            rp_logged++;
+            r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &rfb);
+            r_glGetIntegerv(GL_READ_BUFFER, &rb);
+            r_glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING_, &pbo);
+            r_glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+            fprintf(stderr, "memdc_gl readpix: (%d,%d %dx%d) fmt=%#x type=%#x rfb=%d rb=%#x pbo=%d align=%d -> %.2f ms\n",
+                    x, y, w, h, format, type, rfb, rb, pbo, align, ms);
+            fflush(stderr);
+        }
+    }
+    else
+    {
+        if (!use_fast_bgr || !readpixels_bgr_fast(x, y, w, h, pixels))
+            r_glReadPixels(x, y, w, h, format, type, pixels);
+    }
 }
 
 static const char *puffer_name(GLenum b);
@@ -2098,8 +2338,8 @@ static void perf_tick(void)
 {
     static DWORD last_tick;
     DWORD now;
-    LONG sc, sw, sm, wfs, ds, fl, fi;
-    LONGLONG spx, sqpc, cbqpc;
+    LONG sc, sw, sm, wfs, ds, fl, fi, rpc, rsc, rrc, blc;
+    LONGLONG spx, sqpc, cbqpc, rpqpc, rgqpc, blqpc, fsqpc, fiqpc;
     LONG cbc[CB_COUNT];
     int i, any = 0;
 
@@ -2119,6 +2359,15 @@ static void perf_tick(void)
     ds = InterlockedExchange(&perf_dup_skipped, 0);
     fl = InterlockedExchange(&perf_flush, 0);
     fi = InterlockedExchange(&perf_finish, 0);
+    rpc = InterlockedExchange(&perf_readpix_calls, 0);
+    rpqpc = InterlockedExchange64(&perf_readpix_qpc, 0);
+    rsc = InterlockedExchange(&perf_reg_save_calls, 0);
+    rrc = InterlockedExchange(&perf_reg_restore_calls, 0);
+    rgqpc = InterlockedExchange64(&perf_reg_qpc, 0);
+    blc = InterlockedExchange(&perf_blit_calls, 0);
+    blqpc = InterlockedExchange64(&perf_blit_qpc, 0);
+    fsqpc = InterlockedExchange64(&perf_wmgl_fswap_qpc, 0);
+    fiqpc = InterlockedExchange64(&perf_finish_qpc, 0);
     for (i = 0; i < CB_COUNT; i++)
     {
         cbc[i] = InterlockedExchange(&perf_cb_calls[i], 0);
@@ -2126,7 +2375,7 @@ static void perf_tick(void)
     }
     LeaveCriticalSection(&lock);
 
-    if (sc || spx || sw || sm || wfs || ds || fl || fi || any)
+    if (sc || spx || sw || sm || wfs || ds || fl || fi || rpc || rsc || rrc || blc || any)
     {
         double freq = perf_qpc_freq.QuadPart > 0 ? (double)perf_qpc_freq.QuadPart : 1000.0;
         double stretch_ms = (double)sqpc * 1000.0 / freq;
@@ -2139,11 +2388,47 @@ static void perf_tick(void)
                 (unsigned long)now, sc, mb, stretch_ms, ds,
                 cbc[CB_FLUSH], cbc[CB_FINISH], cbc[CB_SWAP], cbc[CB_MAKECURRENT], cbc[CB_DELETE], cb_ms,
                 sw, sm, wfs, fl, fi);
+        if (rpc || rsc || rrc || blc || wfs || fi)
+        {
+            fprintf(stderr,
+                    "memdc_gl perf2: [%lu] readpix=%ld (%.2f ms) reg=%ld/%ld (%.2f ms) "
+                    "blit=%ld (%.2f ms) fswap=%ld (%.2f ms) finish=%ld (%.2f ms)\n",
+                    (unsigned long)now, rpc, (double)rpqpc * 1000.0 / freq,
+                    rsc, rrc, (double)rgqpc * 1000.0 / freq,
+                    blc, (double)blqpc * 1000.0 / freq,
+                    wfs, (double)fsqpc * 1000.0 / freq,
+                    fi, (double)fiqpc * 1000.0 / freq);
+        }
         fflush(stderr);
     }
 }
 
 static LARGE_INTEGER last_wmgl_swap;
+static UINT_PTR wmgl_front_timer_id;
+static HDC wmgl_pending_dc;
+
+static void CALLBACK wmgl_front_flush_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
+{
+    (void)hwnd; (void)msg; (void)time;
+    KillTimer(NULL, id);
+    if (wmgl_front_timer_id == id) wmgl_front_timer_id = 0;
+    if (!prozess_endet() && front_schmutzig && wmgl_pending_dc && WindowFromDC(wmgl_pending_dc))
+    {
+        LARGE_INTEGER t0, t1;
+        front_schmutzig = FALSE;
+        QueryPerformanceCounter(&last_wmgl_swap);
+        if (perf)
+        {
+            InterlockedIncrement(&perf_wmgl_front_swap);
+            QueryPerformanceCounter(&t0);
+            r_SwapBuffers(wmgl_pending_dc);
+            QueryPerformanceCounter(&t1);
+            InterlockedExchangeAdd64(&perf_wmgl_fswap_qpc, t1.QuadPart - t0.QuadPart);
+        }
+        else
+            r_SwapBuffers(wmgl_pending_dc);
+    }
+}
 
 BOOL WINAPI wglSwapBuffers(HDC hdc)
 {
@@ -2166,7 +2451,11 @@ BOOL WINAPI wglSwapBuffers(HDC hdc)
         if ((md = current_md()) && md->hdc == hdc) { r_glFinish(); copy_back(md, CB_SWAP); }
         return TRUE;
     }
-    if (is_wmgl && wmgl_coalesce) QueryPerformanceCounter(&last_wmgl_swap);
+    if (is_wmgl)
+    {
+        front_schmutzig = FALSE;
+        QueryPerformanceCounter(&last_wmgl_swap);
+    }
     return r_SwapBuffers(hdc);
 }
 
@@ -2182,28 +2471,47 @@ static void wmgl_present_or_flush(BOOL want_finish)
                 LARGE_INTEGER now;
                 QueryPerformanceCounter(&now);
                 if (last_wmgl_swap.QuadPart &&
-                    (now.QuadPart - last_wmgl_swap.QuadPart) * 1000 < 4 * perf_qpc_freq.QuadPart)
+                    (now.QuadPart - last_wmgl_swap.QuadPart) * 1000 < 8 * perf_qpc_freq.QuadPart)
                 {
-                    r_glFlush();
+                    wmgl_pending_dc = dc;
+                    if (!wmgl_front_timer_id)
+                        wmgl_front_timer_id = SetTimer(NULL, 0, 8, wmgl_front_flush_timer);
                     return;
                 }
                 last_wmgl_swap = now;
             }
             front_schmutzig = FALSE;
+            if (wmgl_front_timer_id)
+            {
+                KillTimer(NULL, wmgl_front_timer_id);
+                wmgl_front_timer_id = 0;
+            }
             if (dc)
             {
-                if (perf) InterlockedIncrement(&perf_wmgl_front_swap);
-                r_SwapBuffers(dc);
+                if (perf)
+                {
+                    LARGE_INTEGER t0, t1;
+                    InterlockedIncrement(&perf_wmgl_front_swap);
+                    QueryPerformanceCounter(&t0);
+                    r_SwapBuffers(dc);
+                    QueryPerformanceCounter(&t1);
+                    InterlockedExchangeAdd64(&perf_wmgl_fswap_qpc, t1.QuadPart - t0.QuadPart);
+                }
+                else
+                    r_SwapBuffers(dc);
             }
             else r_glFlush();
             if (want_finish && !fast_finish) r_glFinish();
             return;
         }
         /* Avoid redundant drawsToFrontBuffer() swaps in WineMetalGL when FRONT was not dirtied. */
-        r_glDrawBuffer(0x0405);
-        if (want_finish && !fast_finish) r_glFinish();
-        else r_glFlush();
-        r_glDrawBuffer(zeichenpuffer_aktuell);
+        if (fast_finish) return;
+        if (want_finish)
+        {
+            r_glDrawBuffer(0x0405);
+            r_glFinish();
+            r_glDrawBuffer(zeichenpuffer_aktuell);
+        }
         return;
     }
     front_schmutzig = FALSE;
@@ -2242,8 +2550,9 @@ void APIENTRY glFlush(void)
 void APIENTRY glFinish(void)
 {
     struct memdc *md;
+    LARGE_INTEGER t0, t1;
     if (beim_prozessende("glFinish")) return;
-    if (perf) { InterlockedIncrement(&perf_finish); perf_tick(); }
+    if (perf) { InterlockedIncrement(&perf_finish); perf_tick(); QueryPerformanceCounter(&t0); }
     if (debug)
     {
         static unsigned n;
@@ -2258,20 +2567,26 @@ void APIENTRY glFinish(void)
     else
         md = current_md();
     if (skip_back_finish && !md && !zeichnet_in_front())
-        return;
+        goto done_perf;
     if (!md && is_wmgl)
     {
         wmgl_present_or_flush(TRUE);
-        return;
+        goto done_perf;
     }
     front_schmutzig = FALSE;
     if (fast_finish && !md)
     {
         r_glFlush();
-        return;
+        goto done_perf;
     }
     r_glFinish();
     if (md) copy_back(md, CB_FINISH);
+done_perf:
+    if (perf)
+    {
+        QueryPerformanceCounter(&t1);
+        InterlockedExchangeAdd64(&perf_finish_qpc, t1.QuadPart - t0.QuadPart);
+    }
 }
 
 /* Optional: spoof vendor strings. Solid Edge (Visual.dll) classifies the driver by the prefix of
@@ -2670,6 +2985,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *fbuf = getenv("MEMDC_GL_FRONT_FLUSH");
         const char *vs = getenv("MEMDC_GL_VSYNC");
         const char *wb = getenv("MEMDC_GL_WMGL_BACKSTAGE");
+        const char *fbgr = getenv("MEMDC_GL_FAST_BGR");
         const char *ru = getenv("MEMDC_GL_RETINA_UI");
         const char *rv = getenv("MEMDC_GL_RETINA_VIEWPORT");
         self_inst = inst;
@@ -2677,14 +2993,16 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         perf = pf && *pf && *pf != '0';
         fast_finish = !(ff && *ff == '0');
         skip_back_finish = sbf && *sbf && *sbf != '0';
-        wmgl_coalesce = wc && *wc && *wc != '0';
+        wmgl_coalesce = !(wc && *wc == '0');
         skip_dup = sd && *sd && *sd != '0';
-        if (perf || wmgl_coalesce) QueryPerformanceFrequency(&perf_qpc_freq);
+        QueryPerformanceFrequency(&perf_qpc_freq);
         front_flush = fbuf && *fbuf && *fbuf != '0';
         wmgl_vsync = vs && *vs == '1';
         wmgl_backstage = !(wb && *wb == '0');
+        fast_bgr = !(fbgr && *fbgr == '0');
         vp_scale_half = (ru && *ru == '1') && !(rv && *rv == '1');
         InitializeCriticalSection(&lock);
+        InitializeCriticalSection(&bgr_lock);
         tls_cur = TlsAlloc();
         tls_glstate = TlsAlloc();
         DisableThreadLibraryCalls(inst);

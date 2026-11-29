@@ -204,8 +204,10 @@ static BOOL region_blit(struct region *r, BOOL speichern, int sx, int sy, int w,
     GLbitfield maske = 0;
     GLenum puffer, fehler;
     int bw, bh;
+    LARGE_INTEGER perf_t0, perf_t1;
 
     if (w <= 0 || h <= 0) return TRUE;
+    if (perf) QueryPerformanceCounter(&perf_t0);
     zeichenbereich(&bw, &bh);
     if (bw < sx + w) bw = sx + w;
     if (bh < sy + h) bh = sy + h;
@@ -274,6 +276,12 @@ static BOOL region_blit(struct region *r, BOOL speichern, int sx, int sy, int w,
         TRACE("Region %s #%u: (%d,%d %dx%d) -> (%d,%d), bits %#x, buffer %#x, GL error %#x\n",
               speichern ? "save" : "restore", speichern ? br_saves : br_restores,
               sx, sy, w, h, dx, dy, r->bits, puffer, fehler);
+    if (perf)
+    {
+        QueryPerformanceCounter(&perf_t1);
+        InterlockedIncrement(speichern ? &perf_reg_save_calls : &perf_reg_restore_calls);
+        InterlockedExchangeAdd64(&perf_reg_qpc, perf_t1.QuadPart - perf_t0.QuadPart);
+    }
     return fehler == GL_NO_ERROR;
 }
 
