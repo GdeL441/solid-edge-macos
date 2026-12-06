@@ -20,7 +20,8 @@ GL_BACKEND="${SE_GL_BACKEND:-mesa}"
 D3D_BACKEND="${SE_D3D_BACKEND:-dxvk}"
 PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
 
-STATE="retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;gl=${GL_BACKEND};ui=snappy-v1;profile=${PERF_PROFILE};tier1=default"
+STATE="retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;gl=${GL_BACKEND};ui=snappy-v9;pdf=v3;profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric}"
+[ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 [ "$D3D_BACKEND" != "dxvk" ] && STATE="${STATE};d3d=${D3D_BACKEND}"
 STAMP="$WINEPREFIX/.se-config-state"
 FONTS_DIR="$WINEPREFIX/drive_c/windows/Fonts"
@@ -145,13 +146,36 @@ case "$WINE:$D3D_BACKEND" in
     ;;
 esac
 
+# Keep custom SVG-cached d2d1.dll in sync if built locally.
+if [ -f "$SE_ROOT/d2d1-build/out/d2d1.dll" ]; then
+  cmp -s "$SE_ROOT/d2d1-build/out/d2d1.dll" "$WINEPREFIX/drive_c/windows/system32/d2d1.dll" || \
+    cp -f "$SE_ROOT/d2d1-build/out/d2d1.dll" "$WINEPREFIX/drive_c/windows/system32/d2d1.dll"
+fi
+
+# Ensure Solid Edge PS Printer PPD files exist in Wine's spool driver directories for PDF export.
+SPOOL_BASE="$WINEPREFIX/drive_c/windows/system32/spool/drivers"
+for ppd_name in seps2pdf.ppd ugssepdf.ppd; do
+  PPD_SRC=""
+  for cand in \
+    "$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/PrinterDrivers/$ppd_name" \
+    "$SPOOL_BASE/w32x86/$ppd_name"; do
+    [ -f "$cand" ] && { PPD_SRC="$cand"; break; }
+  done
+  if [ -n "$PPD_SRC" ]; then
+    for dst_dir in "$SPOOL_BASE/x64/3" "$SPOOL_BASE/w32x86/3" "$SPOOL_BASE/win40/0"; do
+      mkdir -p "$dst_dir"
+      cmp -s "$PPD_SRC" "$dst_dir/$ppd_name" || cp -f "$PPD_SRC" "$dst_dir/$ppd_name"
+    done
+  fi
+done
+
 REG_TMP="$(mktemp /tmp/se-config.XXXXXX)"
 trap 'rm -f "$REG_TMP"' EXIT
 
 PY=(python3)
 [ -d /Library/Apple/usr/libexec/oah ] && PY=(arch -arm64 python3)
 
-"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$GL_BACKEND" "$PERF_PROFILE" "$D3D_BACKEND" <<'PY'
+"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$GL_BACKEND" "$PERF_PROFILE" "$D3D_BACKEND" "$WINEPREFIX" "${SE_STANDARD:-ISO Metric}" <<'PY'
 import glob, os, struct, sys
 
 dpi = int(sys.argv[1])
@@ -162,6 +186,8 @@ revert_tier1 = sys.argv[5] == "1"
 gl_backend = sys.argv[6]
 perf_profile = sys.argv[7]
 d3d_backend = sys.argv[8]
+wineprefix = sys.argv[9]
+std = sys.argv[10]
 
 def read_ttf_full_name(path):
     data = open(path, "rb").read()
@@ -226,8 +252,31 @@ with open(out_reg, "w", encoding="utf-8") as f:
     f.write("[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]\r\n")
     f.write(f'"LogPixels"=dword:{dpi:08x}\r\n\r\n')
 
+    scale = dpi / 96.0
+    scale_wv2 = f"{scale:g}" if mac_retina == "y" else "1"
+
     f.write("[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers]\r\n")
-    f.write('"C:\\\\Program Files\\\\Siemens\\\\Solid Edge 2026\\\\Program\\\\Edge.exe"="~ HIGHDPIAWARE"\r\n\r\n')
+    f.write('"C:\\\\Program Files\\\\Siemens\\\\Solid Edge 2026\\\\Program\\\\Edge.exe"="~ HIGHDPIAWARE"\r\n')
+    wv2_bins = sorted(
+        glob.glob(os.path.join(wineprefix, "drive_c", "Program Files (x86)", "Microsoft", "EdgeWebView", "Application", "*", "msedgewebview2.exe"))
+        + glob.glob(os.path.join(wineprefix, "drive_c", "Program Files (x86)", "Microsoft", "EdgeCore", "*", "msedgewebview2.exe"))
+    )
+    for wv2_unix in wv2_bins:
+        rel = os.path.relpath(wv2_unix, os.path.join(wineprefix, "drive_c")).replace("/", "\\\\")
+        if mac_retina == "y":
+            f.write(f'"C:\\\\{rel}"="~ HIGHDPIAWARE"\r\n')
+        else:
+            f.write(f'"C:\\\\{rel}"=-\r\n')
+    f.write("\r\n")
+
+    wv2_args = (
+        "--no-sandbox --disable-gpu --disable-gpu-compositing --disable-direct-composition "
+        "--disable-d3d11 --disable-software-rasterizer --in-process-gpu "
+        f"--high-dpi-support=1 --force-device-scale-factor={scale_wv2}"
+    )
+    for hive in ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"):
+        f.write(f"[{hive}\\Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments]\r\n")
+        f.write(f'"Edge.exe"="{wv2_args}"\r\n\r\n')
 
     f.write("[HKEY_CURRENT_USER\\Control Panel\\Desktop\\WindowMetrics]\r\n")
     f.write('"BorderWidth"="1"\r\n')
@@ -278,6 +327,8 @@ with open(out_reg, "w", encoding="utf-8") as f:
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\Edge.exe\\DllOverrides]\r\n")
     f.write('"opengl32"="native,builtin"\r\n')
+    f.write('"ieframe"=-\r\n')
+    f.write('"mshtml"=-\r\n')
     if gl_backend == "winemetalgl":
         f.write('"winemetalgl"="builtin"\r\n')
     else:
@@ -301,6 +352,86 @@ with open(out_reg, "w", encoding="utf-8") as f:
         f.write('"dxgi"="native"\r\n')
         f.write('"winemetal"=-\r\n')
 
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\ContextToolbar]\r\n")
+    f.write('"SEFadingContextToolbar"=dword:00000000\r\n')
+
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\UI\\RadialMenu Options]\r\n")
+    f.write('"Flash Delay"=dword:00000096\r\n')
+    f.write('"Flash Fade In"=dword:00000000\r\n')
+    f.write('"Flash Fade Out"=dword:00000000\r\n')
+
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\ToolbarSettings]\r\n")
+    f.write('"ToolTips"=dword:00000001\r\n')
+    f.write('"EnhancedToolTips"=dword:00000001\r\n')
+
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\Part\\Performance]\r\n")
+    f.write('"EnableLocatePerformanceFix"=dword:00000001\r\n')
+
+    f.write("\r\n[HKEY_CLASSES_ROOT\\.mp4]\r\n")
+    f.write('@="mpeg4file"\r\n')
+    f.write('"Content Type"="video/mp4"\r\n')
+    f.write('"PerceivedType"="video"\r\n')
+
+    f.write("\r\n[HKEY_CLASSES_ROOT\\.m4v]\r\n")
+    f.write('"Content Type"="video/mp4"\r\n')
+    f.write('"PerceivedType"="video"\r\n')
+
+    f.write("\r\n[HKEY_CLASSES_ROOT\\.webm]\r\n")
+    f.write('"Content Type"="video/webm"\r\n')
+    f.write('"PerceivedType"="video"\r\n')
+
+    f.write("\r\n[HKEY_CLASSES_ROOT\\.ogv]\r\n")
+    f.write('"Content Type"="video/ogg"\r\n')
+    f.write('"PerceivedType"="video"\r\n')
+
+    for env_key, drv_dll, ver_sub, ver_dw in [
+        ("Windows x64", "wineps.drv", "Version-3", "00000003"),
+        ("Windows NT x86", "wineps.drv", "Version-3", "00000003"),
+        ("Windows 4.0", "wineps16.drv", "Version-0", "00000000"),
+    ]:
+        f.write(f"\r\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\Print\\Environments\\{env_key}\\Drivers\\{ver_sub}\\Siemens SE PDF Driver]\r\n")
+        f.write(f'"Configuration File"="{drv_dll}"\r\n')
+        f.write('"Data File"="seps2pdf.ppd"\r\n')
+        f.write('"Datatype"="RAW"\r\n')
+        f.write('"Dependent Files"=hex(7):00,00\r\n')
+        f.write(f'"Driver"="{drv_dll}"\r\n')
+        f.write('"Help File"=""\r\n')
+        f.write('"Monitor"=""\r\n')
+        f.write('"Print Processor"="winprint"\r\n')
+        f.write(f'"Version"=dword:{ver_dw}\r\n')
+
+    f.write("\r\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\Print\\Printers\\Solid Edge PS Printer 3.0]\r\n")
+    f.write('"Attributes"=dword:00000000\r\n')
+    f.write('"Datatype"="RAW"\r\n')
+    f.write('"Name"="Solid Edge PS Printer 3.0"\r\n')
+    f.write('"Port"="FILE:"\r\n')
+    f.write('"Print Processor"="wineps"\r\n')
+    f.write('"Printer Driver"="Siemens SE PDF Driver"\r\n')
+    f.write('"Status"=dword:04000000\r\n')
+
+    f.write("\r\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\Print\\Printers\\Solid Edge PS Printer 3.0\\PPD Overrides]\r\n")
+    f.write('"DefaultPageSize"="A4"\r\n')
+
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices]\r\n")
+    f.write('"Solid Edge PS Printer 3.0"="wineps.drv,FILE:"\r\n')
+
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\PrinterPorts]\r\n")
+    f.write('"Solid Edge PS Printer 3.0"="wineps.drv,FILE:,15,45"\r\n')
+
+    tpl_unix = os.path.join(wineprefix, "drive_c", "Program Files", "Siemens", "Solid Edge 2026", "Template")
+    if os.path.isdir(os.path.join(tpl_unix, std)):
+        tpl_win = "C:\\\\Program Files\\\\Siemens\\\\Solid Edge 2026\\\\Template"
+        std_lower = std.lower()
+        f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\Global\\Templates]\r\n")
+        f.write(f'"Standard"="{std}"\r\n')
+        f.write(f'"PartTradTemplate"="{tpl_win}\\\\{std}\\\\{std_lower} part.par"\r\n')
+        f.write(f'"AsmTradTemplate"="{tpl_win}\\\\{std}\\\\{std_lower} assembly.asm"\r\n')
+        f.write(f'"DraftTemplate"="{tpl_win}\\\\{std}\\\\{std_lower} draft.dft"\r\n')
+        f.write(f'"PsmTradTemplate"="{tpl_win}\\\\{std}\\\\{std_lower} sheet metal.psm"\r\n')
+        f.write(f'"WeldAsmTemplate"="{tpl_win}\\\\{std}\\\\{std_lower} weldment.asm"\r\n')
+        if os.path.isfile(os.path.join(tpl_unix, "Symbol", f"{std_lower} symbol.dft")):
+            f.write(f'"DraftSymbolTemplate"="{tpl_win}\\\\Symbol\\\\{std_lower} symbol.dft"\r\n')
+
     if perf_profile == "fast":
         f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\PrefSets\\Options-View]\r\n")
         f.write('"GlobalFloorReflectionIntensity"=hex:02,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00\r\n')
@@ -323,5 +454,41 @@ with open(out_reg, "w", encoding="utf-8") as f:
 PY
 
 "$WINE" regedit "$REG_TMP" </dev/null >/dev/null 2>&1
+for cand_exe in "$SE_ROOT/tools/init-se-printer.exe" "${SE_APP_RESOURCES:-}/init-se-printer.exe"; do
+  if [ -f "$cand_exe" ]; then
+    "$WINE" "$cand_exe" </dev/null >/dev/null 2>&1 || true
+    break
+  fi
+done
+if [ ! -f "$WINEPREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko/xul.dll" ]; then
+  for cand_msi in "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" "${SE_APP_RESOURCES:-}/wine-gecko-2.47.4-x86_64.msi"; do
+    if [ -f "$cand_msi" ]; then
+      "$WINE" msiexec /i "$cand_msi" /qn </dev/null >/dev/null 2>&1 || true
+      break
+    fi
+  done
+fi
+GECKO_SCALE="${SE_GECKO_SCALE:-}"
+if [ -z "$GECKO_SCALE" ]; then
+  if [ "$MAC_RETINA" = "y" ]; then
+    GECKO_SCALE="$("${PY[@]}" -c 'import sys; s = int(sys.argv[1]) / 96.0; print(f"{s:.1f}" if s.is_integer() else f"{s:.2f}".rstrip("0"))' "$DPI")"
+  else
+    GECKO_SCALE="1.0"
+  fi
+fi
+for _gecko_root in \
+  "$WINEPREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko" \
+  "$WINEPREFIX/drive_c/windows/syswow64/gecko/2.47.4/wine_gecko"; do
+  if [ -f "$_gecko_root/xul.dll" ]; then
+    GECKO_PREF_DIR="$_gecko_root/defaults/pref"
+    mkdir -p "$GECKO_PREF_DIR"
+    cat > "$GECKO_PREF_DIR/se-video.js" <<JS
+pref("media.hardware-video-decoding.enabled", false);
+pref("media.wmf.skip-blacklist", true);
+pref("media.autoplay.enabled", true);
+pref("layout.css.devPixelsPerPx", "$GECKO_SCALE");
+JS
+  fi
+done
 "$WINESERVER" -w
 printf '%s\n' "$STATE" > "$STAMP"

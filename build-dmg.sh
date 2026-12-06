@@ -44,6 +44,8 @@ cp "$SE_ROOT/config.conf" "$APP/Contents/Resources/config.conf.default"
 cp "$SE_ROOT/dxvk.conf" "$APP/Contents/Resources/dxvk.conf"
 cp "$SE_ROOT/apply-config.sh" "$APP/Contents/Resources/apply-config.sh"
 chmod +x "$APP/Contents/Resources/apply-config.sh"
+[ -f "$SE_ROOT/tools/init-se-printer.exe" ] && cp "$SE_ROOT/tools/init-se-printer.exe" "$APP/Contents/Resources/init-se-printer.exe"
+[ -f "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" ] && cp "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" "$APP/Contents/Resources/wine-gecko-2.47.4-x86_64.msi"
 # "Solid Edge deinstallieren.app" – placed next to the app by the launcher in "installed" mode.
 D="$APP/Contents/Resources/Solid Edge deinstallieren.app"
 mkdir -p "$D/Contents/MacOS" "$D/Contents/Resources"
@@ -55,11 +57,16 @@ cp "$SE_ROOT/app/Deinstallieren-Info.plist" "$D/Contents/Info.plist"
   || echo "Note: no app icon created (7z missing?) – the app will use the default icon."
 
 step "Copy Wine runtime (APFS clone)"
-cp -cR "$SE_ROOT/runtime/Wine Staging.app/Contents/Resources/wine" "$INHALT/wine"
-# Dock name "Solid Edge 2026" instead of "wine" (rationale in app/wine-umbenennen.sh). Script and template are
-# also bundled in the app so the launcher can update Wine from older content packages.
-cp "$SE_ROOT/app/Wine-Info.plist" "$SE_ROOT/app/wine-umbenennen.sh" "$APP/Contents/Resources/"
-"$SE_ROOT/app/wine-umbenennen.sh" "$INHALT/wine" "$SE_ROOT/app/Wine-Info.plist" "$APP/Contents/Resources/AppIcon.icns"
+if [ "$SE_RUNTIME" = "metalsharp-x64" ] && [ -d "$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app" ]; then
+  cp -cR "$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app" "$INHALT/MetalSharp-Wine-x86_64.app"
+  cp "$SE_ROOT/app/Wine-Info.plist" "$SE_ROOT/app/wine-umbenennen.sh" "$APP/Contents/Resources/"
+else
+  cp -cR "$SE_ROOT/runtime/Wine Staging.app/Contents/Resources/wine" "$INHALT/wine"
+  # Dock name "Solid Edge 2026" instead of "wine" (rationale in app/wine-umbenennen.sh). Script and template are
+  # also bundled in the app so the launcher can update Wine from older content packages.
+  cp "$SE_ROOT/app/Wine-Info.plist" "$SE_ROOT/app/wine-umbenennen.sh" "$APP/Contents/Resources/"
+  "$SE_ROOT/app/wine-umbenennen.sh" "$INHALT/wine" "$SE_ROOT/app/Wine-Info.plist" "$APP/Contents/Resources/AppIcon.icns"
+fi
 
 step "Copy prefix as template (APFS clone) and clean up"
 cp -cR "$WINEPREFIX" "$INHALT/prefix"
@@ -74,6 +81,7 @@ rm -rf "$P/drive_c/users/$U/AppData/Local/Temp/"* \
        "$P/drive_c/windows/Installer/"*.tmp \
        "$P/drive_c/windows/Logs/"* \
        "$P/drive_c/ProgramData/Package Cache" \
+       "$P/drive_c/users/$U/AppData/Roaming/Siemens/Solid Edge/Version 226/SEPDFScratch" \
        "$P/dosdevices" \
        "$P/drive_c/shaders" "$P/drive_c/secapture" "$P/drive_c/setrace" "$P/drive_c/skizze-test.par"   # Diagnostics (Mesa shader capture) / MCP image tool
 find "$P/drive_c/users/$U" -maxdepth 1 -type l -delete

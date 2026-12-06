@@ -7,8 +7,8 @@
 +WINE_DECLARE_DEBUG_CHANNEL(d2dstat);
  
 +
-+/* ---- SVG rasterization cache (256-entry LRU, disable with D2D1_SVG_CACHE=0) ---- */
-+#define SVG_CACHE_CAP 256
++/* ---- SVG rasterization cache (2048-entry LRU, disable with D2D1_SVG_CACHE=0) ---- */
++#define SVG_CACHE_CAP 2048
 +
 +struct svg_cache_entry
 +{

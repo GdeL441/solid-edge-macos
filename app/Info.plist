@@ -24,6 +24,110 @@
 	<array>
 		<string>x86_64</string>
 	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>par</string>
+				<string>PAR</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Solid Edge Part</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>asm</string>
+				<string>ASM</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Solid Edge Assembly</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>psm</string>
+				<string>PSM</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Solid Edge Sheet Metal</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>dft</string>
+				<string>DFT</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Solid Edge Draft</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>pwd</string>
+				<string>PWD</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Solid Edge Weldment</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>cfg</string>
+				<string>CFG</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Solid Edge Assembly Configuration</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>stp</string>
+				<string>STP</string>
+				<string>step</string>
+				<string>STEP</string>
+				<string>igs</string>
+				<string>IGS</string>
+				<string>iges</string>
+				<string>IGES</string>
+				<string>x_t</string>
+				<string>X_T</string>
+				<string>x_b</string>
+				<string>X_B</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>CAD Exchange Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

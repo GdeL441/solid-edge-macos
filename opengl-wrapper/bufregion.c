@@ -256,6 +256,11 @@ static BOOL region_blit(struct region *r, BOOL speichern, int sx, int sy, int w,
         if (maske & GL_COLOR_BUFFER_BIT) p_DrawBuffer(puffer);
     }
     p_BlitFramebuffer(sx, sy, sx + w, sy + h, dx, dy, dx + w, dy + h, maske, GL_NEAREST);
+    if (!speichern)
+    {
+        struct memdc *md = current_md();
+        if (md) md->gl_dirty = TRUE;
+    }
     fehler = r_glGetError();
 
     /* Restore state: first read/draw buffers of the default framebuffer, then bindings. */

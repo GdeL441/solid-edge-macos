@@ -42,16 +42,29 @@ export SE_RETINA_UI="${SE_RETINA_UI:-1}"
 export SE_DPI="${SE_DPI:-192}"
 export SE_RETINA_VIEWPORT="${SE_RETINA_VIEWPORT:-1}"
 export SE_FAST_FINISH="${SE_FAST_FINISH:-1}"
-export SE_GL_BACKEND="${SE_GL_BACKEND:-mesa}"
+export SE_GL_BACKEND="${SE_GL_BACKEND:-}"
 export SE_VULKAN_ICD="${SE_VULKAN_ICD:-moltenvk}"
 if [ "$SE_VULKAN_ICD" = "kosmickrisp" ] && [ -f "$SE_ROOT/runtime/kosmickrisp-x86_64/kosmickrisp_mesa_icd.json" ]; then
   export VK_DRIVER_FILES="$SE_ROOT/runtime/kosmickrisp-x86_64/kosmickrisp_mesa_icd.json"
 fi
 
-# Runtime: staging = WineHQ Staging 11.18 + DXVK-macOS + patched d2d1 (default, works)
-#          gptk    = Gcenx's Game Porting Toolkit Wine 7.7 with D3DMetal – however Direct2D requires D3D10,
-#                    which D3DMetal does not support, and DXVK does not work there (Wine without Vulkan) → for comparison only
-export SE_RUNTIME="${SE_RUNTIME:-staging}"
+# Runtime: metalsharp-x64 = MetalSharp Wine 11.0 x86_64 + MSync + DXMT/Mullion (default when installed)
+#          staging        = WineHQ Staging 11.18 + DXVK-macOS + patched d2d1 (fallback when MetalSharp is absent)
+#          gptk           = Gcenx's Game Porting Toolkit Wine 7.7 with D3DMetal – for comparison only
+if [ -z "${SE_RUNTIME:-}" ] || [ "${SE_RUNTIME:-}" = "auto" ]; then
+  if [ -x "$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ]; then
+    SE_RUNTIME="metalsharp-x64"
+  else
+    SE_RUNTIME="staging"
+  fi
+fi
+export SE_RUNTIME
+if [ -z "$SE_GL_BACKEND" ]; then
+  case "$SE_RUNTIME" in
+    metalsharp-x64|metalsharp-arm64) SE_GL_BACKEND="winemetalgl" ;;
+    *) SE_GL_BACKEND="mesa" ;;
+  esac
+fi
 case "$SE_RUNTIME" in
   gptk)
     WINE_BIN="$SE_ROOT/runtime/gptk/Game Porting Toolkit.app/Contents/Resources/wine/bin"

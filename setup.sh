@@ -3,8 +3,8 @@
 #
 #   ./setup.sh                 set up, then launch with ./start.sh
 #   ./setup.sh --app           also create "Solid Edge 2026.app" under /Applications (double-click to launch);
-#                              asks for the mode: installed (default) or portable (everything inside the app)
-#   ./setup.sh --installiert   or --portabel: like --app, sets mode without prompting
+#                              asks for the mode: portable (default, everything inside the app) or installed
+#   ./setup.sh --portabel      or --installiert: like --app, sets mode without prompting
 #   ./setup.sh --dmg           also build a DMG for your other Macs (do not redistribute publicly!)
 #   ./setup.sh --selbst-bauen  build the two custom DLLs from source instead of downloading from GitHub Release
 #   ./setup.sh --aufraeumen    after --app, delete build files (installer copy, runtimes, prefix; app remains)
@@ -59,20 +59,20 @@ if [ "$APP" = 1 ] && [ -z "$MODUS" ]; then
     cat <<FRAGE
 
     How should the app be set up?
-      1) Installed (recommended): Wine goes into the app, the Windows environment with your Solid Edge settings
-         goes into ~/Library/Application Support/SolidEdge2026. Updating the app preserves your settings.
-         To remove it, "Solid Edge deinstallieren" is placed next to the app.
-      2) Portable: everything goes inside the app, nothing is stored outside – deleting the app removes everything.
-         Updating the app resets your Solid Edge settings. Drawings in your Mac folders remain untouched.
+      1) Portable (recommended): everything goes inside Solid Edge 2026.app – deleting the app removes Solid Edge
+         and all dependencies completely. Drawings in your Mac folders remain untouched.
          After copying to another Mac, the first launch takes a long time (macOS scans all 13 GB).
+      2) Installed: Wine goes into the app, the Windows environment with your Solid Edge settings goes into
+         ~/Library/Application Support/SolidEdge2026. Updating the app preserves your settings.
+         To remove it, "Solid Edge deinstallieren" is placed next to the app.
 FRAGE
     while :; do
       printf '    Choice [1]: '
       read -r a || a=""
-      case "$a" in ""|1|i|I|installiert) MODUS=installiert; break ;; 2|p|P|portabel) MODUS=portabel; break ;; esac
+      case "$a" in ""|1|p|P|portabel) MODUS=portabel; break ;; 2|i|I|installiert) MODUS=installiert; break ;; esac
     done
   else
-    MODUS=installiert
+    MODUS=portabel
   fi
 fi
 
@@ -206,7 +206,7 @@ for d in ${SE_APP_ZIEL:+"$SE_APP_ZIEL"} /Applications "$HOME/Applications"; do [
 # this happens on first launch). Open the app via macOS (open) instead of running the launcher directly: this way
 # macOS verifies it on first open while it is still small – only afterwards is the content moved into the bundle.
 if [ -n "$APP_PFAD" ] && [ -d "$DATA/neu" ]; then
-  MODUS="${MODUS:-installiert}"
+  MODUS="${MODUS:-portabel}"
   schritt "Set up app (mode: $MODUS)"
   if [ "$MODUS" = portabel ]; then
     [ -f "$DATA/prefix/.se-ready" ] && echo "    Note: the previous Windows environment in $DATA remains untouched (no longer needed)."
@@ -229,7 +229,7 @@ if [ -n "$APP_PFAD" ] && [ -d "$DATA/neu" ]; then
   open -n -W --env SE_NUR_EINRICHTEN=1 --env SE_MODUS="$MODUS" ${SE_DATA_DIR:+--env SE_DATA_DIR="$SE_DATA_DIR"} "$APP_PFAD" \
     || true
   sleep 1.2; kill "$MITLESEN" 2>/dev/null; wait "$MITLESEN" 2>/dev/null || true
-  [ -x "$APP_PFAD/Contents/Resources/wine/bin/wine" ] && [ -f "$ARBEIT/prefix/.se-ready" ] \
+  { [ -x "$APP_PFAD/Contents/Resources/wine/bin/wine" ] || [ -x "$APP_PFAD/Contents/Resources/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ]; } && [ -f "$ARBEIT/prefix/.se-ready" ] \
     || fehler "App setup failed – see $ARBEIT/start.log"
   if [ "$MODUS" = portabel ]; then ok "everything inside $APP_PFAD"
   else ok "Wine in the app, Windows environment in $DATA, \"Solid Edge deinstallieren\" next to the app"; fi

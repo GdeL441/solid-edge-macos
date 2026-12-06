@@ -25,7 +25,11 @@ lies() { local z=""; { IFS= read -r z || true; } < "$1" 2>/dev/null || true; pri
 
 # Working folder (installed mode) can be overridden via env var (for tests).
 DATA="${SE_DATA_DIR:-$HOME/Library/Application Support/SolidEdge2026}"
-WINE_BIN="$RES/wine/bin"
+if [ -x "$RES/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ]; then
+  WINE_BIN="$RES/MetalSharp-Wine-x86_64.app/Contents/MacOS"
+else
+  WINE_BIN="$RES/wine/bin"
+fi
 read -r STAND < "$RES/stand.txt" || true
 read -r TEMPLATE_USER < "$RES/prefix-user.txt" || true
 ME="${USER:-$(id -un)}"
@@ -58,7 +62,7 @@ if [ "$MODUS" != installiert ] && [ "$MODUS" != portabel ]; then
   MODUS=""
   case "${SE_MODUS:-}" in installiert|portabel) MODUS="$SE_MODUS" ;; esac
   [ -z "$MODUS" ] && [ -f "$DATA/prefix/.se-ready" ] && MODUS=installiert
-  [ -z "$MODUS" ] && [ -n "${SE_NUR_EINRICHTEN:-}" ] && MODUS=installiert
+  [ -z "$MODUS" ] && [ -n "${SE_NUR_EINRICHTEN:-}" ] && MODUS=portabel
 fi
 arbeit_setzen() {
   if [ "$MODUS" = portabel ]; then ARBEIT="$RES/inhalt"; else ARBEIT="$DATA"; fi
@@ -121,7 +125,7 @@ echo "=== $(date) Start (user $ME, app $APP, mode ${MODUS:-pending}, working fol
 
 # Ask for mode (buttons in the wait window).
 if [ -z "$MODUS" ]; then
-  if [ -z "$FENSTER" ]; then MODUS=installiert
+  if [ -z "$FENSTER" ]; then MODUS=portabel
   else
     echo "Prompting for mode (installiert/portabel) …"
     while [ ! -s "$WAHL" ]; do
@@ -222,8 +226,15 @@ elif [ "$NOETIG" = 1 ]; then
   [ "$QUELLE" = "$DATA/neu" ] && VERSCHIEBEN=1 || VERSCHIEBEN=0
 
   schritt "Copying Wine (Windows compatibility layer for Mac) into the app"
-  uebernehmen "$QUELLE/wine" "$RES/wine"
-  rm -rf "$RES/wine"; mv "$RES/wine.tmp" "$RES/wine"
+  if [ -d "$QUELLE/MetalSharp-Wine-x86_64.app" ]; then
+    uebernehmen "$QUELLE/MetalSharp-Wine-x86_64.app" "$RES/MetalSharp-Wine-x86_64.app"
+    rm -rf "$RES/MetalSharp-Wine-x86_64.app"; mv "$RES/MetalSharp-Wine-x86_64.app.tmp" "$RES/MetalSharp-Wine-x86_64.app"
+    WINE_BIN="$RES/MetalSharp-Wine-x86_64.app/Contents/MacOS"
+  else
+    uebernehmen "$QUELLE/wine" "$RES/wine"
+    rm -rf "$RES/wine"; mv "$RES/wine.tmp" "$RES/wine"
+    WINE_BIN="$RES/wine/bin"
+  fi
   fertig
 
   if [ ! -f "$PREFIX/.se-ready" ]; then
@@ -330,7 +341,27 @@ export SE_RETINA_UI="${SE_RETINA_UI:-1}"
 export SE_DPI="${SE_DPI:-192}"
 export SE_RETINA_VIEWPORT="${SE_RETINA_VIEWPORT:-1}"
 export SE_FAST_FINISH="${SE_FAST_FINISH:-1}"
-export SE_GL_BACKEND="${SE_GL_BACKEND:-mesa}"
+if [ -x "$RES/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ]; then
+  export SE_GL_BACKEND="${SE_GL_BACKEND:-winemetalgl}"
+  export SE_D3D_BACKEND="${SE_D3D_BACKEND:-mullion}"
+  _MS_CONTENTS="$RES/MetalSharp-Wine-x86_64.app/Contents"
+  case "$SE_D3D_BACKEND" in
+    mullion|dxmt)
+      export GRAPHICS_BACKEND="dxmt"
+      export WINEDLLPATH="$_MS_CONTENTS/lib/dxmt/x86_64-windows:$_MS_CONTENTS/lib/dxmt/i386-windows:$_MS_CONTENTS/lib/wine/x86_64-windows:$_MS_CONTENTS/lib/wine/i386-windows"
+      export DYLD_FALLBACK_LIBRARY_PATH="$_MS_CONTENTS/lib/dxmt/x86_64-unix:$_MS_CONTENTS/lib/wine/x86_64-unix:$_MS_CONTENTS/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+      ;;
+    vkd3d-dxvk|dxvk)
+      export GRAPHICS_BACKEND="vkd3d"
+      export WINEDLLPATH="$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/x86_64-windows:$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/i386-windows:$_MS_CONTENTS/lib/wine/x86_64-windows:$_MS_CONTENTS/lib/wine/i386-windows"
+      export DYLD_FALLBACK_LIBRARY_PATH="$_MS_CONTENTS/lib/moltenvk-vkmt:$_MS_CONTENTS/lib/wine/x86_64-unix:$_MS_CONTENTS/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+      ;;
+  esac
+  unset _MS_CONTENTS
+else
+  export SE_GL_BACKEND="${SE_GL_BACKEND:-mesa}"
+  export SE_D3D_BACKEND="${SE_D3D_BACKEND:-dxvk}"
+fi
 export SE_VULKAN_ICD="${SE_VULKAN_ICD:-moltenvk}"
 if [ "$SE_VULKAN_ICD" = "kosmickrisp" ] && [ -f "$RES/kosmickrisp/kosmickrisp_mesa_icd.json" ]; then
   export VK_DRIVER_FILES="$RES/kosmickrisp/kosmickrisp_mesa_icd.json"
@@ -345,7 +376,7 @@ if [ "$_MSYNC_CACHED" = "$WINE_BIN:active" ]; then
 elif [ "$_MSYNC_CACHED" = "$WINE_BIN:unavailable" ]; then
   unset WINEMSYNC WINEESYNC
   export SE_MSYNC_STATUS=unavailable
-elif LC_ALL=C grep -a -q WINEMSYNC "$WINE_BIN/../lib/wine/x86_64-unix/ntdll.so" 2>/dev/null; then
+elif LC_ALL=C grep -a -Eq 'WINEMSYNC|WINEUSYNC|WINEWFUSYNC' "$WINE_BIN/../lib/wine/x86_64-unix/ntdll.so" 2>/dev/null; then
   export WINEMSYNC=1 SE_MSYNC_STATUS=active
   printf '%s\n' "$WINE_BIN:active" > "$_MSYNC_STAMP" 2>/dev/null || true
 else
@@ -394,6 +425,15 @@ unset SE_MODUS SE_NUR_EINRICHTEN
 
 EDGE="$PREFIX/drive_c/$(cat "$RES/edge-path.txt")"
 cd "$(dirname "$EDGE")"
+WINE_ARGS=()
+for arg in "$@"; do
+  if [ "${arg#/}" != "$arg" ] && [ -e "$arg" ]; then
+    win_arg="$("$WINE_BIN/winepath" -w "$arg" 2>/dev/null || printf '%s' "$arg")"
+    WINE_ARGS+=("$win_arg")
+  else
+    WINE_ARGS+=("$arg")
+  fi
+done
 echo "msync: ${SE_MSYNC_STATUS:-unavailable} ($WINE_BIN)"
 schritt "Starting Windows environment (Wine) and loading Solid Edge – the Solid Edge splash screen will follow shortly"
-exec "$WINE_BIN/wine" "$EDGE" "$@"
+exec "$WINE_BIN/wine" "$EDGE" "${WINE_ARGS[@]}"

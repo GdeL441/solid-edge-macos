@@ -145,6 +145,8 @@ static void fo_zustand_protokoll(GLuint id, const char *wie)
 
 void APIENTRY glCallList(GLuint id)
 {
+    struct memdc *md = current_md();
+    if (md) md->gl_dirty = TRUE;
     if (debug && fo_diag_laden()) fo_zustand_protokoll(id, "glCallList");
     if (!fo_CallList) fo_diag_laden();
     fo_CallList(id);
@@ -152,6 +154,8 @@ void APIENTRY glCallList(GLuint id)
 
 void APIENTRY glCallLists(GLsizei n, GLenum type, const GLvoid *lists)
 {
+    struct memdc *md = current_md();
+    if (md) md->gl_dirty = TRUE;
     if (debug && fo_diag_laden() && n > 0 && lists)
     {
         GLint basis = 0;

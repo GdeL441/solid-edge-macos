@@ -129,10 +129,13 @@ if [ -f "$SE_EXE" ]; then
   "$SE_ROOT/install-opengl.sh"
   [ -x "$SE_ROOT/install-winemetalgl.sh" ] && "$SE_ROOT/install-winemetalgl.sh"
 
-  step "Solid Edge: disable IE start window (otherwise covers 3D viewport), disable Ordered/Synchronous popup"
-  # From JustNotesa/solid-edge-wine-fixes.
-  "$WINE" reg add 'HKCU\Software\Wine\AppDefaults\Edge.exe\DllOverrides' /v mshtml /t REG_SZ /d "" /f
-  "$WINE" reg add 'HKCU\Software\Wine\AppDefaults\Edge.exe\DllOverrides' /v ieframe /t REG_SZ /d "" /f
+  if [ ! -f "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" ]; then
+    step "Solid Edge: disable IE start window (otherwise covers 3D viewport)"
+    # From JustNotesa/solid-edge-wine-fixes (only needed when Wine Gecko is absent).
+    "$WINE" reg add 'HKCU\Software\Wine\AppDefaults\Edge.exe\DllOverrides' /v mshtml /t REG_SZ /d "" /f
+    "$WINE" reg add 'HKCU\Software\Wine\AppDefaults\Edge.exe\DllOverrides' /v ieframe /t REG_SZ /d "" /f
+  fi
+  step "Solid Edge: disable Ordered/Synchronous popup"
   "$WINE" reg add 'HKCU\Software\Siemens\Solid Edge\Version 226\PrefSets\Options-General' \
     /v DoNotShowOrderedDefaultDialog /t REG_BINARY /d 06000000000000000100000000000000 /f
 
