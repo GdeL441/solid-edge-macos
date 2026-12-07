@@ -15,6 +15,9 @@
  *     into the memory DC's bitmap via glReadPixels.
  * Logging: environment variable MEMDC_GL_DEBUG=1 -> stderr.
  */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #include <windows.h>
 #include <GL/gl.h>
 #include <stdint.h>
@@ -229,6 +232,7 @@ static BOOL wmgl_backstage = TRUE;
 static BOOL wmgl_remote_poll;
 static BOOL colorkey_fix = TRUE;
 static BOOL hide_shadows = TRUE;
+static BOOL opaque_layered_fast = TRUE;
 static BOOL debug_layered;
 static BOOL lazy_memdc = TRUE;
 static BOOL fast_bgr = TRUE;
@@ -320,6 +324,10 @@ static DWORD last_remote_scan_tick;
 static BOOL is_wmgl_cover_hwnd(HWND hwnd);
 static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                                          LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
+static void wmgl_sync_remote_children(HWND any_hwnd, BOOL force_scan);
+static void wmgl_schedule_remote_settle(void);
+static void CALLBACK wmgl_remote_poll_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time);
+static UINT_PTR wmgl_remote_poll_timer_id;
 
 static BOOL CALLBACK find_root_enum_cb(HWND hwnd, LPARAM lp)
 {
@@ -370,10 +378,15 @@ static HWND find_main_root_hwnd(HWND hint)
 
 static void ensure_wmgl_win_hook(HWND hint)
 {
-    DWORD tid;
+    HWND root;
+    DWORD cur_tid, root_tid;
+    BOOL need_sync = FALSE;
     if (!wmgl_backstage || prozess_endet()) return;
-    tid = hint ? GetWindowThreadProcessId(hint, NULL) : GetCurrentThreadId();
-    if (!tid) tid = GetCurrentThreadId();
+    cur_tid = GetCurrentThreadId();
+    root = find_main_root_hwnd(hint);
+    if (!root) return;
+    root_tid = GetWindowThreadProcessId(root, NULL);
+    if (!root_tid || root_tid != cur_tid) return;
     EnterCriticalSection(&lock);
     if (!wmgl_win_hook)
     {
@@ -381,10 +394,19 @@ static void ensure_wmgl_win_hook(HWND hint)
                                         self_inst ? self_inst : GetModuleHandleW(NULL),
                                         wmgl_cover_winevent, GetCurrentProcessId(), 0,
                                         WINEVENT_INCONTEXT);
-        wmgl_hook_tid = tid;
-        TRACE("wmgl SetWinEventHook -> %p (tid=%lu)\n", (void *)wmgl_win_hook, (unsigned long)tid);
+        wmgl_hook_tid = cur_tid;
+        need_sync = (wmgl_win_hook != NULL);
+        TRACE("wmgl SetWinEventHook -> %p (tid=%lu, root=%p)\n",
+              (void *)wmgl_win_hook, (unsigned long)cur_tid, root);
     }
     LeaveCriticalSection(&lock);
+    if (need_sync)
+    {
+        wmgl_sync_remote_children(root, TRUE);
+        wmgl_schedule_remote_settle();
+        if (wmgl_remote_poll && !wmgl_remote_poll_timer_id)
+            wmgl_remote_poll_timer_id = SetTimer(NULL, 0, 250, wmgl_remote_poll_timer);
+    }
 }
 
 static BOOL CALLBACK enum_remote_child_cb(HWND child, LPARAM lp)
@@ -467,11 +489,87 @@ static BOOL remote_host_should_show(HWND host_par, HWND root)
     return TRUE;
 }
 
+static BOOL CALLBACK sync_remote_desc_cb(HWND child, LPARAM lp)
+{
+    BOOL hide = (lp != 0);
+    if (hide)
+    {
+        if (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)
+        {
+            ShowWindowAsync(child, SW_HIDE);
+            SetWindowPos(child, NULL, -32000, -32000, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW |
+                         SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+        }
+    }
+    else
+    {
+        if (!(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE))
+        {
+            SetWindowPos(child, NULL, 0, 0, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW |
+                         SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+            ShowWindowAsync(child, SW_SHOWNA);
+        }
+    }
+    return TRUE;
+}
+
+static BOOL CALLBACK has_visible_desc_cb(HWND child, LPARAM lp)
+{
+    if (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)
+    {
+        *(BOOL *)lp = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static UINT_PTR wmgl_remote_repaint_timer_id;
+static int wmgl_remote_repaint_stage;
+
+static void CALLBACK wmgl_remote_repaint_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
+{
+    HWND root;
+    (void)hwnd; (void)msg; (void)time;
+    KillTimer(NULL, id);
+    if (wmgl_remote_repaint_timer_id == id) wmgl_remote_repaint_timer_id = 0;
+    if (!wmgl_backstage || prozess_endet()) return;
+    root = find_main_root_hwnd(NULL);
+    if (root && IsWindow(root))
+    {
+        RedrawWindow(root, NULL, NULL,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+    if (wmgl_remote_repaint_stage == 1)
+    {
+        wmgl_remote_repaint_stage = 2;
+        wmgl_remote_repaint_timer_id = SetTimer(NULL, 0, 140, wmgl_remote_repaint_timer);
+    }
+    else
+    {
+        wmgl_remote_repaint_stage = 0;
+    }
+}
+
+static void wmgl_schedule_remote_repaint(HWND root)
+{
+    if (root && IsWindow(root))
+    {
+        RedrawWindow(root, NULL, NULL,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+    wmgl_remote_repaint_stage = 1;
+    if (wmgl_remote_repaint_timer_id) KillTimer(NULL, wmgl_remote_repaint_timer_id);
+    wmgl_remote_repaint_timer_id = SetTimer(NULL, 0, 35, wmgl_remote_repaint_timer);
+}
+
 static void wmgl_sync_remote_children(HWND any_hwnd, BOOL force_scan)
 {
     HWND root = find_main_root_hwnd(any_hwnd);
     DWORD now = GetTickCount();
     DWORD my_pid = GetCurrentProcessId();
+    BOOL hid_any = FALSE;
     int i;
 
     if (!wmgl_backstage || prozess_endet()) return;
@@ -484,7 +582,7 @@ static void wmgl_sync_remote_children(HWND any_hwnd, BOOL force_scan)
     {
         struct remote_child *rc = &remote_children[i];
         HWND host_par;
-        BOOL should_show, child_vis;
+        BOOL should_show, child_vis, desc_vis = FALSE;
         if (!rc->hwnd) continue;
         if (!IsWindow(rc->hwnd))
         {
@@ -502,26 +600,38 @@ static void wmgl_sync_remote_children(HWND any_hwnd, BOOL force_scan)
         }
         should_show = remote_host_should_show(host_par, root);
         child_vis = (GetWindowLongPtrW(rc->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
-        if (!should_show && (child_vis || !rc->forced_hidden))
+        if (!should_show && !child_vis)
+            EnumChildWindows(rc->hwnd, has_visible_desc_cb, (LPARAM)&desc_vis);
+        if (!should_show && (child_vis || desc_vis || !rc->forced_hidden))
         {
+            HRGN empty_rgn = CreateRectRgn(0, 0, 0, 0);
             rc->forced_hidden = TRUE;
+            if (empty_rgn && !SetWindowRgn(rc->hwnd, empty_rgn, FALSE))
+                DeleteObject(empty_rgn);
+            EnumChildWindows(rc->hwnd, sync_remote_desc_cb, 1);
             ShowWindowAsync(rc->hwnd, SW_HIDE);
             SetWindowPos(rc->hwnd, NULL, -32000, -32000, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS);
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW |
+                         SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+            hid_any = TRUE;
             TRACE("wmgl remote child %p hidden (host %p occluded/invisible)\n", rc->hwnd, host_par);
         }
         else if (should_show && rc->forced_hidden)
         {
             rc->forced_hidden = FALSE;
+            SetWindowRgn(rc->hwnd, NULL, TRUE);
             SetWindowPos(rc->hwnd, NULL, 0, 0, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW |
+                         SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
             ShowWindowAsync(rc->hwnd, SW_SHOWNA);
+            EnumChildWindows(rc->hwnd, sync_remote_desc_cb, 0);
+            RedrawWindow(rc->hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
             TRACE("wmgl remote child %p restored (host %p visible)\n", rc->hwnd, host_par);
         }
     }
+    if (hid_any && root)
+        wmgl_schedule_remote_repaint(root);
 }
-
-static UINT_PTR wmgl_remote_poll_timer_id;
 
 static void CALLBACK wmgl_remote_settle_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
 {
@@ -783,17 +893,9 @@ static void wmgl_update_view_covers(struct wmgl_view *v, HWND hiding_hwnd, BOOL 
                 if (vis == 1)
                 {
                     v->last_vis = vis;
-                    if (defer_sync)
-                    {
-                        v->needs_placement_sync = TRUE;
-                        if (!wmgl_deferred_timer_id)
-                            wmgl_deferred_timer_id = SetTimer(NULL, 0, 16, wmgl_deferred_sync_timer);
-                    }
-                    else
-                    {
-                        v->needs_placement_sync = FALSE;
-                        wmgl_force_placement_sync(v);
-                    }
+                    v->needs_placement_sync = TRUE;
+                    if (!wmgl_deferred_timer_id)
+                        wmgl_deferred_timer_id = SetTimer(NULL, 0, 16, wmgl_deferred_sync_timer);
                     synced = TRUE;
                 }
             }
@@ -806,8 +908,17 @@ static void wmgl_update_view_covers(struct wmgl_view *v, HWND hiding_hwnd, BOOL 
         if (InterlockedCompareExchange(&in_cover_update, 1, 0) == 0)
         {
             v->last_vis = vis;
-            v->needs_placement_sync = FALSE;
-            wmgl_force_placement_sync(v);
+            if (vis == 0)
+            {
+                v->needs_placement_sync = FALSE;
+                wmgl_force_placement_sync(v);
+            }
+            else
+            {
+                v->needs_placement_sync = TRUE;
+                if (!wmgl_deferred_timer_id)
+                    wmgl_deferred_timer_id = SetTimer(NULL, 0, 16, wmgl_deferred_sync_timer);
+            }
             InterlockedExchange(&in_cover_update, 0);
         }
     }
@@ -834,6 +945,9 @@ struct se_ck_wnd
 static struct se_ck_wnd se_ck_wnds[MAX_CK_WNDS];
 static BOOL (WINAPI *r_SetLayeredWindowAttributes)(HWND, COLORREF, BYTE, DWORD);
 static BOOL (WINAPI *r_UpdateLayeredWindow)(HWND, HDC, POINT *, SIZE *, HDC, POINT *, COLORREF, BLENDFUNCTION *, DWORD);
+static BOOL (WINAPI *r_NtUserSetLayeredWindowAttributes)(HWND, COLORREF, BYTE, DWORD);
+static BOOL (WINAPI *r_NtUserUpdateLayeredWindow)(HWND, HDC, const POINT *, const SIZE *, HDC, const POINT *, COLORREF, const BLENDFUNCTION *, DWORD, const RECT *);
+static BOOL win32u_layered_hooked;
 
 static void free_ck_dib(struct se_ck_wnd *s)
 {
@@ -1178,6 +1292,17 @@ static BOOL WINAPI se_SetLayeredWindowAttributes(HWND hwnd, COLORREF crKey, BYTE
         suppress_shadow_hwnd(hwnd);
         return TRUE;
     }
+    if (opaque_layered_fast && hwnd)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId())
+        {
+            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (!(ex & WS_EX_LAYERED))
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        }
+    }
 
     if (colorkey_fix)
     {
@@ -1224,7 +1349,40 @@ static BOOL WINAPI se_SetLayeredWindowAttributes(HWND hwnd, COLORREF crKey, BYTE
         LeaveCriticalSection(&lock);
     }
 
-    ok = (r_SetLayeredWindowAttributes ? r_SetLayeredWindowAttributes : SetLayeredWindowAttributes)(
+    if (wmgl_backstage && !wmgl_win_hook && hwnd)
+        ensure_wmgl_win_hook(hwnd);
+
+    /* Bypass redundant 100% opaque LWA_ALPHA layered surfaces on winemac.drv (e.g. XTPDockingPaneMiniWnd). */
+    if (opaque_layered_fast && !slot && dwFlags == LWA_ALPHA && bAlpha == 255)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId())
+        {
+            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (ex & WS_EX_LAYERED)
+            {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~(LONG_PTR)WS_EX_LAYERED);
+                if (IsWindowVisible(hwnd))
+                    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+            }
+            return TRUE;
+        }
+    }
+    if (opaque_layered_fast)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId())
+        {
+            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (!(ex & WS_EX_LAYERED))
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        }
+    }
+
+    ok = (r_NtUserSetLayeredWindowAttributes ? r_NtUserSetLayeredWindowAttributes :
+          (r_SetLayeredWindowAttributes ? r_SetLayeredWindowAttributes : SetLayeredWindowAttributes))(
         hwnd, crKey, bAlpha, dwFlags);
 
     if (slot && do_pixel_rgn && IsWindowVisible(hwnd))
@@ -1232,10 +1390,114 @@ static BOOL WINAPI se_SetLayeredWindowAttributes(HWND hwnd, COLORREF crKey, BYTE
     return ok;
 }
 
+static BOOL WINAPI se_NtUserUpdateLayeredWindow(HWND hwnd, HDC hdcDst, const POINT *pptDst, const SIZE *psize,
+                                                HDC hdcSrc, const POINT *pptSrc, COLORREF crKey,
+                                                const BLENDFUNCTION *pblend, DWORD dwFlags, const RECT *dirty)
+{
+    if (debug_layered)
+    {
+        wchar_t cls[32] = { 0 };
+        GetClassNameW(hwnd, cls, 31);
+        fprintf(stderr, "memdc_gl layered: UpdateLayeredWindow(%p '%ls' %ldx%ld key=%#08lx flags=%#lx alpha=%u af=%u)\n",
+                hwnd, cls, psize ? (long)psize->cx : -1L, psize ? (long)psize->cy : -1L,
+                (unsigned long)crKey, (unsigned long)dwFlags,
+                pblend ? (unsigned)pblend->SourceConstantAlpha : 255u,
+                pblend ? (unsigned)pblend->AlphaFormat : 0u);
+        fflush(stderr);
+    }
+    if (wmgl_backstage && !wmgl_win_hook && hwnd)
+        ensure_wmgl_win_hook(hwnd);
+    if (is_shadow_hwnd(hwnd))
+    {
+        suppress_shadow_hwnd(hwnd);
+        return TRUE;
+    }
+    if (opaque_layered_fast && hwnd)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId())
+        {
+            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (!(ex & WS_EX_LAYERED))
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        }
+    }
+    /* Convert ULW_COLORKEY to per-pixel ULW_ALPHA so macOS winemac.drv renders transparent background instead of black. */
+    if (colorkey_fix && (dwFlags & ULW_COLORKEY) && hdcSrc && psize &&
+        psize->cx > 0 && psize->cy > 0 && psize->cx <= 2400 && psize->cy <= 2400)
+    {
+        BITMAPINFO bmi;
+        HDC dib_dc = CreateCompatibleDC(NULL);
+        void *bits = NULL;
+        HBITMAP dib_bm = NULL;
+        if (dib_dc)
+        {
+            memset(&bmi, 0, sizeof(bmi));
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = psize->cx;
+            bmi.bmiHeader.biHeight = -psize->cy;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            dib_bm = CreateDIBSection(dib_dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+            if (dib_bm && bits)
+            {
+                HBITMAP old_bm = (HBITMAP)SelectObject(dib_dc, dib_bm);
+                uint32_t key_rgb = ((crKey & 0xFFu) << 16) | (crKey & 0xFF00u) | ((crKey >> 16) & 0xFFu);
+                BYTE ca = ((dwFlags & ULW_ALPHA) && pblend) ? pblend->SourceConstantAlpha : 255;
+                size_t k, n = (size_t)psize->cx * (size_t)psize->cy;
+                uint32_t *px = (uint32_t *)bits;
+                POINT zero_pt = { 0, 0 };
+                BLENDFUNCTION bf;
+                DWORD new_flags = (dwFlags & ~ULW_COLORKEY) | ULW_ALPHA;
+                BOOL ok;
+
+                BitBlt(dib_dc, 0, 0, psize->cx, psize->cy, hdcSrc,
+                       pptSrc ? pptSrc->x : 0, pptSrc ? pptSrc->y : 0, SRCCOPY);
+                for (k = 0; k < n; k++)
+                {
+                    uint32_t rgb = px[k] & 0x00FFFFFFu;
+                    if (rgb == key_rgb)
+                    {
+                        px[k] = 0;
+                    }
+                    else if (ca == 255)
+                    {
+                        px[k] = rgb | 0xFF000000u;
+                    }
+                    else
+                    {
+                        uint32_t b = ((rgb & 0xFFu) * ca + 127u) / 255u;
+                        uint32_t g = (((rgb >> 8) & 0xFFu) * ca + 127u) / 255u;
+                        uint32_t r = (((rgb >> 16) & 0xFFu) * ca + 127u) / 255u;
+                        px[k] = ((uint32_t)ca << 24) | (r << 16) | (g << 8) | b;
+                    }
+                }
+                bf.BlendOp = AC_SRC_OVER;
+                bf.BlendFlags = 0;
+                bf.SourceConstantAlpha = 255;
+                bf.AlphaFormat = AC_SRC_ALPHA;
+                ok = r_NtUserUpdateLayeredWindow(hwnd, hdcDst, pptDst, psize, dib_dc, &zero_pt,
+                                                 0, &bf, new_flags, dirty);
+                SelectObject(dib_dc, old_bm);
+                DeleteObject(dib_bm);
+                DeleteDC(dib_dc);
+                return ok;
+            }
+            if (dib_bm) DeleteObject(dib_bm);
+            DeleteDC(dib_dc);
+        }
+    }
+    return r_NtUserUpdateLayeredWindow(hwnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags, dirty);
+}
+
 static BOOL WINAPI se_UpdateLayeredWindow(HWND hwnd, HDC hdcDst, POINT *pptDst, SIZE *psize,
                                           HDC hdcSrc, POINT *pptSrc, COLORREF crKey,
                                           BLENDFUNCTION *pblend, DWORD dwFlags)
 {
+    if (r_NtUserUpdateLayeredWindow)
+        return se_NtUserUpdateLayeredWindow(hwnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags, NULL);
     if (debug_layered)
     {
         wchar_t cls[32] = { 0 };
@@ -1250,6 +1512,17 @@ static BOOL WINAPI se_UpdateLayeredWindow(HWND hwnd, HDC hdcDst, POINT *pptDst, 
         suppress_shadow_hwnd(hwnd);
         return TRUE;
     }
+    if (opaque_layered_fast && hwnd)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId())
+        {
+            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (!(ex & WS_EX_LAYERED))
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        }
+    }
     return (r_UpdateLayeredWindow ? r_UpdateLayeredWindow : UpdateLayeredWindow)(
         hwnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags);
 }
@@ -1258,9 +1531,9 @@ static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND h
                                          LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime)
 {
     DWORD cur_tid;
-    HWND hiding, root;
+    HWND hiding;
     LONG_PTR style;
-    BOOL is_child, is_root, defer_sync;
+    BOOL is_child, defer_sync;
     int i;
     (void)hook; (void)dwEventThread; (void)dwmsEventTime;
 
@@ -1274,29 +1547,13 @@ static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND h
 
     style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     is_child = (style & WS_CHILD) != 0;
-    root = find_main_root_hwnd(NULL);
-    is_root = (root && hwnd == root);
 
     cur_tid = GetCurrentThreadId();
     hiding = (event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_HIDE) ? hwnd : NULL;
     defer_sync = (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_REORDER);
 
-    if (event != EVENT_OBJECT_CREATE && (is_child || is_root))
+    if (event != EVENT_OBJECT_CREATE)
     {
-        BOOL skip_covers = FALSE;
-        if (is_child)
-        {
-            HWND par = GetAncestor(hwnd, GA_PARENT);
-            BOOL relevant = FALSE;
-            for (i = 0; i < MAX_WMGL_VIEWS && !relevant; i++)
-            {
-                HWND g = wmgl_views[i].gl_hwnd;
-                if (!g || wmgl_views[i].tid != cur_tid) continue;
-                if (hwnd == g || IsChild(hwnd, g) || (par && (par == g || IsChild(par, g))))
-                    relevant = TRUE;
-            }
-            if (!relevant) skip_covers = TRUE;
-        }
         for (i = 0; i < MAX_WMGL_VIEWS; i++)
         {
             if (!wmgl_views[i].gl_hwnd) continue;
@@ -1307,25 +1564,24 @@ static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND h
                 wmgl_views[i].last_vis = -1;
                 continue;
             }
-            if (!skip_covers && wmgl_views[i].tid == cur_tid)
+            if (wmgl_views[i].tid == cur_tid)
                 wmgl_update_view_covers(&wmgl_views[i], hiding, defer_sync);
         }
     }
-    if (wmgl_backstage)
+    if (wmgl_backstage && (is_child || !se_main_root || hwnd == se_main_root))
     {
         if (event == EVENT_OBJECT_CREATE)
         {
             enum_remote_child_cb(hwnd, (LPARAM)GetCurrentProcessId());
-            if (is_child) wmgl_schedule_remote_settle();
+            wmgl_schedule_remote_settle();
         }
-        else if ((is_child || is_root) &&
-                 (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE ||
-                  event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_REORDER))
+        else if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE ||
+                 event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_REORDER)
         {
             wmgl_sync_remote_children(hwnd, FALSE);
             wmgl_schedule_remote_settle();
         }
-        if (event == EVENT_OBJECT_HIDE && (is_child || is_root) && !wmgl_deferred_timer_id)
+        if (event == EVENT_OBJECT_HIDE && !wmgl_deferred_timer_id)
             wmgl_deferred_timer_id = SetTimer(NULL, 0, 16, wmgl_deferred_sync_timer);
     }
     if (!is_child && (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_LOCATIONCHANGE))
@@ -1336,9 +1592,26 @@ static void wmgl_register_view(HWND gl_hwnd, HDC hdc, HGLRC rc)
 {
     wchar_t cls[32] = { 0 };
     DWORD tid;
+    BOOL is_new = FALSE;
     int i, free_slot = -1;
 
     if (!gl_hwnd || !wmgl_backstage || prozess_endet()) return;
+
+    /* Fast-path: gl_hwnd is already tracked; update handles without Win32/EnumChildWindows roundtrips. */
+    EnterCriticalSection(&lock);
+    for (i = 0; i < MAX_WMGL_VIEWS; i++)
+    {
+        if (wmgl_views[i].gl_hwnd == gl_hwnd)
+        {
+            wmgl_views[i].hdc = hdc;
+            wmgl_views[i].rc = rc;
+            wmgl_views[i].needs_placement_sync = FALSE;
+            LeaveCriticalSection(&lock);
+            return;
+        }
+    }
+    LeaveCriticalSection(&lock);
+
     if (!(GetWindowLongPtrW(gl_hwnd, GWL_STYLE) & WS_CHILD)) return;
     GetClassNameW(gl_hwnd, cls, 31);
     if (!wcscmp(cls, L"MemDcGLHelper") || !wcscmp(cls, L"MemDcGLCover")) return;
@@ -1355,6 +1628,7 @@ static void wmgl_register_view(HWND gl_hwnd, HDC hdc, HGLRC rc)
             wmgl_views[i].tid = tid;
             wmgl_views[i].hdc = hdc;
             wmgl_views[i].rc = rc;
+            wmgl_views[i].needs_placement_sync = FALSE;
             free_slot = i;
             break;
         }
@@ -1370,11 +1644,12 @@ static void wmgl_register_view(HWND gl_hwnd, HDC hdc, HGLRC rc)
         wmgl_views[free_slot].hdc = hdc;
         wmgl_views[free_slot].rc = rc;
         wmgl_views[free_slot].last_vis = IsWindowVisible(gl_hwnd) ? 1 : 0;
+        is_new = TRUE;
         TRACE("wmgl tracking gl_hwnd=%p tid=%lu slot=%d\n", gl_hwnd, (unsigned long)tid, free_slot);
     }
     LeaveCriticalSection(&lock);
 
-    if (free_slot >= 0 && tid == GetCurrentThreadId())
+    if (is_new && free_slot >= 0 && tid == GetCurrentThreadId())
     {
         wmgl_update_view_covers(&wmgl_views[free_slot], NULL, FALSE);
         wmgl_sync_remote_children(gl_hwnd, TRUE);
@@ -2391,15 +2666,29 @@ void APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalformat, GLs
 __attribute__((target("ssse3")))
 static void pack_bgra_to_bgr_ssse3(const BYTE *s, BYTE *d, int w)
 {
-    const __m128i mask = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
-    while (w >= 6)
+    /* Pack 16 BGRA pixels (64B) into 3 non-overlapping 16B BGR stores (48B) to avoid Rosetta store-forwarding stalls. */
+    const __m128i m0a = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    const __m128i m0b = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 2, 4);
+    const __m128i m1a = _mm_setr_epi8(5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i m1b = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 2, 4, 5, 6, 8, 9);
+    const __m128i m2a = _mm_setr_epi8(10, 12, 13, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i m2b = _mm_setr_epi8(-1, -1, -1, -1, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14);
+
+    while (w >= 16)
     {
-        __m128i v = _mm_loadu_si128((const __m128i *)s);
-        __m128i p = _mm_shuffle_epi8(v, mask);
-        _mm_storeu_si128((__m128i *)d, p);
-        s += 16;
-        d += 12;
-        w -= 4;
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(s + 0));
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(s + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(s + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *)(s + 48));
+        __m128i out0 = _mm_or_si128(_mm_shuffle_epi8(v0, m0a), _mm_shuffle_epi8(v1, m0b));
+        __m128i out1 = _mm_or_si128(_mm_shuffle_epi8(v1, m1a), _mm_shuffle_epi8(v2, m1b));
+        __m128i out2 = _mm_or_si128(_mm_shuffle_epi8(v2, m2a), _mm_shuffle_epi8(v3, m2b));
+        _mm_storeu_si128((__m128i *)(d + 0), out0);
+        _mm_storeu_si128((__m128i *)(d + 16), out1);
+        _mm_storeu_si128((__m128i *)(d + 32), out2);
+        s += 64;
+        d += 48;
+        w -= 16;
     }
     while (w--)
     {
@@ -2411,10 +2700,39 @@ static void pack_bgra_to_bgr_ssse3(const BYTE *s, BYTE *d, int w)
     }
 }
 
+#define BGR_PACK_WORKERS 3
+struct bgr_pack_slice
+{
+    const BYTE *src_base;
+    BYTE *dst_base;
+    size_t src_stride;
+    size_t dst_stride;
+    int w;
+    int y0;
+    int y1;
+};
+
+static struct bgr_pack_slice bgr_slices[BGR_PACK_WORKERS];
+static PTP_WORK bgr_works[BGR_PACK_WORKERS];
+static BOOL bgr_pool_ready;
+
+static VOID CALLBACK bgr_pack_work_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK work)
+{
+    const struct bgr_pack_slice *sl = (const struct bgr_pack_slice *)ctx;
+    int dy;
+    (void)inst; (void)work;
+    for (dy = sl->y0; dy < sl->y1; dy++)
+    {
+        pack_bgra_to_bgr_ssse3(sl->src_base + (size_t)dy * sl->src_stride,
+                               sl->dst_base + (size_t)dy * sl->dst_stride,
+                               sl->w);
+    }
+}
+
 static BOOL readpixels_bgr_fast(GLint x, GLint y, GLsizei w, GLsizei h, void *pixels)
 {
     GLint pack_buf = 0, align = 4, row_len = 0, skip_rows = 0, skip_px = 0;
-    size_t need, row_px, dst_stride;
+    size_t need, row_px, src_stride, dst_stride;
     BYTE *dst_base;
     int dy;
 
@@ -2436,24 +2754,67 @@ static BOOL readpixels_bgr_fast(GLint x, GLint y, GLsizei w, GLsizei h, void *pi
     r_glGetIntegerv(GL_PACK_ROW_LENGTH_, &row_len);
     r_glGetIntegerv(GL_PACK_SKIP_ROWS_, &skip_rows);
     r_glGetIntegerv(GL_PACK_SKIP_PIXELS_, &skip_px);
-    r_glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    r_glPixelStorei(GL_PACK_ROW_LENGTH_, 0);
-    r_glPixelStorei(GL_PACK_SKIP_ROWS_, 0);
-    r_glPixelStorei(GL_PACK_SKIP_PIXELS_, 0);
+    if (align != 4) r_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    if (row_len != 0) r_glPixelStorei(GL_PACK_ROW_LENGTH_, 0);
+    if (skip_rows != 0) r_glPixelStorei(GL_PACK_SKIP_ROWS_, 0);
+    if (skip_px != 0) r_glPixelStorei(GL_PACK_SKIP_PIXELS_, 0);
     r_glReadPixels(x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE, bgr_scratch);
-    r_glPixelStorei(GL_PACK_ALIGNMENT, align);
-    r_glPixelStorei(GL_PACK_ROW_LENGTH_, row_len);
-    r_glPixelStorei(GL_PACK_SKIP_ROWS_, skip_rows);
-    r_glPixelStorei(GL_PACK_SKIP_PIXELS_, skip_px);
+    if (align != 4) r_glPixelStorei(GL_PACK_ALIGNMENT, align);
+    if (row_len != 0) r_glPixelStorei(GL_PACK_ROW_LENGTH_, row_len);
+    if (skip_rows != 0) r_glPixelStorei(GL_PACK_SKIP_ROWS_, skip_rows);
+    if (skip_px != 0) r_glPixelStorei(GL_PACK_SKIP_PIXELS_, skip_px);
 
     row_px = (row_len > 0) ? (size_t)row_len : (size_t)w;
+    src_stride = (size_t)w * 4;
     dst_stride = row_px * 3;
     if (align > 1) dst_stride = (dst_stride + (size_t)align - 1) & ~((size_t)align - 1);
     dst_base = (BYTE *)pixels + (size_t)skip_rows * dst_stride + (size_t)skip_px * 3;
 
+    if ((size_t)w * (size_t)h >= 524288 && h >= 16 && !prozess_endet())
+    {
+        int i;
+        if (!bgr_pool_ready)
+        {
+            bgr_pool_ready = TRUE;
+            for (i = 0; i < BGR_PACK_WORKERS; i++)
+            {
+                bgr_works[i] = CreateThreadpoolWork(bgr_pack_work_cb, &bgr_slices[i], NULL);
+                if (!bgr_works[i]) bgr_pool_ready = FALSE;
+            }
+            if (!bgr_pool_ready)
+            {
+                for (i = 0; i < BGR_PACK_WORKERS; i++)
+                {
+                    if (bgr_works[i]) { CloseThreadpoolWork(bgr_works[i]); bgr_works[i] = NULL; }
+                }
+            }
+        }
+        if (bgr_pool_ready)
+        {
+            int chunk = h / (BGR_PACK_WORKERS + 1);
+            for (i = 0; i < BGR_PACK_WORKERS; i++)
+            {
+                bgr_slices[i].src_base = bgr_scratch;
+                bgr_slices[i].dst_base = dst_base;
+                bgr_slices[i].src_stride = src_stride;
+                bgr_slices[i].dst_stride = dst_stride;
+                bgr_slices[i].w = w;
+                bgr_slices[i].y0 = (i + 1) * chunk;
+                bgr_slices[i].y1 = (i == BGR_PACK_WORKERS - 1) ? h : (i + 2) * chunk;
+                SubmitThreadpoolWork(bgr_works[i]);
+            }
+            for (dy = 0; dy < chunk; dy++)
+                pack_bgra_to_bgr_ssse3(bgr_scratch + (size_t)dy * src_stride, dst_base + (size_t)dy * dst_stride, w);
+            for (i = 0; i < BGR_PACK_WORKERS; i++)
+                WaitForThreadpoolWorkCallbacks(bgr_works[i], FALSE);
+            LeaveCriticalSection(&bgr_lock);
+            return TRUE;
+        }
+    }
+
     for (dy = 0; dy < h; dy++)
     {
-        const BYTE *s = bgr_scratch + (size_t)dy * (size_t)w * 4;
+        const BYTE *s = bgr_scratch + (size_t)dy * src_stride;
         BYTE *d = dst_base + (size_t)dy * dst_stride;
         pack_bgra_to_bgr_ssse3(s, d, w);
     }
@@ -3725,6 +4086,277 @@ static void patch_colorkey_module(HMODULE mod)
         TRACE("patched layered-window imports (%p)\n", (void *)mod);
 }
 
+typedef struct
+{
+    DWORD dwFlags;
+    BOOL  fEnable;
+    HRGN  hRgnBlur;
+    BOOL  fTransitionOnMaximized;
+} SE_DWM_BLURBEHIND;
+
+static HRESULT WINAPI se_DwmIsCompositionEnabled(BOOL *pfEnabled)
+{
+    if (debug_layered)
+    {
+        fprintf(stderr, "memdc_gl layered: DwmIsCompositionEnabled -> FALSE (colorkey_fix=%d)\n", colorkey_fix);
+        fflush(stderr);
+    }
+    if (pfEnabled) *pfEnabled = colorkey_fix ? FALSE : TRUE;
+    return S_OK;
+}
+
+static HRESULT WINAPI se_DwmEnableBlurBehindWindow(HWND hwnd, const SE_DWM_BLURBEHIND *pBlurBehind)
+{
+    if (debug_layered)
+    {
+        wchar_t cls[32] = { 0 };
+        if (hwnd) GetClassNameW(hwnd, cls, 31);
+        fprintf(stderr, "memdc_gl layered: DwmEnableBlurBehindWindow(%p '%ls' flags=%#lx enable=%d rgn=%p)\n",
+                hwnd, cls,
+                pBlurBehind ? (unsigned long)pBlurBehind->dwFlags : 0ul,
+                pBlurBehind ? (int)pBlurBehind->fEnable : -1,
+                pBlurBehind ? (void *)pBlurBehind->hRgnBlur : NULL);
+        fflush(stderr);
+    }
+    if (colorkey_fix && hwnd && IsWindow(hwnd) && pBlurBehind &&
+        (pBlurBehind->dwFlags & 1) && pBlurBehind->fEnable &&
+        (pBlurBehind->dwFlags & 2) && pBlurBehind->hRgnBlur)
+    {
+        HRGN copy = CreateRectRgn(0, 0, 0, 0);
+        if (copy)
+        {
+            if (CombineRgn(copy, pBlurBehind->hRgnBlur, NULL, RGN_COPY) != ERROR)
+            {
+                if (!SetWindowRgn(hwnd, copy, TRUE)) DeleteObject(copy);
+            }
+            else
+                DeleteObject(copy);
+        }
+    }
+    return S_OK;
+}
+
+static LRESULT (WINAPI *r_DispatchMessageW)(const MSG *);
+static BOOL (WINAPI *r_control_BitBlt)(HDC, int, int, int, int, HDC, int, int, DWORD);
+static int  (__fastcall *orig_RadialMenu_OnInitDialog)(void *);
+static void (__fastcall *orig_RadialMenu_ShowWindow)(void *, int);
+
+static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
+{
+    if (!wmgl_win_hook && wmgl_backstage && !prozess_endet())
+        ensure_wmgl_win_hook(lpMsg ? lpMsg->hwnd : NULL);
+    return (r_DispatchMessageW ? r_DispatchMessageW : DispatchMessageW)(lpMsg);
+}
+
+/* JRadialMenuDlg::OnInitDialog captures GetDC(GetDesktopWindow()) via BitBlt (control.dll+0x2ccfe0),
+ * which returns solid black (0x000000) on macOS winemac.drv. Fill with neutral light UI gray instead. */
+static BOOL WINAPI se_control_BitBlt(HDC hdcDst, int x, int y, int cx, int cy,
+                                     HDC hdcSrc, int x1, int y1, DWORD rop)
+{
+    if (colorkey_fix && hdcDst && hdcSrc && rop == SRCCOPY && cx > 0 && cy > 0)
+    {
+        HWND src_wnd = WindowFromDC(hdcSrc);
+        if (src_wnd && src_wnd == GetDesktopWindow())
+        {
+            static HBRUSH radial_bg_brush;
+            RECT rc = { x, y, x + cx, y + cy };
+            if (!radial_bg_brush)
+                radial_bg_brush = CreateSolidBrush(RGB(241, 242, 244));
+            FillRect(hdcDst, &rc, radial_bg_brush ? radial_bg_brush : (HBRUSH)(COLOR_BTNFACE + 1));
+            if (debug_layered)
+            {
+                fprintf(stderr, "memdc_gl layered: replaced desktop BitBlt %dx%d in control.dll\n", cx, cy);
+                fflush(stderr);
+            }
+            return TRUE;
+        }
+    }
+    return (r_control_BitBlt ? r_control_BitBlt : BitBlt)(hdcDst, x, y, cx, cy, hdcSrc, x1, y1, rop);
+}
+
+/* Apply circular annulus (outer circle minus inner hole) HRGN to JRadialMenuDlg::m_hWnd (+0x40)
+ * using JRadialMenuDlg's own outer radius (+0x1c8) and inner radius (+0x1cc).
+ * JRadialMenuDlg uses SetCapture(), so mouse tracking works even with the center hole cut out. */
+static void apply_radial_menu_dlg_rgn(void *self)
+{
+    HWND hwnd;
+    int r_out, r_in;
+    HRGN outer;
+
+    if (!self || !colorkey_fix) return;
+    hwnd = *(HWND *)((char *)self + 0x40);
+    r_out = *(int *)((char *)self + 0x1c8);
+    r_in = *(int *)((char *)self + 0x1cc);
+    if (!hwnd || !IsWindow(hwnd) || r_out < 16 || r_out > 2000) return;
+
+    outer = CreateEllipticRgn(0, 0, 2 * r_out, 2 * r_out);
+    if (!outer) return;
+    if (r_in > 4 && r_in < r_out - 4)
+    {
+        HRGN inner = CreateEllipticRgn(r_out - r_in, r_out - r_in, r_out + r_in, r_out + r_in);
+        if (inner)
+        {
+            CombineRgn(outer, outer, inner, RGN_DIFF);
+            DeleteObject(inner);
+        }
+    }
+    if (!SetWindowRgn(hwnd, outer, TRUE))
+        DeleteObject(outer);
+    if (debug_layered)
+    {
+        fprintf(stderr, "memdc_gl layered: applied JRadialMenuDlg ring rgn (hwnd=%p r_out=%d r_in=%d)\n",
+                hwnd, r_out, r_in);
+        fflush(stderr);
+    }
+}
+
+static int __fastcall se_RadialMenu_OnInitDialog(void *self)
+{
+    int ret = orig_RadialMenu_OnInitDialog(self);
+    apply_radial_menu_dlg_rgn(self);
+    return ret;
+}
+
+static void __fastcall se_RadialMenu_ShowWindow(void *self, int nCmdShow)
+{
+    if (nCmdShow != SW_HIDE)
+        apply_radial_menu_dlg_rgn(self);
+    orig_RadialMenu_ShowWindow(self, nCmdShow);
+}
+
+static void patch_dispatch_module(HMODULE mod)
+{
+    BYTE *b;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY *dd;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+
+    if (!mod || !wmgl_backstage) return;
+    b = (BYTE *)mod;
+    dos = (IMAGE_DOS_HEADER *)b;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dd->VirtualAddress) return;
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(b + dd->VirtualAddress); imp->Name; imp++)
+    {
+        IMAGE_THUNK_DATA *name, *iat;
+        if (_stricmp((char *)(b + imp->Name), "user32.dll")) continue;
+        name = (IMAGE_THUNK_DATA *)(b + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        iat = (IMAGE_THUNK_DATA *)(b + imp->FirstThunk);
+        for (; name->u1.AddressOfData; name++, iat++)
+        {
+            const char *fn;
+            DWORD alt;
+            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
+            fn = (const char *)((IMAGE_IMPORT_BY_NAME *)(b + name->u1.AddressOfData))->Name;
+            if (!strcmp(fn, "DispatchMessageW"))
+            {
+                if ((void *)iat->u1.Function == (void *)se_DispatchMessageW) break;
+                if (!r_DispatchMessageW) r_DispatchMessageW = (void *)iat->u1.Function;
+                if (VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &alt))
+                {
+                    iat->u1.Function = (ULONG_PTR)se_DispatchMessageW;
+                    VirtualProtect(&iat->u1.Function, sizeof(void *), alt, &alt);
+                    TRACE("patched DispatchMessageW (%p)\n", (void *)mod);
+                }
+                break;
+            }
+        }
+    }
+}
+
+static void patch_dwm_module(HMODULE mod)
+{
+    BYTE *b;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY *dd;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+    BOOL patched_any = FALSE;
+    void **vt;
+    void *fn_init, *fn_show;
+
+    if (!mod || !colorkey_fix) return;
+    b = (BYTE *)mod;
+    dos = (IMAGE_DOS_HEADER *)b;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dd->VirtualAddress)
+    {
+        for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(b + dd->VirtualAddress); imp->Name; imp++)
+        {
+            IMAGE_THUNK_DATA *name, *iat;
+            const char *dll_name = (const char *)(b + imp->Name);
+            BOOL is_dwm = (_stricmp(dll_name, "dwmapi.dll") == 0);
+            BOOL is_gdi = (_stricmp(dll_name, "gdi32.dll") == 0);
+            if (!is_dwm && !is_gdi) continue;
+            name = (IMAGE_THUNK_DATA *)(b + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+            iat = (IMAGE_THUNK_DATA *)(b + imp->FirstThunk);
+            for (; name->u1.AddressOfData; name++, iat++)
+            {
+                const char *fn;
+                void *rep = NULL;
+                DWORD alt;
+                if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
+                fn = (const char *)((IMAGE_IMPORT_BY_NAME *)(b + name->u1.AddressOfData))->Name;
+                if (is_dwm && !strcmp(fn, "DwmIsCompositionEnabled"))
+                    rep = (void *)se_DwmIsCompositionEnabled;
+                else if (is_dwm && !strcmp(fn, "DwmEnableBlurBehindWindow"))
+                    rep = (void *)se_DwmEnableBlurBehindWindow;
+                else if (is_gdi && !strcmp(fn, "BitBlt") && (void *)iat->u1.Function != (void *)se_control_BitBlt)
+                {
+                    if (!r_control_BitBlt) r_control_BitBlt = (void *)iat->u1.Function;
+                    rep = (void *)se_control_BitBlt;
+                }
+                if (!rep) continue;
+                if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &alt)) continue;
+                iat->u1.Function = (ULONG_PTR)rep;
+                VirtualProtect(&iat->u1.Function, sizeof(void *), alt, &alt);
+                patched_any = TRUE;
+            }
+        }
+    }
+    /* Hook JRadialMenuDlg vtable in control.dll so its square dialog gets a circular annulus region. */
+    vt = (void **)GetProcAddress(mod, "??_7JRadialMenuDlg@@6BJDialog@@@");
+    fn_init = (void *)GetProcAddress(mod, "?OnInitDialog@JRadialMenuDlg@@UEAAHXZ");
+    fn_show = (void *)GetProcAddress(mod, "?ShowWindow@JRadialMenuDlg@@UEAAXH@Z");
+    if (vt && fn_init && fn_show)
+    {
+        int s;
+        for (s = 0; s < 140; s++)
+        {
+            DWORD alt;
+            if (vt[s] == fn_init && !orig_RadialMenu_OnInitDialog)
+            {
+                if (VirtualProtect(&vt[s], sizeof(void *), PAGE_READWRITE, &alt))
+                {
+                    orig_RadialMenu_OnInitDialog = (int (__fastcall *)(void *))vt[s];
+                    vt[s] = (void *)se_RadialMenu_OnInitDialog;
+                    VirtualProtect(&vt[s], sizeof(void *), alt, &alt);
+                    TRACE("hooked JRadialMenuDlg::OnInitDialog vtable[%d]\n", s);
+                }
+            }
+            else if (vt[s] == fn_show && !orig_RadialMenu_ShowWindow)
+            {
+                if (VirtualProtect(&vt[s], sizeof(void *), PAGE_READWRITE, &alt))
+                {
+                    orig_RadialMenu_ShowWindow = (void (__fastcall *)(void *, int))vt[s];
+                    vt[s] = (void *)se_RadialMenu_ShowWindow;
+                    VirtualProtect(&vt[s], sizeof(void *), alt, &alt);
+                    TRACE("hooked JRadialMenuDlg::ShowWindow vtable[%d]\n", s);
+                }
+            }
+        }
+    }
+    if (patched_any)
+        TRACE("patched dwmapi/radial imports (%p)\n", (void *)mod);
+}
+
 static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFICATION_DATA *data, PVOID ctx)
 {
     (void)ctx;
@@ -3744,31 +4376,118 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
     {
         patch_jutil_hrerr((HMODULE)data->Loaded.DllBase);
     }
-    if (!is_system_dll_name(data->Loaded.BaseDllName->Buffer, data->Loaded.BaseDllName->Length))
+    if ((data->Loaded.BaseDllName->Length == 10 * sizeof(wchar_t) &&
+         _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"mfc140u.dll", 11) == 0) ||
+        (data->Loaded.BaseDllName->Length == 11 * sizeof(wchar_t) &&
+         _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"mfc140u.dll", 11) == 0) ||
+        (data->Loaded.BaseDllName->Length == 11 * sizeof(wchar_t) &&
+         _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"jengine.dll", 11) == 0))
+    {
+        patch_dispatch_module((HMODULE)data->Loaded.DllBase);
+    }
+    if ((data->Loaded.BaseDllName->Length == 11 * sizeof(wchar_t) &&
+         _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"control.dll", 11) == 0) ||
+        (data->Loaded.BaseDllName->Length == 7 * sizeof(wchar_t) &&
+         _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"hbr.dll", 7) == 0))
+    {
+        patch_dwm_module((HMODULE)data->Loaded.DllBase);
+    }
+    if (!win32u_layered_hooked && !is_system_dll_name(data->Loaded.BaseDllName->Buffer, data->Loaded.BaseDllName->Length))
     {
         patch_colorkey_module((HMODULE)data->Loaded.DllBase);
     }
 }
 
+static BOOL install_win32u_syscall_hook(HMODULE win32u, const char *name, void *detour, void **out_tramp)
+{
+    BYTE *target, *tramp;
+    DWORD old_prot;
+    uint64_t addr;
+
+    if (!win32u || !name || !detour || !out_tramp) return FALSE;
+    target = (BYTE *)GetProcAddress(win32u, name);
+    if (!target) return FALSE;
+    /* Verify Wine x64 syscall stub prologue:
+     *   0x00: 4c 8b d1                   mov %rcx, %r10
+     *   0x03: b8 XX XX 00 00             mov $num, %eax
+     *   0x08: f6 04 25 08 03 fe 7f 01    testb $1, 0x7ffe0308
+     * Total 16 bytes, zero RIP-relative offsets, zero branches. */
+    if (!(target[0] == 0x4c && target[1] == 0x8b && target[2] == 0xd1 &&
+          target[3] == 0xb8 && target[6] == 0x00 && target[7] == 0x00 &&
+          target[8] == 0xf6 && target[9] == 0x04 && target[10] == 0x25))
+        return FALSE;
+
+    tramp = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return FALSE;
+    memcpy(tramp, target, 16);
+    tramp[16] = 0xFF;
+    tramp[17] = 0x25;
+    tramp[18] = 0x00; tramp[19] = 0x00; tramp[20] = 0x00; tramp[21] = 0x00;
+    addr = (uint64_t)(uintptr_t)(target + 16);
+    memcpy(tramp + 22, &addr, 8);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 30);
+
+    if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &old_prot))
+    {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    *out_tramp = tramp;
+    target[0] = 0xFF;
+    target[1] = 0x25;
+    target[2] = 0x00; target[3] = 0x00; target[4] = 0x00; target[5] = 0x00;
+    addr = (uint64_t)(uintptr_t)detour;
+    memcpy(target + 6, &addr, 8);
+    target[14] = 0x90;
+    target[15] = 0x90;
+    VirtualProtect(target, 16, old_prot, &old_prot);
+    FlushInstructionCache(GetCurrentProcess(), target, 16);
+    TRACE("inline-hooked win32u!%s (%p -> %p, tramp=%p)\n", name, target, detour, tramp);
+    return TRUE;
+}
+
 static void trnsup_hook_einrichten(void)
 {
     static const wchar_t *const ck_dlls[] = {
-        L"Edge.exe", L"ToolkitPro2410vc170x64U.dll", L"control.dll", L"jengine.dll",
+        L"Edge.exe", L"mfc140u.dll", L"ToolkitPro2410vc170x64U.dll", L"control.dll", L"jengine.dll",
         L"partDcxdm.dll", L"partDcx.dll", L"draftDcx.dll", L"asmDcx.dll", L"psmDcx.dll",
         L"hbr.dll", L"cmdspt.dll", L"sheetvw.dvx", L"view.dvx"
     };
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    HMODULE win32u = GetModuleHandleW(L"win32u.dll");
     HMODULE trn = GetModuleHandleW(L"TRNSUP.dll");
     HMODULE svw = GetModuleHandleW(L"sheetvw.dvx");
     HMODULE jut = debug ? GetModuleHandleW(L"JUtil.dll") : NULL;
+    HMODULE ctl = GetModuleHandleW(L"control.dll");
+    HMODULE hbr = GetModuleHandleW(L"hbr.dll");
+    HMODULE mfc = GetModuleHandleW(L"mfc140u.dll");
+    HMODULE jen = GetModuleHandleW(L"jengine.dll");
     int i;
     if (trn) patch_trnsup_module(trn);
     if (svw) patch_sheetvw_module(svw);
     if (jut) patch_jutil_hrerr(jut);
-    for (i = 0; i < (int)(sizeof(ck_dlls) / sizeof(ck_dlls[0])); i++)
+    if (ctl) patch_dwm_module(ctl);
+    if (hbr) patch_dwm_module(hbr);
+    if (mfc) patch_dispatch_module(mfc);
+    if (jen) patch_dispatch_module(jen);
+    if (!win32u) win32u = LoadLibraryW(L"win32u.dll");
+    if (win32u)
     {
-        HMODULE m = GetModuleHandleW(ck_dlls[i]);
-        if (m) patch_colorkey_module(m);
+        BOOL ok1 = install_win32u_syscall_hook(win32u, "NtUserSetLayeredWindowAttributes",
+                                               (void *)se_SetLayeredWindowAttributes,
+                                               (void **)&r_NtUserSetLayeredWindowAttributes);
+        BOOL ok2 = install_win32u_syscall_hook(win32u, "NtUserUpdateLayeredWindow",
+                                               (void *)se_NtUserUpdateLayeredWindow,
+                                               (void **)&r_NtUserUpdateLayeredWindow);
+        win32u_layered_hooked = (ok1 && ok2);
+    }
+    if (!win32u_layered_hooked)
+    {
+        for (i = 0; i < (int)(sizeof(ck_dlls) / sizeof(ck_dlls[0])); i++)
+        {
+            HMODULE m = GetModuleHandleW(ck_dlls[i]);
+            if (m) patch_colorkey_module(m);
+        }
     }
     if (ntdll && !trnsup_dll_cookie)
     {
@@ -3837,14 +4556,14 @@ BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
     }
     if (ok && rc && !md && is_wmgl)
     {
-        static HDC last_vsync_dc;
+        static HWND last_vsync_hwnd;
         HWND glw = hdc ? WindowFromDC(hdc) : NULL;
         detect_wmgl();
-        if (r_SwapIntervalEXT && hdc != last_vsync_dc && !wmgl_vsync)
+        if (r_SwapIntervalEXT && glw && glw != last_vsync_hwnd && !wmgl_vsync)
         {
             int sr = r_SwapIntervalEXT(0);
             if (perf) { fprintf(stderr, "memdc_gl perf: wglSwapIntervalEXT(0) -> %d\n", sr); fflush(stderr); }
-            last_vsync_dc = hdc;
+            last_vsync_hwnd = glw;
         }
         if (wmgl_backstage && glw) wmgl_register_view(glw, hdc, rc);
     }
@@ -4624,6 +5343,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *rp = getenv("MEMDC_GL_REMOTE_POLL");
         const char *ckf = getenv("MEMDC_GL_COLORKEY_FIX");
         const char *hs = getenv("MEMDC_GL_HIDE_SHADOWS");
+        const char *olf = getenv("MEMDC_GL_OPAQUE_LAYERED_FAST");
         const char *dl = getenv("MEMDC_GL_DEBUG_LAYERED");
         const char *lm = getenv("MEMDC_GL_LAZY_MEMDC");
         const char *fbgr = getenv("MEMDC_GL_FAST_BGR");
@@ -4640,9 +5360,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         front_flush = fbuf && *fbuf && *fbuf != '0';
         wmgl_vsync = vs && *vs == '1';
         wmgl_backstage = !(wb && *wb == '0');
-        wmgl_remote_poll = rp && *rp && *rp != '0';
+        wmgl_remote_poll = !(rp && *rp == '0');
         colorkey_fix = !(ckf && *ckf == '0');
         hide_shadows = !(hs && *hs == '0');
+        opaque_layered_fast = !(olf && *olf == '0');
         debug_layered = dl && *dl && *dl != '0';
         lazy_memdc = !(lm && *lm == '0');
         fast_bgr = !(fbgr && *fbgr == '0');

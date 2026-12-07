@@ -20,7 +20,7 @@ GL_BACKEND="${SE_GL_BACKEND:-mesa}"
 D3D_BACKEND="${SE_D3D_BACKEND:-dxvk}"
 PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
 
-STATE="retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;gl=${GL_BACKEND};ui=snappy-v9;pdf=v3;profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric}"
+STATE="retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;gl=${GL_BACKEND};ui=snappy-v13;pdf=v3;profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 [ "$D3D_BACKEND" != "dxvk" ] && STATE="${STATE};d3d=${D3D_BACKEND}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -36,13 +36,26 @@ WINE_LIB="$(cd "$(dirname "$WINE")/.." && pwd)/lib/wine"
 [ -d "$WINE_LIB" ] || WINE_LIB="$(cd "$(dirname "$WINE")/.." && pwd)/Resources/wine/lib/wine"
 PD="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Program"
 
-# Check if state stamp matches AND deployed OpenGL wrapper matches build output.
+WRAPPER_GL_SRC=""
+for _cand_gl in "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "${SE_APP_RESOURCES:-}/dlls/opengl32.dll"; do
+  [ -f "$_cand_gl" ] && { WRAPPER_GL_SRC="$_cand_gl"; break; }
+done
+CUSTOM_D2D1_SRC=""
+for _cand_d2d in "$SE_ROOT/d2d1-build/out/d2d1.dll" "${SE_APP_RESOURCES:-}/dlls/d2d1.dll"; do
+  [ -f "$_cand_d2d" ] && { CUSTOM_D2D1_SRC="$_cand_d2d"; break; }
+done
+
+# Check if state stamp matches AND deployed OpenGL wrapper / Direct2D DLLs match build output.
 NEED_APPLY=0
 if [ "$OLD_STATE" != "$STATE" ] || ! ls "$FONTS_DIR"/selawk*.ttf >/dev/null 2>&1; then
   NEED_APPLY=1
 fi
-if [ -f "$SE_ROOT/opengl-wrapper/out/opengl32.dll" ] && [ -d "$PD" ] && \
-   ! cmp -s "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "$PD/opengl32.dll"; then
+if [ -n "$WRAPPER_GL_SRC" ] && [ -d "$PD" ] && \
+   ! cmp -s "$WRAPPER_GL_SRC" "$PD/opengl32.dll"; then
+  NEED_APPLY=1
+fi
+if [ -n "$CUSTOM_D2D1_SRC" ] && \
+   ! cmp -s "$CUSTOM_D2D1_SRC" "$WINEPREFIX/drive_c/windows/system32/d2d1.dll"; then
   NEED_APPLY=1
 fi
 if [ "$NEED_APPLY" = 0 ]; then
@@ -70,9 +83,9 @@ fi
 
 # Configure OpenGL backend (winemetalgl or mesa) next to Edge.exe.
 if [ -d "$PD" ]; then
-  if [ -f "$SE_ROOT/opengl-wrapper/out/opengl32.dll" ]; then
-    cmp -s "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "$PD/opengl32.dll" || \
-      cp -f "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "$PD/opengl32.dll"
+  if [ -n "$WRAPPER_GL_SRC" ]; then
+    cmp -s "$WRAPPER_GL_SRC" "$PD/opengl32.dll" || \
+      cp -f "$WRAPPER_GL_SRC" "$PD/opengl32.dll"
   fi
   if [ "$GL_BACKEND" = "winemetalgl" ]; then
     case "$WINE" in
@@ -99,7 +112,7 @@ if [ -d "$PD" ]; then
         cp -f "$WINE_LIB/x86_64-windows/winemetalgl.dll" "$WINEPREFIX/drive_c/windows/system32/winemetalgl.dll"
     fi
   else
-    for cand in "$SE_ROOT/opengl-wrapper/out/mesaogl32.dll" "$SE_ROOT/runtime/mesa-22.0.3/x64/opengl32.dll"; do
+    for cand in "$SE_ROOT/opengl-wrapper/out/mesaogl32.dll" "$SE_ROOT/runtime/mesa-22.0.3/x64/opengl32.dll" "$WINE_LIB/../zink/x86_64-windows/opengl32.dll"; do
       [ -f "$cand" ] || continue
       cmp -s "$cand" "$PD/mesaogl32.dll" || cp -f "$cand" "$PD/mesaogl32.dll"
       break
@@ -146,10 +159,10 @@ case "$WINE:$D3D_BACKEND" in
     ;;
 esac
 
-# Keep custom SVG-cached d2d1.dll in sync if built locally.
-if [ -f "$SE_ROOT/d2d1-build/out/d2d1.dll" ]; then
-  cmp -s "$SE_ROOT/d2d1-build/out/d2d1.dll" "$WINEPREFIX/drive_c/windows/system32/d2d1.dll" || \
-    cp -f "$SE_ROOT/d2d1-build/out/d2d1.dll" "$WINEPREFIX/drive_c/windows/system32/d2d1.dll"
+# Keep custom SVG-cached d2d1.dll in sync if built locally or bundled in app resources.
+if [ -n "$CUSTOM_D2D1_SRC" ]; then
+  cmp -s "$CUSTOM_D2D1_SRC" "$WINEPREFIX/drive_c/windows/system32/d2d1.dll" || \
+    cp -f "$CUSTOM_D2D1_SRC" "$WINEPREFIX/drive_c/windows/system32/d2d1.dll"
 fi
 
 # Ensure Solid Edge PS Printer PPD files exist in Wine's spool driver directories for PDF export.
@@ -271,7 +284,10 @@ with open(out_reg, "w", encoding="utf-8") as f:
 
     wv2_args = (
         "--no-sandbox --disable-gpu --disable-gpu-compositing --disable-direct-composition "
-        "--disable-d3d11 --disable-software-rasterizer --in-process-gpu "
+        "--disable-d3d11 --disable-software-rasterizer --num-raster-threads=4 "
+        "--disable-background-networking --disable-component-update --disable-sync "
+        "--disable-translate --disable-extensions --disable-default-apps --no-first-run "
+        "--disable-features=msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion "
         f"--high-dpi-support=1 --force-device-scale-factor={scale_wv2}"
     )
     for hive in ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"):
@@ -468,14 +484,7 @@ if [ ! -f "$WINEPREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko/xul.dll"
     fi
   done
 fi
-GECKO_SCALE="${SE_GECKO_SCALE:-}"
-if [ -z "$GECKO_SCALE" ]; then
-  if [ "$MAC_RETINA" = "y" ]; then
-    GECKO_SCALE="$("${PY[@]}" -c 'import sys; s = int(sys.argv[1]) / 96.0; print(f"{s:.1f}" if s.is_integer() else f"{s:.2f}".rstrip("0"))' "$DPI")"
-  else
-    GECKO_SCALE="1.0"
-  fi
-fi
+GECKO_SCALE="${SE_GECKO_SCALE:-1.0}"
 for _gecko_root in \
   "$WINEPREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko" \
   "$WINEPREFIX/drive_c/windows/syswow64/gecko/2.47.4/wine_gecko"; do

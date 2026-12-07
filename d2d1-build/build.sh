@@ -6,6 +6,9 @@
 #         release order in WIC render target (replaces patches/patch-d2d1.py), statistics (+d2dstat)
 #         → docs/threads-und-haenger.md
 #   0003  256-entry LRU rasterization cache + persistent NSVGrasterizer for SVG icons (D2D1_SVG_CACHE=0 disables)
+#   0004  CPU fast-path for WICBitmapRenderTarget SVG draws (D2D1_WIC_SVG_FASTPATH=0 disables)
+#   0005  Reuse existing GDI-compatible DXGI surface in ID2D1DCRenderTarget::BindDC when dimensions match
+#   0006  32-entry thread-affine WICBitmapRenderTarget GPU pool + lazy nsvgParse skipped on SVG cache hits
 #
 #   ./build.sh             builds out/d2d1.dll
 #   ./build.sh --install   builds and copies to prefix/…/system32/d2d1.dll (close Solid Edge first)
@@ -61,7 +64,10 @@ if [ ! -f "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch" ]; then
 fi
 ( cd "$W" && patch -p1 -s < "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch" \
           && patch -p1 -s < "$HIER/patches/0002-d2d1-geteiltes-d3d-geraet.patch" \
-          && patch -p1 -s < "$HIER/patches/0003-d2d1-svg-raster-cache.patch" )
+          && patch -p1 -s < "$HIER/patches/0003-d2d1-svg-raster-cache.patch" \
+          && patch -p1 -s < "$HIER/patches/0004-d2d1-wic-cpu-svg-fastpath.patch" \
+          && patch -p1 -s < "$HIER/patches/0005-d2d1-dc-binddc-reuse.patch" \
+          && patch -p1 -s < "$HIER/patches/0006-d2d1-wic-pool-and-lazy-svg.patch" )
 cp "$NANOSVG/nanosvg.h" "$NANOSVG/nanosvgrast.h" "$W/dlls/d2d1/"
 
 # 3. Headers from IDL files (some IDL fragments cannot be compiled standalone – harmless)

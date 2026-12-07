@@ -176,7 +176,8 @@ uebernehmen() {   # source target
 profil() {   # prefix
   local d n=""
   for d in "$1/drive_c/users/$TEMPLATE_USER" "$1/drive_c/users/$ME" "$1"/drive_c/users/*; do
-    [ -d "$d" ] && [ ! -L "$d" ] && [ "$(basename "$d")" != Public ] && { n="$(basename "$d")"; break; }
+    local bn="$(basename "$d")"
+    [ -d "$d" ] && [ ! -L "$d" ] && [ "$bn" != Public ] && [ "$bn" != Default ] && [ "$bn" != "All Users" ] && { n="$bn"; break; }
   done
   echo "${n:-$TEMPLATE_USER}"
 }
@@ -228,7 +229,7 @@ elif [ "$NOETIG" = 1 ]; then
   schritt "Copying Wine (Windows compatibility layer for Mac) into the app"
   if [ -d "$QUELLE/MetalSharp-Wine-x86_64.app" ]; then
     uebernehmen "$QUELLE/MetalSharp-Wine-x86_64.app" "$RES/MetalSharp-Wine-x86_64.app"
-    rm -rf "$RES/MetalSharp-Wine-x86_64.app"; mv "$RES/MetalSharp-Wine-x86_64.app.tmp" "$RES/MetalSharp-Wine-x86_64.app"
+    rm -rf "$RES/MetalSharp-Wine-x86_64.app" "$RES/wine"; mv "$RES/MetalSharp-Wine-x86_64.app.tmp" "$RES/MetalSharp-Wine-x86_64.app"
     WINE_BIN="$RES/MetalSharp-Wine-x86_64.app/Contents/MacOS"
   else
     uebernehmen "$QUELLE/wine" "$RES/wine"
@@ -268,11 +269,21 @@ elif [ "$NOETIG" = 1 ]; then
     PROG="drive_c/$(dirname "$(cat "$RES/edge-path.txt")")"
     for f in "$PROG/opengl32.dll" "$PROG/mesaogl32.dll" "$PROG/libgallium_wgl.dll" "$PROG/libglapi.dll" \
              drive_c/windows/system32/d2d1.dll drive_c/windows/system32/d3d11.dll drive_c/windows/system32/dxgi.dll \
-             drive_c/windows/system32/d3d10core.dll; do
+             drive_c/windows/system32/d3d10core.dll drive_c/windows/system32/winemetal.dll \
+             drive_c/windows/system32/winemetalgl.dll \
+             drive_c/windows/syswow64/d3d11.dll drive_c/windows/syswow64/dxgi.dll \
+             drive_c/windows/syswow64/d3d10core.dll drive_c/windows/syswow64/winemetal.dll; do
       if [ -f "$QUELLE/prefix/$f" ] && ! cmp -s "$QUELLE/prefix/$f" "$PREFIX/$f"; then
+        mkdir -p "$(dirname "$PREFIX/$f")"
         cp "$QUELLE/prefix/$f" "$PREFIX/$f"; echo "updated: $f"
       fi
     done
+    if [ ! -f "$PREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko/xul.dll" ] && \
+       [ -d "$QUELLE/prefix/drive_c/windows/system32/gecko" ]; then
+      mkdir -p "$PREFIX/drive_c/windows/system32"
+      cp -R "$QUELLE/prefix/drive_c/windows/system32/gecko" "$PREFIX/drive_c/windows/system32/"
+      echo "updated: drive_c/windows/system32/gecko"
+    fi
     for f in "$QUELLE/prefix/drive_c/windows/Fonts"/selawk*.ttf; do
       [ -f "$f" ] || continue
       bf="drive_c/windows/Fonts/$(basename "$f")"
@@ -311,6 +322,7 @@ _OVR_DPI="${SE_DPI-}"
 _OVR_RETINA_VP="${SE_RETINA_VIEWPORT-}"
 _OVR_FAST_FINISH="${SE_FAST_FINISH-}"
 _OVR_GL_BACKEND="${SE_GL_BACKEND-}"
+_OVR_D3D_BACKEND="${SE_D3D_BACKEND-}"
 _OVR_VULKAN_ICD="${SE_VULKAN_ICD-}"
 CONF_FILE="$ARBEIT/config.conf"
 if [ ! -f "$CONF_FILE" ] && [ -f "$RES/config.conf.default" ]; then
@@ -323,6 +335,7 @@ fi
 [ -n "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT="$_OVR_RETINA_VP"
 [ -n "$_OVR_FAST_FINISH" ] && SE_FAST_FINISH="$_OVR_FAST_FINISH"
 [ -n "$_OVR_GL_BACKEND" ] && SE_GL_BACKEND="$_OVR_GL_BACKEND"
+[ -n "$_OVR_D3D_BACKEND" ] && SE_D3D_BACKEND="$_OVR_D3D_BACKEND"
 [ -n "$_OVR_VULKAN_ICD" ] && SE_VULKAN_ICD="$_OVR_VULKAN_ICD"
 
 export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
@@ -335,7 +348,7 @@ case "$SE_PERF_PROFILE" in
     [ -z "$_OVR_DPI" ] && SE_DPI=144
     ;;
 esac
-unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_GL_BACKEND _OVR_VULKAN_ICD
+unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_GL_BACKEND _OVR_D3D_BACKEND _OVR_VULKAN_ICD
 
 export SE_RETINA_UI="${SE_RETINA_UI:-1}"
 export SE_DPI="${SE_DPI:-192}"
@@ -357,7 +370,11 @@ if [ -x "$RES/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ]; then
       export DYLD_FALLBACK_LIBRARY_PATH="$_MS_CONTENTS/lib/moltenvk-vkmt:$_MS_CONTENTS/lib/wine/x86_64-unix:$_MS_CONTENTS/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
       ;;
   esac
-  unset _MS_CONTENTS
+  _MS_CACHE="$PREFIX/drive_c/windows/temp/metal-cache"
+  mkdir -p "$_MS_CACHE" 2>/dev/null || true
+  export MTL_SHADER_CACHE_PATH="${MTL_SHADER_CACHE_PATH:-$_MS_CACHE}"
+  export DXMT_METAL_CACHE_PATH="${DXMT_METAL_CACHE_PATH:-$_MS_CACHE}"
+  unset _MS_CONTENTS _MS_CACHE
 else
   export SE_GL_BACKEND="${SE_GL_BACKEND:-mesa}"
   export SE_D3D_BACKEND="${SE_D3D_BACKEND:-dxvk}"

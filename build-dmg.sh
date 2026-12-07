@@ -29,6 +29,11 @@ FORMAT="${DMG_FORMAT:-ULFO}"   # ULFO = LZFSE (fast, good), ULMO = LZMA (smaller
 
 [ -f "$SE_EXE" ] || { echo "Edge.exe missing – run ./install.sh first." >&2; exit 1; }
 
+step "Ensure latest patches, custom DLLs, fonts, and Retina config are applied to prefix"
+"$WINESERVER" -k 2>/dev/null || true
+"$WINESERVER" -w 2>/dev/null || true
+"$SE_ROOT/apply-config.sh"
+
 step "Stop Wine so the prefix is idle"
 "$WINESERVER" -k 2>/dev/null || true
 "$WINESERVER" -w 2>/dev/null || true
@@ -44,8 +49,13 @@ cp "$SE_ROOT/config.conf" "$APP/Contents/Resources/config.conf.default"
 cp "$SE_ROOT/dxvk.conf" "$APP/Contents/Resources/dxvk.conf"
 cp "$SE_ROOT/apply-config.sh" "$APP/Contents/Resources/apply-config.sh"
 chmod +x "$APP/Contents/Resources/apply-config.sh"
+mkdir -p "$APP/Contents/Resources/dlls"
+[ -f "$SE_ROOT/opengl-wrapper/out/opengl32.dll" ] && cp "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "$APP/Contents/Resources/dlls/opengl32.dll"
+[ -f "$SE_ROOT/d2d1-build/out/d2d1.dll" ] && cp "$SE_ROOT/d2d1-build/out/d2d1.dll" "$APP/Contents/Resources/dlls/d2d1.dll"
 [ -f "$SE_ROOT/tools/init-se-printer.exe" ] && cp "$SE_ROOT/tools/init-se-printer.exe" "$APP/Contents/Resources/init-se-printer.exe"
-[ -f "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" ] && cp "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" "$APP/Contents/Resources/wine-gecko-2.47.4-x86_64.msi"
+if [ ! -f "$WINEPREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko/xul.dll" ] && [ -f "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" ]; then
+  cp "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" "$APP/Contents/Resources/wine-gecko-2.47.4-x86_64.msi"
+fi
 # "Solid Edge deinstallieren.app" – placed next to the app by the launcher in "installed" mode.
 D="$APP/Contents/Resources/Solid Edge deinstallieren.app"
 mkdir -p "$D/Contents/MacOS" "$D/Contents/Resources"
@@ -71,9 +81,14 @@ fi
 step "Copy prefix as template (APFS clone) and clean up"
 cp -cR "$WINEPREFIX" "$INHALT/prefix"
 P="$INHALT/prefix"
-U="$(basename "$(find "$P/drive_c/users" -mindepth 1 -maxdepth 1 -type d ! -name Public | head -1)")"
+if [ -n "${USER:-}" ] && [ -d "$P/drive_c/users/$USER" ]; then
+  U="$USER"
+else
+  U="$(basename "$(find "$P/drive_c/users" -mindepth 1 -maxdepth 1 -type d ! -name Public ! -name Default ! -name 'All Users' | head -1)")"
+fi
 echo "${SE_EXE#$WINEPREFIX/drive_c/}" > "$APP/Contents/Resources/edge-path.txt"
-rm -f "$P/.se-ready"
+rm -f "$P/.se-ready" "$P/.se-msync-cap" "$P/.se-config-state" "$P/winetricks.log"
+rm -f "$P/drive_c/users/$U/AppData/Roaming/Siemens/Solid Edge/Version 226/Customization/"*/*-LayoutCustom.xml 2>/dev/null || true
 # Remove temp files, logs, caches, installer cache, and drive links (which point to this machine).
 rm -rf "$P/drive_c/users/$U/AppData/Local/Temp/"* \
        "$P/drive_c/users/$U/Temp/"* \
@@ -84,7 +99,7 @@ rm -rf "$P/drive_c/users/$U/AppData/Local/Temp/"* \
        "$P/drive_c/users/$U/AppData/Roaming/Siemens/Solid Edge/Version 226/SEPDFScratch" \
        "$P/dosdevices" \
        "$P/drive_c/shaders" "$P/drive_c/secapture" "$P/drive_c/setrace" "$P/drive_c/skizze-test.par"   # Diagnostics (Mesa shader capture) / MCP image tool
-find "$P/drive_c/users/$U" -maxdepth 1 -type l -delete
+find "$P/drive_c/users" -mindepth 2 -maxdepth 2 -type l -delete
 find "$P/drive_c" -iname '*.log' -path '*Temp*' -delete 2>/dev/null || true
 
 step "Strip personal data (username, hostname, recent files lists, Mac paths, browser profiles)"

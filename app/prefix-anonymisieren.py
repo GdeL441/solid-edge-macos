@@ -212,8 +212,10 @@ for wurzel, ordner, dateien in os.walk(prefix):
             continue
         if n in dateien and os.path.isfile(p):
             # Skip content scanning of Siemens's own read-only program files (OSS credits like "Gilles Vollant"
-            # in zlib.dll / ReadMe_OSS.htm cause false positives when matching a user's first name).
-            if rel.startswith("drive_c/Program Files/Siemens/"):
+            # in zlib.dll / ReadMe_OSS.htm) and Wine Gecko's built-in spellcheck dictionaries (en-US.dic).
+            if (rel.startswith("drive_c/Program Files/Siemens/") or
+                rel.startswith("drive_c/windows/system32/gecko/") or
+                rel.startswith("drive_c/windows/syswow64/gecko/")):
                 continue
             try:
                 if t := datei_treffer(p):

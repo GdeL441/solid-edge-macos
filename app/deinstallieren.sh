@@ -181,7 +181,7 @@ Everything goes to the Trash – it is only permanently removed when you empty t
       END { exit !f }' <<<"$mit_env" && return 0
     # Additionally: programs running directly from the working folder or using the app's Wine (wineserver, wine,
     # Edge.exe by Unix path; .../SolidEdge2026/wine for installations prior to Nov. 2026).
-    grep -qF -e "$DATA/wine/" -e "$DATA/prefix/" ${APP:+-e "$APP/Contents/Resources/wine/"} <<<"$ohne_env"
+    grep -qF -e "$DATA/wine/" -e "$DATA/prefix/" ${APP:+-e "$APP/Contents/Resources/wine/" -e "$APP/Contents/Resources/MetalSharp-Wine-x86_64.app/"} <<<"$ohne_env"
   }
   while laeuft; do
     TEXT_L="Solid Edge is still running. Please quit Solid Edge (close all windows or File → Exit) and then click \"Check Again\"."

@@ -1,0 +1,447 @@
+diff -ruN orig/dlls/d2d1/d2d1_private.h wine-11.21/dlls/d2d1/d2d1_private.h
+--- a/dlls/d2d1/d2d1_private.h	2026-12-07 09:42:57
++++ b/dlls/d2d1/d2d1_private.h	2026-12-07 09:44:32
+@@ -256,11 +256,21 @@
+     unsigned int height;
+     unsigned int bpp;
+     unsigned char *cpu_svg_bgra;
++
++    DWORD pool_tid;
++    ID3D10Device1 *pool_d3d_device;
++    D2D1_PIXEL_FORMAT pool_pixel_format;
++    D2D1_RENDER_TARGET_USAGE pool_usage;
++    float pool_dpi_x;
++    float pool_dpi_y;
+ };
+ 
+ void d2d_device_context_set_wic_target(ID2D1RenderTarget *rt, struct d2d_wic_render_target *wic_rt);
++void d2d_device_context_reset_wic(ID2D1RenderTarget *rt);
+ BOOL d2d_wic_accept_svg_cpu(ID2D1RenderTarget *rt, unsigned char *bgra, unsigned int w, unsigned int h,
+         const D2D1_RECT_F *dst);
++struct d2d_wic_render_target *d2d_wic_pool_acquire(ID3D10Device1 *d3d_device,
++        IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc);
+ 
+ HRESULT d2d_wic_render_target_init(struct d2d_wic_render_target *render_target, ID2D1Factory1 *factory,
+         ID3D10Device1 *d3d_device, IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc);
+diff -ruN orig/dlls/d2d1/device.c wine-11.21/dlls/d2d1/device.c
+--- a/dlls/d2d1/device.c	2026-12-07 09:42:57
++++ b/dlls/d2d1/device.c	2026-12-07 09:44:32
+@@ -186,6 +186,26 @@
+     context->wic_rt = wic_rt;
+ }
+ 
++void d2d_device_context_reset_wic(ID2D1RenderTarget *rt)
++{
++    static const D2D1_MATRIX_3X2_F ident = {{{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}}};
++    struct d2d_device_context *context = CONTAINING_RECORD((ID2D1DeviceContext6 *)rt,
++            struct d2d_device_context, ID2D1DeviceContext6_iface);
++    context->drawing_state.antialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
++    context->drawing_state.textAntialiasMode = D2D1_TEXT_ANTIALIAS_MODE_DEFAULT;
++    context->drawing_state.tag1 = 0;
++    context->drawing_state.tag2 = 0;
++    context->drawing_state.transform = ident;
++    context->drawing_state.primitiveBlend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
++    context->drawing_state.unitMode = D2D1_UNIT_MODE_DIPS;
++    context->clip_stack.count = 0;
++    memset(&context->error, 0, sizeof(context->error));
++    context->wic_gpu_touched = FALSE;
++    context->wic_cpu_cleared = FALSE;
++    free(context->wic_cpu_svg_bgra);
++    context->wic_cpu_svg_bgra = NULL;
++}
++
+ BOOL d2d_wic_accept_svg_cpu(ID2D1RenderTarget *rt, unsigned char *bgra, unsigned int w, unsigned int h,
+         const D2D1_RECT_F *dst)
+ {
+diff -ruN orig/dlls/d2d1/factory.c wine-11.21/dlls/d2d1/factory.c
+--- a/dlls/d2d1/factory.c	2026-12-07 09:42:57
++++ b/dlls/d2d1/factory.c	2026-12-07 09:45:39
+@@ -411,14 +411,17 @@
+ 
+     TRACE("iface %p, target %p, desc %p, render_target %p.\n", iface, target, desc, render_target);
+ 
+-    if (!(object = calloc(1, sizeof(*object))))
+-        return E_OUTOFMEMORY;
+-
+     if (FAILED(hr = d2d_factory_get_device(factory, &device)))
+-    {
+-        free(object);
+         return hr;
++
++    if ((object = d2d_wic_pool_acquire(device, target, desc)))
++    {
++        *render_target = object->dxgi_target;
++        return S_OK;
+     }
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
+ 
+     if (FAILED(hr = d2d_wic_render_target_init(object, (ID2D1Factory1 *)iface, device, target, desc)))
+     {
+diff -ruN orig/dlls/d2d1/svg.c wine-11.21/dlls/d2d1/svg.c
+--- a/dlls/d2d1/svg.c	2026-12-07 09:42:57
++++ b/dlls/d2d1/svg.c	2026-12-07 09:45:39
+@@ -188,6 +188,10 @@
+     ID2D1Factory *factory;
+     D2D1_SIZE_F viewport;
+     char *xml;
++    size_t xml_len;
++    ULONGLONG hash1;
++    ULONGLONG hash2;
++    BOOL parse_failed;
+     NSVGimage *image;
+ };
+ 
+@@ -338,7 +342,7 @@
+ 
+ HRESULT d2d_svg_document_create(ID2D1RenderTarget *rt, IStream *stream, D2D1_SIZE_F viewport, void **out)
+ {
+-    size_t size = 0, capacity = 65536;
++    size_t size = 0, capacity = 4096;
+     struct svg_doc *doc;
+     char *buf, *tmp;
+     ULONG read;
+@@ -352,7 +356,7 @@
+         return E_OUTOFMEMORY;
+     for (;;)
+     {
+-        if (capacity - size < 4097)
++        if (capacity - size < 1025)
+         {
+             capacity *= 2;
+             if (!(tmp = realloc(buf, capacity)))
+@@ -379,20 +383,13 @@
+     doc->refcount = 1;
+     doc->viewport = viewport;
+     doc->xml = buf;
++    doc->xml_len = size;
++    svg_hash_xml(buf, size, &doc->hash1, &doc->hash2);
+ 
+-    /* nsvgParse() modifies its input, parse a copy. */
+-    if ((tmp = strdup(buf)))
+-    {
+-        doc->image = nsvgParse(tmp, "px", 96.0f);
+-        free(tmp);
+-    }
+-    if (!doc->image)
+-        WARN("Failed to parse SVG document.\n");
+-
+     ID2D1RenderTarget_GetFactory(rt, &doc->factory);
+     d2d_stat_event(D2D_STAT_SVG_DOC, 1, doc);
+ 
+-    TRACE("Created SVG document %p, %.8ex%.8e, image %p.\n", doc, viewport.width, viewport.height, doc->image);
++    TRACE("Created SVG document %p, %.8ex%.8e, xml_len %zu.\n", doc, viewport.width, viewport.height, size);
+     *out = doc;
+     return S_OK;
+ }
+@@ -416,17 +413,9 @@
+         WARN("Invalid SVG document %p.\n", iface);
+         return;
+     }
+-    if (!doc->image || doc->viewport.width <= 0.0f || doc->viewport.height <= 0.0f)
++    if (!doc->xml || doc->parse_failed || doc->viewport.width <= 0.0f || doc->viewport.height <= 0.0f)
+         return;
+ 
+-    img_w = doc->image->width;
+-    img_h = doc->image->height;
+-    if (img_w <= 0.0f || img_h <= 0.0f)
+-    {
+-        img_w = doc->viewport.width;
+-        img_h = doc->viewport.height;
+-    }
+-
+     /* Rasterise at device resolution. */
+     ID2D1RenderTarget_GetTransform(rt, &transform);
+     sx = sqrtf(transform._11 * transform._11 + transform._12 * transform._12);
+@@ -439,31 +428,51 @@
+     if (!w || !h || w > 8192 || h > 8192)
+         return;
+ 
+-    /* preserveAspectRatio="xMidYMid meet" */
+-    scale = fminf(w / img_w, h / img_h);
+-    tx = (w - img_w * scale) / 2.0f;
+-    ty = (h - img_h * scale) / 2.0f;
+-
+     InitOnceExecuteOnce(&svg_cache_once, svg_cache_init, NULL, NULL);
+     pixels = NULL;
+-    ULONGLONG h1 = 0, h2 = 0;
+-    size_t xml_len = doc->xml ? strlen(doc->xml) : 0;
+-    if (svg_cache_enabled && doc->xml)
+-    {
+-        svg_hash_xml(doc->xml, xml_len, &h1, &h2);
+-        pixels = svg_cache_lookup(h1, h2, xml_len, w, h, img_w, img_h, doc->viewport);
+-    }
++    if (svg_cache_enabled)
++        pixels = svg_cache_lookup(doc->hash1, doc->hash2, doc->xml_len, w, h, 0.0f, 0.0f, doc->viewport);
++
+     if (pixels)
+     {
+-        ULONG hits = InterlockedIncrement(&svg_cache_hits);
++        LONG hits = InterlockedIncrement((LONG *)&svg_cache_hits);
+         if (hits == 1 || hits % 50 == 0)
+-            TRACE_(d2dstat)("svg_cache hit=%lu miss=%lu.\n", hits, svg_cache_misses);
++            TRACE_(d2dstat)("svg_cache hit=%ld miss=%lu.\n", hits, svg_cache_misses);
+     }
+     else
+     {
+-        ULONG misses = InterlockedIncrement(&svg_cache_misses);
++        LONG misses;
++        if (!doc->image)
++        {
++            char *tmp = strdup(doc->xml);
++            if (tmp)
++            {
++                doc->image = nsvgParse(tmp, "px", 96.0f);
++                free(tmp);
++            }
++            if (!doc->image)
++            {
++                doc->parse_failed = TRUE;
++                WARN("Failed to parse SVG document.\n");
++                return;
++            }
++        }
++
++        img_w = doc->image->width;
++        img_h = doc->image->height;
++        if (img_w <= 0.0f || img_h <= 0.0f)
++        {
++            img_w = doc->viewport.width;
++            img_h = doc->viewport.height;
++        }
++        /* preserveAspectRatio="xMidYMid meet" */
++        scale = fminf(w / img_w, h / img_h);
++        tx = (w - img_w * scale) / 2.0f;
++        ty = (h - img_h * scale) / 2.0f;
++
++        misses = InterlockedIncrement((LONG *)&svg_cache_misses);
+         if (misses == 1 || misses % 50 == 0)
+-            TRACE_(d2dstat)("svg_cache hit=%lu miss=%lu.\n", svg_cache_hits, misses);
++            TRACE_(d2dstat)("svg_cache hit=%lu miss=%ld.\n", svg_cache_hits, misses);
+         if (!(pixels = calloc(w * h, 4)))
+             return;
+         EnterCriticalSection(&svg_rast_cs);
+@@ -490,8 +499,8 @@
+             p[2] = (r * a + 127) / 255;
+             p[3] = a;
+         }
+-        if (svg_cache_enabled && doc->xml)
+-            svg_cache_insert(h1, h2, xml_len, w, h, img_w, img_h, doc->viewport, pixels);
++        if (svg_cache_enabled)
++            svg_cache_insert(doc->hash1, doc->hash2, doc->xml_len, w, h, 0.0f, 0.0f, doc->viewport, pixels);
+     }
+ 
+     dst.left = 0.0f;
+diff -ruN orig/dlls/d2d1/wic_render_target.c wine-11.21/dlls/d2d1/wic_render_target.c
+--- a/dlls/d2d1/wic_render_target.c	2026-12-07 09:42:57
++++ b/dlls/d2d1/wic_render_target.c	2026-12-07 09:45:39
+@@ -153,6 +153,127 @@
+     return refcount;
+ }
+ 
++#define WIC_RT_POOL_CAP 32
++
++struct wic_pool_slot
++{
++    struct d2d_wic_render_target *rt;
++    ULONGLONG last_used;
++};
++
++static CRITICAL_SECTION wic_pool_cs;
++static CRITICAL_SECTION_DEBUG wic_pool_cs_debug =
++{
++    0, 0, &wic_pool_cs,
++    {&wic_pool_cs_debug.ProcessLocksList, &wic_pool_cs_debug.ProcessLocksList},
++    0, 0, {(DWORD_PTR)(__FILE__ ": wic_pool_cs")}
++};
++static CRITICAL_SECTION wic_pool_cs = {&wic_pool_cs_debug, -1, 0, 0, 0, 0};
++static struct wic_pool_slot wic_rt_pool[WIC_RT_POOL_CAP];
++static ULONGLONG wic_pool_clock;
++static LONG wic_pool_hits;
++
++static BOOL d2d_wic_pool_enabled(void)
++{
++    static LONG state = -1;
++    char buf[8];
++    LONG s;
++
++    if ((s = ReadNoFence(&state)) >= 0)
++        return s != 0;
++    s = 1;
++    if (GetEnvironmentVariableA("D2D1_WIC_POOL", buf, sizeof(buf)) && buf[0] == '0')
++        s = 0;
++    InterlockedExchange(&state, s);
++    return s != 0;
++}
++
++static void d2d_wic_destroy_final(struct d2d_wic_render_target *render_target)
++{
++    d2d_stat_refs(render_target->stat_device, "wic release start");
++    free(render_target->cpu_svg_bgra);
++    render_target->cpu_svg_bgra = NULL;
++    if (render_target->bitmap)
++    {
++        IWICBitmap_Release(render_target->bitmap);
++        render_target->bitmap = NULL;
++    }
++    ID3D10Texture2D_Release(render_target->readback_texture);
++    d2d_stat_refs(render_target->stat_device, "wic after readback");
++    IDXGISurface_Release(render_target->dxgi_surface);
++    d2d_stat_refs(render_target->stat_device, "wic after surface");
++    IUnknown_Release(render_target->dxgi_inner);
++    d2d_stat_event(D2D_STAT_WIC_RT, -1, render_target);
++    if (render_target->stat_device)
++    {
++        ULONG left = ID3D10Device1_Release(render_target->stat_device);
++        TRACE_(d2dstat)("wic_rt %p: d3d device %p refcount after all d2d releases: %lu.\n",
++                render_target, render_target->stat_device, left);
++    }
++    free(render_target);
++}
++
++static HRESULT d2d_wic_resolve_pixel_format(D2D1_PIXEL_FORMAT *pixel_format,
++        const WICPixelFormatGUID *wic_format);
++
++struct d2d_wic_render_target *d2d_wic_pool_acquire(ID3D10Device1 *d3d_device,
++        IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc)
++{
++    D2D1_PIXEL_FORMAT want_fmt;
++    WICPixelFormatGUID bitmap_format;
++    unsigned int w = 0, h = 0;
++    float dpi_x, dpi_y;
++    DWORD cur_tid;
++    struct d2d_wic_render_target *found = NULL;
++
++    if (!d2d_wic_pool_enabled() || !d3d_device || !bitmap || !desc)
++        return NULL;
++    if (FAILED(IWICBitmap_GetSize(bitmap, &w, &h)) || !w || !h || w > 1024 || h > 1024)
++        return NULL;
++    if (FAILED(IWICBitmap_GetPixelFormat(bitmap, &bitmap_format)))
++        return NULL;
++    want_fmt = desc->pixelFormat;
++    if (FAILED(d2d_wic_resolve_pixel_format(&want_fmt, &bitmap_format)))
++        return NULL;
++
++    dpi_x = desc->dpiX ? desc->dpiX : 96.0f;
++    dpi_y = desc->dpiY ? desc->dpiY : 96.0f;
++    cur_tid = GetCurrentThreadId();
++
++    EnterCriticalSection(&wic_pool_cs);
++    for (int i = 0; i < WIC_RT_POOL_CAP; ++i)
++    {
++        struct d2d_wic_render_target *rt = wic_rt_pool[i].rt;
++        if (!rt) continue;
++        if (rt->pool_tid == cur_tid && rt->pool_d3d_device == d3d_device &&
++                rt->width == w && rt->height == h &&
++                rt->pool_pixel_format.format == want_fmt.format &&
++                rt->pool_pixel_format.alphaMode == want_fmt.alphaMode &&
++                rt->pool_usage == desc->usage &&
++                rt->pool_dpi_x == dpi_x && rt->pool_dpi_y == dpi_y)
++        {
++            found = rt;
++            wic_rt_pool[i].rt = NULL;
++            wic_rt_pool[i].last_used = 0;
++            break;
++        }
++    }
++    LeaveCriticalSection(&wic_pool_cs);
++
++    if (found)
++    {
++        LONG hits = InterlockedIncrement(&wic_pool_hits);
++        found->refcount = 1;
++        found->bitmap = bitmap;
++        IWICBitmap_AddRef(bitmap);
++        found->cpu_svg_bgra = NULL;
++        d2d_device_context_reset_wic(found->dxgi_target);
++        if (hits == 1 || hits % 50 == 0)
++            TRACE_(d2dstat)("wic_rt_pool hits=%ld.\n", hits);
++    }
++    return found;
++}
++
+ static ULONG STDMETHODCALLTYPE d2d_wic_render_target_Release(IUnknown *iface)
+ {
+     struct d2d_wic_render_target *render_target = impl_from_IUnknown(iface);
+@@ -162,24 +283,52 @@
+ 
+     if (!refcount)
+     {
+-        /* Release the DXGI surface before the inner render target: the latter may hold the last reference
+-         * to the D3D device, and DXVK 1.10 resources do not keep their device alive. */
+-        d2d_stat_refs(render_target->stat_device, "wic release start");
++        struct d2d_wic_render_target *evicted = NULL;
++
+         free(render_target->cpu_svg_bgra);
+-        IWICBitmap_Release(render_target->bitmap);
+-        ID3D10Texture2D_Release(render_target->readback_texture);
+-        d2d_stat_refs(render_target->stat_device, "wic after readback");
+-        IDXGISurface_Release(render_target->dxgi_surface);
+-        d2d_stat_refs(render_target->stat_device, "wic after surface");
+-        IUnknown_Release(render_target->dxgi_inner);
+-        d2d_stat_event(D2D_STAT_WIC_RT, -1, render_target);
+-        if (render_target->stat_device)
++        render_target->cpu_svg_bgra = NULL;
++        if (render_target->bitmap)
+         {
+-            ULONG left = ID3D10Device1_Release(render_target->stat_device);
+-            TRACE_(d2dstat)("wic_rt %p: d3d device %p refcount after all d2d releases: %lu.\n",
+-                    render_target, render_target->stat_device, left);
++            IWICBitmap_Release(render_target->bitmap);
++            render_target->bitmap = NULL;
+         }
+-        free(render_target);
++
++        if (d2d_wic_pool_enabled() && render_target->pool_d3d_device &&
++                render_target->pool_tid == GetCurrentThreadId() &&
++                render_target->width <= 1024 && render_target->height <= 1024)
++        {
++            int slot = -1, oldest_slot = 0;
++            ULONGLONG oldest = (ULONGLONG)-1;
++
++            EnterCriticalSection(&wic_pool_cs);
++            for (int i = 0; i < WIC_RT_POOL_CAP; ++i)
++            {
++                if (!wic_rt_pool[i].rt)
++                {
++                    slot = i;
++                    break;
++                }
++                if (wic_rt_pool[i].last_used < oldest)
++                {
++                    oldest = wic_rt_pool[i].last_used;
++                    oldest_slot = i;
++                }
++            }
++            if (slot < 0)
++            {
++                evicted = wic_rt_pool[oldest_slot].rt;
++                slot = oldest_slot;
++            }
++            wic_rt_pool[slot].rt = render_target;
++            wic_rt_pool[slot].last_used = ++wic_pool_clock;
++            LeaveCriticalSection(&wic_pool_cs);
++
++            if (evicted)
++                d2d_wic_destroy_final(evicted);
++            return 0;
++        }
++
++        d2d_wic_destroy_final(render_target);
+     }
+ 
+     return refcount;
+@@ -357,6 +506,12 @@
+ 
+     render_target->bitmap = bitmap;
+     IWICBitmap_AddRef(bitmap);
++    render_target->pool_tid = GetCurrentThreadId();
++    render_target->pool_d3d_device = d3d_device;
++    render_target->pool_pixel_format = rt_desc.pixelFormat;
++    render_target->pool_usage = desc->usage;
++    render_target->pool_dpi_x = desc->dpiX ? desc->dpiX : 96.0f;
++    render_target->pool_dpi_y = desc->dpiY ? desc->dpiY : 96.0f;
+     d2d_device_context_set_wic_target(render_target->dxgi_target, render_target);
+     if (TRACE_ON(d2dstat))
+     {

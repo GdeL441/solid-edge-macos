@@ -1,0 +1,35 @@
+--- a/dlls/d2d1/dc_render_target.c
++++ b/dlls/d2d1/dc_render_target.c
+@@ -737,8 +737,32 @@ static HRESULT STDMETHODCALLTYPE d2d_dc_render_target_BindDC(ID2D1DCRenderTarget
+     ID2D1RenderTarget_QueryInterface(render_target->dxgi_target, &IID_ID2D1DeviceContext, (void **)&context);
+ 
+     bitmap_size.width = rect->right - rect->left;
+     bitmap_size.height = rect->bottom - rect->top;
++
++    if (render_target->dxgi_surface && bitmap_size.width > 0 && bitmap_size.height > 0)
++    {
++        struct d2d_device_context *ctx_impl = CONTAINING_RECORD((ID2D1DeviceContext6 *)context,
++                struct d2d_device_context, ID2D1DeviceContext6_iface);
++        if (ctx_impl->target.type == D2D_TARGET_BITMAP && ctx_impl->target.bitmap
++                && ctx_impl->target.bitmap->rtv
++                && ctx_impl->target.bitmap->pixel_size.width == bitmap_size.width
++                && ctx_impl->target.bitmap->pixel_size.height == bitmap_size.height)
++        {
++            static const float zero_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++            ID3D11DeviceContext *d3d_ctx = NULL;
++            ID3D11Device1_GetImmediateContext(ctx_impl->d3d_device, &d3d_ctx);
++            if (d3d_ctx)
++            {
++                ID3D11DeviceContext_ClearRenderTargetView(d3d_ctx, ctx_impl->target.bitmap->rtv, zero_color);
++                ID3D11DeviceContext_Release(d3d_ctx);
++            }
++            ID2D1DeviceContext_Release(context);
++            render_target->hdc = hdc;
++            render_target->dst_rect = *rect;
++            return S_OK;
++        }
++    }
+ 
+     memset(&bitmap_desc, 0, sizeof(bitmap_desc));
+     bitmap_desc.pixelFormat = render_target->desc.pixelFormat;
+     bitmap_desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW |

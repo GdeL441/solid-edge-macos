@@ -111,7 +111,11 @@ case "$SE_RUNTIME" in
         export DYLD_FALLBACK_LIBRARY_PATH="$_MS_CONTENTS/lib/moltenvk-vkmt:$_MS_CONTENTS/lib/wine/x86_64-unix:$_MS_CONTENTS/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
         ;;
     esac
-    unset _MS_CONTENTS
+    _MS_CACHE="$WINEPREFIX/drive_c/windows/temp/metal-cache"
+    mkdir -p "$_MS_CACHE" 2>/dev/null || true
+    export MTL_SHADER_CACHE_PATH="${MTL_SHADER_CACHE_PATH:-$_MS_CACHE}"
+    export DXMT_METAL_CACHE_PATH="${DXMT_METAL_CACHE_PATH:-$_MS_CACHE}"
+    unset _MS_CONTENTS _MS_CACHE
     ;;
 esac
 

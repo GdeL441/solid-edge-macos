@@ -17,7 +17,7 @@ WV2_SCALE="1"
 if [ "${SE_RETINA_UI:-1}" = "1" ]; then
   WV2_SCALE="$(python3 -c 'import sys; print(f"{int(sys.argv[1])/96.0:g}")' "${SE_DPI:-192}")"
 fi
-WV2_ARGS="--no-sandbox --disable-gpu --disable-gpu-compositing --disable-direct-composition --disable-d3d11 --disable-software-rasterizer --in-process-gpu --high-dpi-support=1 --force-device-scale-factor=$WV2_SCALE"
+WV2_ARGS="--no-sandbox --disable-gpu --disable-gpu-compositing --disable-direct-composition --disable-d3d11 --disable-software-rasterizer --num-raster-threads=4 --disable-background-networking --disable-component-update --disable-sync --disable-translate --disable-extensions --disable-default-apps --no-first-run --disable-features=msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion --high-dpi-support=1 --force-device-scale-factor=$WV2_SCALE"
 for h in HKCU HKLM; do
   "$WINE" reg add "$h\\Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments" /v Edge.exe /t REG_SZ /d "$WV2_ARGS" /f >/dev/null
 done
