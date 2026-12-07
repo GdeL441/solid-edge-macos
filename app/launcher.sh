@@ -453,4 +453,4 @@ for arg in "$@"; do
 done
 echo "msync: ${SE_MSYNC_STATUS:-unavailable} ($WINE_BIN)"
 schritt "Starting Windows environment (Wine) and loading Solid Edge – the Solid Edge splash screen will follow shortly"
-exec "$WINE_BIN/wine" "$EDGE" "${WINE_ARGS[@]}"
+exec "$WINE_BIN/wine" "$EDGE" ${WINE_ARGS[@]+"${WINE_ARGS[@]}"}

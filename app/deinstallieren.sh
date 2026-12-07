@@ -26,15 +26,16 @@ OHNE_RUECKFRAGE="${SE_OHNE_RUECKFRAGE:-}"
 # frage <text> <cancel-button> <ok-button>: returns 0 if the ok-button was chosen.
 frage() {
   local antwort
-  antwort="$(osascript - "$TITEL" "$1" "$2" "$3" "${SE_DIALOG_AUFGEBEN:-0}" 2>/dev/null <<'EOF'
+  antwort="$(osascript - "$TITEL" "$1" "$2" "$3" "${SE_DIALOG_AUFGEBEN:-0}" 2>>"${TMPDIR:-/tmp}/solidedge-uninstall.log" <<'EOF'
 on run argv
   set {titel, txt, nein, ja, aufgeben} to argv
+  activate
   if (aufgeben as integer) > 0 then
     set r to display dialog txt with title titel buttons {nein, ja} default button 1 cancel button 1 with icon caution giving up after (aufgeben as integer)
+    if gave up of r then return ""
   else
     set r to display dialog txt with title titel buttons {nein, ja} default button 1 cancel button 1 with icon caution
   end if
-  if gave up of r then return ""
   return button returned of r
 end run
 EOF
@@ -49,10 +50,10 @@ on run argv
   set {titel, txt, nein, ja, aufgeben} to argv
   if (aufgeben as integer) > 0 then
     set r to display dialog txt with title titel buttons {nein, ja} default button 2 cancel button 1 with icon caution giving up after (aufgeben as integer)
+    if gave up of r then return ""
   else
     set r to display dialog txt with title titel buttons {nein, ja} default button 2 cancel button 1 with icon caution
   end if
-  if gave up of r then return ""
   return button returned of r
 end run
 EOF
@@ -191,8 +192,20 @@ Everything goes to the Trash – it is only permanently removed when you empty t
   done
 fi
 
-# --- Move to Trash: first via Finder (supports "Put Back"), otherwise /usr/bin/trash --------------------------------
-FEHLER="$(osascript - "${ZIELE[@]}" 2>&1 >/dev/null <<'EOF'
+# --- Move to Trash: prefer /usr/bin/trash (no Finder Automation permission needed), fallback to Finder --------------
+FEHLER=""
+RC=0
+if [ -x /usr/bin/trash ]; then
+  FEHLER="$(/usr/bin/trash "${ZIELE[@]}" 2>&1)" || RC=$?
+else
+  RC=1
+fi
+if [ "$RC" -ne 0 ]; then
+  REST=()
+  for z in "${ZIELE[@]}"; do [ -e "$z" ] && REST+=("$z"); done
+  if [ "${#REST[@]}" -gt 0 ]; then
+    RC=0
+    FEHLER="$(osascript - "${REST[@]}" 2>&1 >/dev/null <<'EOF'
 on run argv
   set liste to {}
   repeat with p in argv
@@ -201,32 +214,28 @@ on run argv
   tell application "Finder" to delete liste
 end run
 EOF
-)"
-RC=$?
-if [ "$RC" -ne 0 ]; then
-  echo "Finder: $FEHLER" >&2
-  # Whatever Finder already moved is gone – only pass the remainder.
-  REST=()
-  for z in "${ZIELE[@]}"; do [ -e "$z" ] && REST+=("$z"); done
-  if [ "${#REST[@]}" -gt 0 ]; then
-    if [ -x /usr/bin/trash ] && /usr/bin/trash "${REST[@]}"; then
-      :
-    else
-      case "$FEHLER" in
-        *-1743*|*"nicht berechtigt"*|*"Not authorized"*)
-          GRUND="macOS did not allow the app to control Finder. Please allow Finder under System Settings → Privacy & Security → Automation for \"$TITEL\" and open the app again." ;;
-        *)
-          GRUND="Error: $FEHLER
+)" || RC=$?
+    if [ "$RC" -ne 0 ]; then
+      echo "Uninstall trash error: $FEHLER" >>"${TMPDIR:-/tmp}/solidedge-uninstall.log"
+      REST2=()
+      for z in "${REST[@]}"; do [ -e "$z" ] && REST2+=("$z"); done
+      if [ "${#REST2[@]}" -gt 0 ]; then
+        case "$FEHLER" in
+          *-1743*|*"nicht berechtigt"*|*"Not authorized"*)
+            GRUND="macOS did not allow the app to control Finder. Please allow Finder under System Settings → Privacy & Security → Automation for \"$TITEL\" and open the app again." ;;
+          *)
+            GRUND="Error: $FEHLER
 If macOS denied access to Finder: System Settings → Privacy & Security → Automation → \"$TITEL\" → allow Finder." ;;
-      esac
-      LISTE_R=""; for z in "${REST[@]}"; do LISTE_R+="• $(anzeige "$z")"$'\n'; done
-      meldung "Solid Edge could not be moved to the Trash. Nothing was deleted.
+        esac
+        LISTE_R=""; for z in "${REST2[@]}"; do LISTE_R+="• $(anzeige "$z")"$'\n'; done
+        meldung "Solid Edge could not be moved to the Trash. Nothing was deleted.
 
 $GRUND
 
 Alternatively, drag these items to the Trash yourself in Finder:
 $LISTE_R"
-      exit 1
+        exit 1
+      fi
     fi
   fi
 fi
