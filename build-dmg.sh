@@ -41,7 +41,13 @@ step "Stop Wine so the prefix is idle"
 step "Create bundle skeleton ($APP)"
 rm -rf "$SE_ROOT/build" "$INHALT"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$INHALT"
-cp "$SE_ROOT/app/launcher.sh" "$APP/Contents/MacOS/SolidEdge2026"
+cp "$SE_ROOT/app/launcher.sh" "$APP/Contents/MacOS/launcher.sh"
+chmod +x "$APP/Contents/MacOS/launcher.sh"
+if command -v clang >/dev/null 2>&1 && [ -f "$SE_ROOT/app/SolidEdge2026.m" ]; then
+  clang -arch x86_64 -O2 -fobjc-arc -framework Cocoa "$SE_ROOT/app/SolidEdge2026.m" -o "$APP/Contents/MacOS/SolidEdge2026"
+else
+  cp "$SE_ROOT/app/launcher.sh" "$APP/Contents/MacOS/SolidEdge2026"
+fi
 chmod +x "$APP/Contents/MacOS/SolidEdge2026"
 cp "$SE_ROOT/app/Info.plist" "$APP/Contents/Info.plist"
 cp "$SE_ROOT/app/warten.js" "$APP/Contents/Resources/warten.js"   # Progress window on startup
@@ -70,6 +76,7 @@ step "Copy Wine runtime (APFS clone)"
 if [ "$SE_RUNTIME" = "metalsharp-x64" ] && [ -d "$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app" ]; then
   cp -cR "$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app" "$INHALT/MetalSharp-Wine-x86_64.app"
   cp "$SE_ROOT/app/Wine-Info.plist" "$SE_ROOT/app/wine-umbenennen.sh" "$APP/Contents/Resources/"
+  "$SE_ROOT/app/wine-umbenennen.sh" "$INHALT/MetalSharp-Wine-x86_64.app/Contents" "$SE_ROOT/app/Wine-Info.plist" "$APP/Contents/Resources/AppIcon.icns"
 else
   cp -cR "$SE_ROOT/runtime/Wine Staging.app/Contents/Resources/wine" "$INHALT/wine"
   # Dock name "Solid Edge 2026" instead of "wine" (rationale in app/wine-umbenennen.sh). Script and template are

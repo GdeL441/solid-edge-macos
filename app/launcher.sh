@@ -431,11 +431,15 @@ if [ -x "$RES/apply-config.sh" ]; then
   WINE="$WINE_BIN/wine" WINESERVER="$WINE_BIN/wineserver" SE_APP_RESOURCES="$RES" "$RES/apply-config.sh"
 fi
 
-# Dock name "Solid Edge 2026" instead of "wine" (app/wine-umbenennen.sh): build-dmg.sh already builds Wine this way;
-# apply here for Wine from older packages. Fast if already done.
+# Dock name "Solid Edge 2026" instead of "wine" or "MetalSharp Wine" (app/wine-umbenennen.sh): build-dmg.sh already
+# configures Wine this way; apply here for older packages. Fast if already done.
 if [ -x "$RES/wine-umbenennen.sh" ] && [ -w "$RES/wine/lib/wine" ] \
    && { [ ! -L "$RES/wine/lib/wine/x86_64-unix" ] || ! cmp -s "$RES/Wine-Info.plist" "$RES/wine/lib/wine/Solid Edge 2026.app/Info.plist"; }; then
   "$RES/wine-umbenennen.sh" "$RES/wine" "$RES/Wine-Info.plist" "$RES/AppIcon.icns" && echo "Dock name configured"
+fi
+if [ -x "$RES/wine-umbenennen.sh" ] && [ -w "$RES/MetalSharp-Wine-x86_64.app/Contents/lib/wine" ] \
+   && { [ ! -L "$RES/MetalSharp-Wine-x86_64.app/Contents/lib/wine/x86_64-unix" ] || ! cmp -s "$RES/Wine-Info.plist" "$RES/MetalSharp-Wine-x86_64.app/Contents/lib/wine/Solid Edge 2026.app/Info.plist"; }; then
+  "$RES/wine-umbenennen.sh" "$RES/MetalSharp-Wine-x86_64.app/Contents" "$RES/Wine-Info.plist" "$RES/AppIcon.icns" && echo "Dock name configured (MetalSharp)"
 fi
 [ -n "${SE_NUR_EINRICHTEN:-}" ] && { echo "Set up ($MODUS)."; exit 0; }
 unset SE_MODUS SE_NUR_EINRICHTEN
@@ -444,6 +448,9 @@ EDGE="$PREFIX/drive_c/$(cat "$RES/edge-path.txt")"
 cd "$(dirname "$EDGE")"
 WINE_ARGS=()
 for arg in "$@"; do
+  case "$arg" in
+    -psn_*) continue ;;
+  esac
   if [ "${arg#/}" != "$arg" ] && [ -e "$arg" ]; then
     win_arg="$("$WINE_BIN/winepath" -w "$arg" 2>/dev/null || printf '%s' "$arg")"
     WINE_ARGS+=("$win_arg")
@@ -451,6 +458,10 @@ for arg in "$@"; do
     WINE_ARGS+=("$arg")
   fi
 done
+# If Solid Edge is already running and files were opened from Finder, forward directly without restarting config/wait UI.
+if [ "${#WINE_ARGS[@]}" -gt 0 ] && pgrep -qf 'Program[/\\]Edge\.exe' 2>/dev/null; then
+  exec "$WINE_BIN/wine" "$EDGE" "${WINE_ARGS[@]}"
+fi
 echo "msync: ${SE_MSYNC_STATUS:-unavailable} ($WINE_BIN)"
 schritt "Starting Windows environment (Wine) and loading Solid Edge – the Solid Edge splash screen will follow shortly"
 exec "$WINE_BIN/wine" "$EDGE" ${WINE_ARGS[@]+"${WINE_ARGS[@]}"}
