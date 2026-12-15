@@ -23,19 +23,14 @@ L="$W/lib/wine"; NAME="Solid Edge 2026.app"; A="$L/$NAME"
   [ -e "$W/lib/share" ] || ln -s ../share "$W/lib/share"
   cmp -s "$PLIST" "$A/Info.plist" || cp "$PLIST" "$A/Info.plist"
   if [ -n "$ICON" ] && [ -f "$ICON" ]; then cmp -s "$ICON" "$A/AppIcon.icns" || cp "$ICON" "$A/AppIcon.icns"; fi
-  # If $W is inside a .app/Contents (MetalSharp-Wine-x86_64.app/Contents), also update its outer Info.plist & icon
-  # so macOS Dock / Cmd-Tab / menu bar show "Solid Edge 2026" instead of "MetalSharp Wine" or "wine".
-  if [ -f "$W/Info.plist" ] && [ -d "$W/MacOS" ]; then
-    rm -rf "$W/_CodeSignature"
-    [ -e "$W/bin" ] || ln -s MacOS "$W/bin"
-    if [ -n "$ICON" ] && [ -f "$ICON" ]; then
-      mkdir -p "$W/Resources"
-      cmp -s "$ICON" "$W/Resources/AppIcon.icns" || cp "$ICON" "$W/Resources/AppIcon.icns"
+  # If $A/wine was signed (e.g. MetalSharp Wine), adding Info.plist invalidates its embedded signature unless
+  # re-signed ad-hoc with its original entitlements preserved.
+  if [ -f "$A/wine" ] && codesign -dv "$A/wine" >/dev/null 2>&1; then
+    ENT_TMP="$(mktemp /tmp/wine-ent.XXXXXX)"
+    if codesign -d --entitlements :- "$A/wine" > "$ENT_TMP" 2>/dev/null && [ -s "$ENT_TMP" ]; then
+      codesign --force --sign - --entitlements "$ENT_TMP" "$A/wine" >/dev/null 2>&1
+    else
+      codesign --force --sign - "$A/wine" >/dev/null 2>&1
     fi
-    /usr/libexec/PlistBuddy -c "Set :CFBundleName Solid Edge 2026" "$W/Info.plist" 2>/dev/null || true
-    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Solid Edge 2026" "$W/Info.plist" 2>/dev/null || true
-    /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile AppIcon" "$W/Info.plist" 2>/dev/null || true
-    /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$W/Info.plist" 2>/dev/null || true
-    /usr/libexec/PlistBuddy -c "Set :LSUIElement 1" "$W/Info.plist" 2>/dev/null || \
-      /usr/libexec/PlistBuddy -c "Add :LSUIElement string 1" "$W/Info.plist" 2>/dev/null || true
+    rm -f "$ENT_TMP"
   fi

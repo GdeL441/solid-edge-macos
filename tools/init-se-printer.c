@@ -9,13 +9,14 @@ int wmain(void)
 {
     const wchar_t *name = L"Solid Edge PS Printer 3.0";
     HANDLE hPrinter = NULL;
+    PRINTER_DEFAULTSW pd = { NULL, NULL, PRINTER_ALL_ACCESS };
     LONG sz;
     DEVMODEW *dm = NULL;
     HKEY hk = NULL;
     HDC hdc;
     LONG rc;
 
-    if (!OpenPrinterW((LPWSTR)name, &hPrinter, NULL))
+    if (!OpenPrinterW((LPWSTR)name, &hPrinter, &pd) && !OpenPrinterW((LPWSTR)name, &hPrinter, NULL))
     {
         fprintf(stderr, "OpenPrinterW failed: %lu\n", GetLastError());
         return 1;
@@ -37,6 +38,14 @@ int wmain(void)
     }
 
     rc = DocumentPropertiesW(NULL, hPrinter, (LPWSTR)name, dm, NULL, DM_OUT_BUFFER);
+    if (rc >= 0)
+    {
+        /* Request 1200 DPI instead of wineps.drv's 300 DPI default so PDF vector lines and shaded views stay crisp. */
+        dm->dmFields |= DM_PRINTQUALITY | DM_YRESOLUTION;
+        dm->dmPrintQuality = 1200;
+        dm->dmYResolution = 1200;
+        DocumentPropertiesW(NULL, hPrinter, (LPWSTR)name, dm, dm, DM_IN_BUFFER | DM_OUT_BUFFER);
+    }
     ClosePrinter(hPrinter);
     if (rc < 0)
     {
@@ -60,7 +69,7 @@ int wmain(void)
         fprintf(stderr, "CreateDCW failed: %lu\n", GetLastError());
         return 1;
     }
+    printf("OK (%dx%d DPI)\n", GetDeviceCaps(hdc, LOGPIXELSX), GetDeviceCaps(hdc, LOGPIXELSY));
     DeleteDC(hdc);
-    printf("OK\n");
     return 0;
 }

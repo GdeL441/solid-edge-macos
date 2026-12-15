@@ -76,7 +76,6 @@ step "Copy Wine runtime (APFS clone)"
 if [ "$SE_RUNTIME" = "metalsharp-x64" ] && [ -d "$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app" ]; then
   cp -cR "$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app" "$INHALT/MetalSharp-Wine-x86_64.app"
   cp "$SE_ROOT/app/Wine-Info.plist" "$SE_ROOT/app/wine-umbenennen.sh" "$APP/Contents/Resources/"
-  "$SE_ROOT/app/wine-umbenennen.sh" "$INHALT/MetalSharp-Wine-x86_64.app/Contents" "$SE_ROOT/app/Wine-Info.plist" "$APP/Contents/Resources/AppIcon.icns"
 else
   cp -cR "$SE_ROOT/runtime/Wine Staging.app/Contents/Resources/wine" "$INHALT/wine"
   # Dock name "Solid Edge 2026" instead of "wine" (rationale in app/wine-umbenennen.sh). Script and template are

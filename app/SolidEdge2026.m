@@ -1,56 +1,106 @@
 /*
- * Minimal Cocoa wrapper for Solid Edge 2026.app (CFBundleExecutable = SolidEdge2026).
- * Receives macOS Finder open-document AppleEvents (odoc / application:openFiles:)
- * and forwards the file paths as arguments to Contents/MacOS/launcher.sh.
+ * Minimal Cocoa controller for Solid Edge 2026.app (CFBundleExecutable = SolidEdge2026).
+ *
+ * Runs as an Accessory app (no duplicate empty Dock icon) and stays alive for the
+ * duration of the Solid Edge session so macOS LaunchServices always delivers Finder
+ * open-document AppleEvents (odoc / application:openFiles:) to this app rather than
+ * to Wine's WineApplication (which does not implement openFiles: and causes macOS to
+ * report "Wine cannot open this type of file").
  */
 #import <Cocoa/Cocoa.h>
-#include <unistd.h>
-#include <limits.h>
+#include <mach-o/dyld.h>
 #include <libgen.h>
+#include <limits.h>
 #include <string.h>
+#include <unistd.h>
 
 @interface SELauncherDelegate : NSObject <NSApplicationDelegate>
-@property (nonatomic, strong) NSMutableArray<NSString *> *filesToOpen;
-@property (nonatomic, assign) BOOL launched;
+@property (nonatomic, strong) NSMutableArray<NSString *> *pendingFiles;
+@property (nonatomic, strong) NSTask *mainTask;
+@property (nonatomic, assign) BOOL startedMain;
+@property (nonatomic, assign) BOOL exiting;
 @end
 
 @implementation SELauncherDelegate
 
 - (instancetype)init {
     if ((self = [super init])) {
-        _filesToOpen = [NSMutableArray array];
+        _pendingFiles = [NSMutableArray array];
     }
     return self;
 }
 
-- (void)launchScriptAndExit {
-    if (self.launched) return;
-    self.launched = YES;
-
+- (NSString *)launcherScriptPath {
     NSString *exePath = [[NSBundle mainBundle] executablePath];
     NSString *macOSDir = [exePath stringByDeletingLastPathComponent];
-    NSString *scriptPath = [macOSDir stringByAppendingPathComponent:@"launcher.sh"];
+    return [macOSDir stringByAppendingPathComponent:@"launcher.sh"];
+}
 
-    NSUInteger count = self.filesToOpen.count;
-    char **argv = calloc(count + 2, sizeof(char *));
-    argv[0] = strdup([scriptPath fileSystemRepresentation]);
-    for (NSUInteger i = 0; i < count; i++) {
-        argv[i + 1] = strdup([self.filesToOpen[i] fileSystemRepresentation]);
+- (void)activateWineProcess {
+    for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+        NSString *bid = app.bundleIdentifier ?: @"";
+        NSString *name = app.localizedName ?: @"";
+        if ([bid isEqualToString:@"org.winehq.wine"] ||
+            [bid isEqualToString:@"com.metalsharp.wine.x86_64"] ||
+            [name caseInsensitiveCompare:@"wine"] == NSOrderedSame) {
+            if (app.activationPolicy == NSApplicationActivationPolicyRegular) {
+                [app activateWithOptions:0];
+                return;
+            }
+        }
     }
-    argv[count + 1] = NULL;
+}
 
-    execv(argv[0], argv);
-    /* Fallback only if execv fails */
-    _exit(127);
+- (void)spawnLauncherWithArgs:(NSArray<NSString *> *)args isMain:(BOOL)isMain {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:[self launcherScriptPath]];
+    task.arguments = args;
+
+    if (isMain) {
+        self.mainTask = task;
+        __weak typeof(self) weakSelf = self;
+        task.terminationHandler = ^(NSTask *t) {
+            (void)t;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(self) strongSelf = weakSelf;
+                if (!strongSelf || strongSelf.exiting) return;
+                strongSelf.exiting = YES;
+                [NSApp terminate:nil];
+            });
+        };
+    }
+
+    NSError *err = nil;
+    if (![task launchAndReturnError:&err]) {
+        if (isMain) {
+            self.exiting = YES;
+            [NSApp terminate:nil];
+        }
+    }
+}
+
+- (void)flushPendingFiles {
+    NSArray<NSString *> *files = [self.pendingFiles copy];
+    [self.pendingFiles removeAllObjects];
+
+    if (!self.startedMain) {
+        self.startedMain = YES;
+        [self spawnLauncherWithArgs:files isMain:YES];
+    } else if (files.count > 0) {
+        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"--open-existing"];
+        [args addObjectsFromArray:files];
+        [self spawnLauncherWithArgs:args isMain:NO];
+        [self activateWineProcess];
+    }
 }
 
 - (void)application:(NSApplication *)sender openFiles:(NSArray<NSString *> *)filenames {
-    [self.filesToOpen addObjectsFromArray:filenames];
+    if (filenames.count > 0) {
+        [self.pendingFiles addObjectsFromArray:filenames];
+    }
     [sender replyToOpenOrPrint:NSApplicationDelegateReplySuccess];
-    if (self.launched) return;
-    /* Wait briefly in case multiple AppleEvents arrive together, then exec launcher.sh */
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(launchScriptAndExit) object:nil];
-    [self performSelector:@selector(launchScriptAndExit) withObject:nil afterDelay:0.05];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flushPendingFiles) object:nil];
+    [self performSelector:@selector(flushPendingFiles) withObject:nil afterDelay:0.06];
 }
 
 - (BOOL)application:(NSApplication *)sender openFile:(NSString *)filename {
@@ -58,18 +108,45 @@
     return YES;
 }
 
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSURL *u in urls) {
+        if (u.isFileURL && u.path.length > 0) {
+            [paths addObject:u.path];
+        }
+    }
+    if (paths.count > 0) {
+        [self application:application openFiles:paths];
+    }
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender; (void)flag;
+    if (self.startedMain) {
+        [self activateWineProcess];
+    }
+    return NO;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
-    if (!self.launched) {
-        [self performSelector:@selector(launchScriptAndExit) withObject:nil afterDelay:0.08];
+    if (!self.startedMain) {
+        [self performSelector:@selector(flushPendingFiles) withObject:nil afterDelay:0.15];
     }
 }
 
 @end
 
 int main(int argc, const char *argv[]) {
-    /* If invoked directly from CLI with arguments, forward immediately without NSApplication overhead. */
-    if (argc > 1) {
+    /* Only bypass NSApplication if invoked directly from CLI with real non-flag arguments. */
+    BOOL hasCliFiles = NO;
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] != '-') {
+            hasCliFiles = YES;
+            break;
+        }
+    }
+    if (hasCliFiles) {
         char exeBuf[PATH_MAX];
         uint32_t sz = sizeof(exeBuf);
         if (_NSGetExecutablePath(exeBuf, &sz) == 0) {
@@ -77,15 +154,20 @@ int main(int argc, const char *argv[]) {
             char scriptBuf[PATH_MAX];
             snprintf(scriptBuf, sizeof(scriptBuf), "%s/launcher.sh", dir);
             char **newArgv = calloc((size_t)argc + 1, sizeof(char *));
-            newArgv[0] = scriptBuf;
-            for (int i = 1; i < argc; i++) newArgv[i] = (char *)argv[i];
-            newArgv[argc] = NULL;
+            int out = 0;
+            newArgv[out++] = scriptBuf;
+            for (int i = 1; i < argc; i++) {
+                if (strncmp(argv[i], "-psn_", 5) != 0) newArgv[out++] = (char *)argv[i];
+            }
+            newArgv[out] = NULL;
             execv(scriptBuf, newArgv);
         }
     }
 
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
+        /* Accessory policy prevents a second empty Dock icon while keeping LaunchServices openFiles: active. */
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         SELauncherDelegate *delegate = [[SELauncherDelegate alloc] init];
         [app setDelegate:delegate];
         [app run];

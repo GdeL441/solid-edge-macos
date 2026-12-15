@@ -16,8 +16,6 @@
 	<string>APPL</string>
 	<key>CFBundleExecutable</key>
 	<string>SolidEdge2026</string>
-	<key>LSMultipleInstancesProhibited</key>
-	<false/>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>LSMinimumSystemVersion</key>

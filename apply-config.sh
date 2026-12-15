@@ -19,8 +19,10 @@ fi
 GL_BACKEND="${SE_GL_BACKEND:-mesa}"
 D3D_BACKEND="${SE_D3D_BACKEND:-dxvk}"
 PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
+ENHANCED_TOOLTIPS="${SE_ENHANCED_TOOLTIPS:-1}"
 
-STATE="retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;gl=${GL_BACKEND};ui=snappy-v13;pdf=v3;profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric}"
+STATE="retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;gl=${GL_BACKEND};ui=snappy-v15;pdf=v4;profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric}"
+[ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 [ "$D3D_BACKEND" != "dxvk" ] && STATE="${STATE};d3d=${D3D_BACKEND}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -253,7 +255,7 @@ with open(out_reg, "w", encoding="utf-8") as f:
     f.write('"Win8DpiScaling"=dword:00000001\r\n')
     f.write('"MenuShowDelay"="0"\r\n')
     f.write('"DragFullWindows"="0"\r\n')
-    f.write('"UserPreferencesMask"=hex:10,00,00,80,10,00,00,00\r\n')
+    f.write('"UserPreferencesMask"=hex:90,12,01,00,10,00,00,00\r\n')
     f.write('"FontSmoothing"="2"\r\n')
     f.write('"FontSmoothingType"=dword:00000002\r\n')
     f.write('"FontSmoothingGamma"=dword:00000578\r\n')
@@ -371,14 +373,22 @@ with open(out_reg, "w", encoding="utf-8") as f:
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\ContextToolbar]\r\n")
     f.write('"SEFadingContextToolbar"=dword:00000000\r\n')
 
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\DEBUG]\r\n")
+    f.write('"ENABLE_QUICKBAR_TRANSLUCENCY"=dword:00000000\r\n')
+    f.write('"DEC_NO_PERF_OPT"=-\r\n')
+
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\UI\\MRU Options]\r\n")
+    f.write('"Create Thumbnails In Thread"=dword:00000001\r\n')
+
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\UI\\RadialMenu Options]\r\n")
-    f.write('"Flash Delay"=dword:00000096\r\n')
+    f.write('"Flash Delay"=dword:0000001e\r\n')
     f.write('"Flash Fade In"=dword:00000000\r\n')
     f.write('"Flash Fade Out"=dword:00000000\r\n')
 
+    ett_val = "00000000" if os.environ.get("SE_ENHANCED_TOOLTIPS", "1") == "0" else "00000001"
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\ToolbarSettings]\r\n")
     f.write('"ToolTips"=dword:00000001\r\n')
-    f.write('"EnhancedToolTips"=dword:00000001\r\n')
+    f.write(f'"EnhancedToolTips"=dword:{ett_val}\r\n')
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\Part\\Performance]\r\n")
     f.write('"EnableLocatePerformanceFix"=dword:00000001\r\n')
@@ -427,6 +437,10 @@ with open(out_reg, "w", encoding="utf-8") as f:
 
     f.write("\r\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\Print\\Printers\\Solid Edge PS Printer 3.0\\PPD Overrides]\r\n")
     f.write('"DefaultPageSize"="A4"\r\n')
+    f.write('"DefaultResolution"="1200dpi"\r\n')
+
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\PrefSets\\Options-Save As PDF]\r\n")
+    f.write('"PDF_PRINT_QUALITY_DPI"=dword:000004b0\r\n')
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices]\r\n")
     f.write('"Solid Edge PS Printer 3.0"="wineps.drv,FILE:"\r\n')

@@ -1,0 +1,677 @@
+diff -ruN /tmp/d2d1-p7/orig/wine-11.21/dlls/d2d1/d2d1_private.h /Users/gilles/Documents/solid-edge-macos/d2d1-build/work/wine-11.21/dlls/d2d1/d2d1_private.h
+--- a/dlls/d2d1/d2d1_private.h	2026-12-15 21:47:12
++++ b/dlls/d2d1/d2d1_private.h	2026-12-15 21:46:46
+@@ -170,6 +170,26 @@
+     size_t count;
+ };
+ 
++struct d2d_svg_pixels
++{
++    LONG refcount;
++    unsigned int w;
++    unsigned int h;
++    unsigned char data[1];
++};
++
++static inline struct d2d_svg_pixels *d2d_svg_pixels_addref(struct d2d_svg_pixels *p)
++{
++    if (p) InterlockedIncrement(&p->refcount);
++    return p;
++}
++
++static inline void d2d_svg_pixels_release(struct d2d_svg_pixels *p)
++{
++    if (p && !InterlockedDecrement(&p->refcount))
++        free(p);
++}
++
+ struct d2d_device_context
+ {
+     ID2D1DeviceContext6 ID2D1DeviceContext6_iface;
+@@ -225,7 +245,7 @@
+     struct d2d_wic_render_target *wic_rt;
+     BOOL wic_gpu_touched;
+     BOOL wic_cpu_cleared;
+-    unsigned char *wic_cpu_svg_bgra;
++    struct d2d_svg_pixels *wic_cpu_svg_pix;
+     unsigned int wic_cpu_svg_w;
+     unsigned int wic_cpu_svg_h;
+     D2D1_RECT_F wic_cpu_svg_dst;
+@@ -255,7 +275,8 @@
+     unsigned int width;
+     unsigned int height;
+     unsigned int bpp;
+-    unsigned char *cpu_svg_bgra;
++    struct d2d_svg_pixels *cpu_svg_pix;
++    DXGI_FORMAT staging_format;
+ 
+     DWORD pool_tid;
+     ID3D10Device1 *pool_d3d_device;
+@@ -267,7 +288,7 @@
+ 
+ void d2d_device_context_set_wic_target(ID2D1RenderTarget *rt, struct d2d_wic_render_target *wic_rt);
+ void d2d_device_context_reset_wic(ID2D1RenderTarget *rt);
+-BOOL d2d_wic_accept_svg_cpu(ID2D1RenderTarget *rt, unsigned char *bgra, unsigned int w, unsigned int h,
++BOOL d2d_wic_accept_svg_cpu(ID2D1RenderTarget *rt, struct d2d_svg_pixels *pix, unsigned int w, unsigned int h,
+         const D2D1_RECT_F *dst);
+ struct d2d_wic_render_target *d2d_wic_pool_acquire(ID3D10Device1 *d3d_device,
+         IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc);
+@@ -275,6 +296,17 @@
+ HRESULT d2d_wic_render_target_init(struct d2d_wic_render_target *render_target, ID2D1Factory1 *factory,
+         ID3D10Device1 *d3d_device, IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc);
+ 
++#define D2D_DC_SURF_POOL_CAP 16
++
++struct d2d_dc_surf_slot
++{
++    unsigned int width;
++    unsigned int height;
++    IDXGISurface1 *surface;
++    ID2D1Bitmap1 *bitmap;
++    ULONGLONG last_used;
++};
++
+ struct d2d_dc_render_target
+ {
+     ID2D1DCRenderTarget ID2D1DCRenderTarget_iface;
+@@ -287,6 +319,8 @@
+ 
+     RECT dst_rect;
+     HDC hdc;
++    struct d2d_dc_surf_slot surf_pool[D2D_DC_SURF_POOL_CAP];
++    ULONGLONG surf_pool_clock;
+ 
+     D2D1_RENDER_TARGET_PROPERTIES desc;
+ };
+diff -ruN /tmp/d2d1-p7/orig/wine-11.21/dlls/d2d1/dc_render_target.c /Users/gilles/Documents/solid-edge-macos/d2d1-build/work/wine-11.21/dlls/d2d1/dc_render_target.c
+--- a/dlls/d2d1/dc_render_target.c	2026-12-15 21:47:12
++++ b/dlls/d2d1/dc_render_target.c	2026-12-15 21:46:46
+@@ -95,7 +95,15 @@
+ 
+     if (!refcount)
+     {
++        int i;
+         IUnknown_Release(render_target->dxgi_inner);
++        for (i = 0; i < D2D_DC_SURF_POOL_CAP; ++i)
++        {
++            if (render_target->surf_pool[i].bitmap)
++                ID2D1Bitmap1_Release(render_target->surf_pool[i].bitmap);
++            if (render_target->surf_pool[i].surface)
++                IDXGISurface1_Release(render_target->surf_pool[i].surface);
++        }
+         if (render_target->dxgi_surface)
+             IDXGISurface1_Release(render_target->dxgi_surface);
+         ID3D10Device1_Release(render_target->d3d_device);
+@@ -739,28 +747,48 @@
+     bitmap_size.width = rect->right - rect->left;
+     bitmap_size.height = rect->bottom - rect->top;
+ 
+-    if (render_target->dxgi_surface && bitmap_size.width > 0 && bitmap_size.height > 0)
++    if (bitmap_size.width > 0 && bitmap_size.height > 0)
+     {
++        static LONG dc_bind_hits, dc_bind_misses;
+         struct d2d_device_context *ctx_impl = CONTAINING_RECORD((ID2D1DeviceContext6 *)context,
+                 struct d2d_device_context, ID2D1DeviceContext6_iface);
+-        if (ctx_impl->target.type == D2D_TARGET_BITMAP && ctx_impl->target.bitmap
+-                && ctx_impl->target.bitmap->rtv
+-                && ctx_impl->target.bitmap->pixel_size.width == bitmap_size.width
+-                && ctx_impl->target.bitmap->pixel_size.height == bitmap_size.height)
++        int i;
++        for (i = 0; i < D2D_DC_SURF_POOL_CAP; ++i)
+         {
+-            static const float zero_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+-            ID3D11DeviceContext *d3d_ctx = NULL;
+-            ID3D11Device1_GetImmediateContext(ctx_impl->d3d_device, &d3d_ctx);
+-            if (d3d_ctx)
++            struct d2d_dc_surf_slot *sl = &render_target->surf_pool[i];
++            if (sl->bitmap && sl->surface &&
++                sl->width == bitmap_size.width && sl->height == bitmap_size.height)
+             {
+-                ID3D11DeviceContext_ClearRenderTargetView(d3d_ctx, ctx_impl->target.bitmap->rtv, zero_color);
+-                ID3D11DeviceContext_Release(d3d_ctx);
++                static const float zero_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++                ID3D11DeviceContext *d3d_ctx = NULL;
++                struct d2d_bitmap *bimpl = unsafe_impl_from_ID2D1Bitmap((ID2D1Bitmap *)sl->bitmap);
++                sl->last_used = ++render_target->surf_pool_clock;
++                if (ctx_impl->target.type != D2D_TARGET_BITMAP || ctx_impl->target.bitmap != bimpl)
++                    ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)sl->bitmap);
++                if (render_target->dxgi_surface != sl->surface)
++                {
++                    if (render_target->dxgi_surface)
++                        IDXGISurface1_Release(render_target->dxgi_surface);
++                    render_target->dxgi_surface = sl->surface;
++                    IDXGISurface1_AddRef(render_target->dxgi_surface);
++                }
++                if (bimpl->rtv)
++                {
++                    ID3D11Device1_GetImmediateContext(ctx_impl->d3d_device, &d3d_ctx);
++                    if (d3d_ctx)
++                    {
++                        ID3D11DeviceContext_ClearRenderTargetView(d3d_ctx, bimpl->rtv, zero_color);
++                        ID3D11DeviceContext_Release(d3d_ctx);
++                    }
++                }
++                ID2D1DeviceContext_Release(context);
++                render_target->hdc = hdc;
++                render_target->dst_rect = *rect;
++                InterlockedIncrement(&dc_bind_hits);
++                return S_OK;
+             }
+-            ID2D1DeviceContext_Release(context);
+-            render_target->hdc = hdc;
+-            render_target->dst_rect = *rect;
+-            return S_OK;
+         }
++        InterlockedIncrement(&dc_bind_misses);
+     }
+ 
+     memset(&bitmap_desc, 0, sizeof(bitmap_desc));
+@@ -779,6 +807,34 @@
+     ID3D11Resource_QueryInterface(bitmap_impl->resource, &IID_IDXGISurface1, (void **)&dxgi_surface);
+ 
+     ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)bitmap);
++
++    if (bitmap_size.width > 0 && bitmap_size.height > 0 &&
++        bitmap_size.width <= 2048 && bitmap_size.height <= 2048 && dxgi_surface)
++    {
++        int i, victim = 0;
++        ULONGLONG oldest = (ULONGLONG)-1;
++        struct d2d_dc_surf_slot *sl;
++        for (i = 0; i < D2D_DC_SURF_POOL_CAP; ++i)
++        {
++            if (!render_target->surf_pool[i].bitmap) { victim = i; break; }
++            if (render_target->surf_pool[i].last_used < oldest)
++            {
++                oldest = render_target->surf_pool[i].last_used;
++                victim = i;
++            }
++        }
++        sl = &render_target->surf_pool[victim];
++        if (sl->bitmap) ID2D1Bitmap1_Release(sl->bitmap);
++        if (sl->surface) IDXGISurface1_Release(sl->surface);
++        sl->width = bitmap_size.width;
++        sl->height = bitmap_size.height;
++        sl->bitmap = (ID2D1Bitmap1 *)bitmap;
++        ID2D1Bitmap1_AddRef(sl->bitmap);
++        sl->surface = dxgi_surface;
++        IDXGISurface1_AddRef(sl->surface);
++        sl->last_used = ++render_target->surf_pool_clock;
++    }
++
+     ID2D1Bitmap_Release(bitmap);
+     ID2D1DeviceContext_Release(context);
+ 
+diff -ruN /tmp/d2d1-p7/orig/wine-11.21/dlls/d2d1/device.c /Users/gilles/Documents/solid-edge-macos/d2d1-build/work/wine-11.21/dlls/d2d1/device.c
+--- a/dlls/d2d1/device.c	2026-12-15 21:47:12
++++ b/dlls/d2d1/device.c	2026-12-15 21:46:46
+@@ -134,21 +134,21 @@
+ static void d2d_wic_flush_cpu_state(struct d2d_device_context *context)
+ {
+     BOOL need_clear;
+-    unsigned char *bgra;
++    struct d2d_svg_pixels *pix;
+     unsigned int w, h;
+     D2D1_RECT_F dst;
+ 
+-    if (!context->wic_rt || (!context->wic_cpu_cleared && !context->wic_cpu_svg_bgra))
++    if (!context->wic_rt || (!context->wic_cpu_cleared && !context->wic_cpu_svg_pix))
+         return;
+ 
+     need_clear = context->wic_cpu_cleared;
+-    bgra = context->wic_cpu_svg_bgra;
++    pix = context->wic_cpu_svg_pix;
+     w = context->wic_cpu_svg_w;
+     h = context->wic_cpu_svg_h;
+     dst = context->wic_cpu_svg_dst;
+ 
+     context->wic_cpu_cleared = FALSE;
+-    context->wic_cpu_svg_bgra = NULL;
++    context->wic_cpu_svg_pix = NULL;
+     context->wic_gpu_touched = TRUE;
+ 
+     if (need_clear)
+@@ -156,7 +156,7 @@
+         D2D1_COLOR_F zero = {0.0f, 0.0f, 0.0f, 0.0f};
+         ID2D1DeviceContext6_Clear(&context->ID2D1DeviceContext6_iface, &zero);
+     }
+-    if (bgra)
++    if (pix)
+     {
+         D2D1_BITMAP_PROPERTIES props;
+         D2D1_SIZE_U size;
+@@ -169,13 +169,13 @@
+         props.dpiX = 96.0f;
+         props.dpiY = 96.0f;
+         if (SUCCEEDED(ID2D1RenderTarget_CreateBitmap((ID2D1RenderTarget *)&context->ID2D1DeviceContext6_iface,
+-                size, bgra, w * 4, &props, &bitmap)))
++                size, pix->data, w * 4, &props, &bitmap)))
+         {
+             ID2D1RenderTarget_DrawBitmap((ID2D1RenderTarget *)&context->ID2D1DeviceContext6_iface,
+                     bitmap, &dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, NULL);
+             ID2D1Bitmap_Release(bitmap);
+         }
+-        free(bgra);
++        d2d_svg_pixels_release(pix);
+     }
+ }
+ 
+@@ -202,11 +202,11 @@
+     memset(&context->error, 0, sizeof(context->error));
+     context->wic_gpu_touched = FALSE;
+     context->wic_cpu_cleared = FALSE;
+-    free(context->wic_cpu_svg_bgra);
+-    context->wic_cpu_svg_bgra = NULL;
++    d2d_svg_pixels_release(context->wic_cpu_svg_pix);
++    context->wic_cpu_svg_pix = NULL;
+ }
+ 
+-BOOL d2d_wic_accept_svg_cpu(ID2D1RenderTarget *rt, unsigned char *bgra, unsigned int w, unsigned int h,
++BOOL d2d_wic_accept_svg_cpu(ID2D1RenderTarget *rt, struct d2d_svg_pixels *pix, unsigned int w, unsigned int h,
+         const D2D1_RECT_F *dst)
+ {
+     struct d2d_device_context *context = CONTAINING_RECORD((ID2D1DeviceContext6 *)rt,
+@@ -214,10 +214,10 @@
+     const D2D1_MATRIX_3X2_F *m = &context->drawing_state.transform;
+     float dw, dh;
+ 
+-    if (!d2d_wic_svg_fastpath_enabled() || !context->wic_rt || !bgra || !dst)
++    if (!d2d_wic_svg_fastpath_enabled() || !context->wic_rt || !pix || !dst)
+         return FALSE;
+     if (context->target.type != D2D_TARGET_BITMAP || context->wic_gpu_touched ||
+-            context->wic_cpu_svg_bgra || context->clip_stack.count != 0)
++            context->wic_cpu_svg_pix || context->clip_stack.count != 0)
+         return FALSE;
+     if (context->desc.pixelFormat.format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+             context->desc.pixelFormat.alphaMode != D2D1_ALPHA_MODE_PREMULTIPLIED)
+@@ -232,7 +232,7 @@
+     if (dst->left != 0.0f || dst->top != 0.0f || fabsf(dw - (float)w) > 1.0f || fabsf(dh - (float)h) > 1.0f)
+         return FALSE;
+ 
+-    context->wic_cpu_svg_bgra = bgra;
++    context->wic_cpu_svg_pix = pix;
+     context->wic_cpu_svg_w = w;
+     context->wic_cpu_svg_h = h;
+     context->wic_cpu_svg_dst = *dst;
+@@ -254,7 +254,7 @@
+ 
+     if (render_target->wic_rt)
+     {
+-        if (render_target->wic_cpu_cleared || render_target->wic_cpu_svg_bgra)
++        if (render_target->wic_cpu_cleared || render_target->wic_cpu_svg_pix)
+             d2d_wic_flush_cpu_state(render_target);
+         render_target->wic_gpu_touched = TRUE;
+     }
+@@ -436,7 +436,7 @@
+         ID2D1Factory_Release(context->factory);
+         ID2D1Device6_Release(&context->device->ID2D1Device6_iface);
+         d2d_device_indexed_objects_clear(&context->vertex_buffers);
+-        free(context->wic_cpu_svg_bgra);
++        d2d_svg_pixels_release(context->wic_cpu_svg_pix);
+         free(context);
+     }
+ 
+@@ -2122,7 +2122,7 @@
+         return;
+     }
+ 
+-    if (context->wic_rt && !context->wic_gpu_touched && !context->wic_cpu_svg_bgra &&
++    if (context->wic_rt && !context->wic_gpu_touched && !context->wic_cpu_svg_pix &&
+             (!colour || colour->a == 0.0f) &&
+             context->desc.pixelFormat.alphaMode == D2D1_ALPHA_MODE_PREMULTIPLIED &&
+             context->clip_stack.count == 0 && d2d_wic_svg_fastpath_enabled())
+@@ -2130,7 +2130,7 @@
+         context->wic_cpu_cleared = TRUE;
+         return;
+     }
+-    if (context->wic_rt && (context->wic_cpu_cleared || context->wic_cpu_svg_bgra))
++    if (context->wic_rt && (context->wic_cpu_cleared || context->wic_cpu_svg_pix))
+         d2d_wic_flush_cpu_state(context);
+ 
+     ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
+@@ -2204,8 +2204,8 @@
+     memset(&context->error, 0, sizeof(context->error));
+     context->wic_gpu_touched = FALSE;
+     context->wic_cpu_cleared = FALSE;
+-    free(context->wic_cpu_svg_bgra);
+-    context->wic_cpu_svg_bgra = NULL;
++    d2d_svg_pixels_release(context->wic_cpu_svg_pix);
++    context->wic_cpu_svg_pix = NULL;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6 *iface,
+@@ -2227,10 +2227,10 @@
+     if (tag2)
+         *tag2 = context->error.tag2;
+ 
+-    if (context->wic_rt && !context->wic_gpu_touched && context->wic_cpu_svg_bgra)
++    if (context->wic_rt && !context->wic_gpu_touched && context->wic_cpu_svg_pix)
+     {
+-        context->wic_rt->cpu_svg_bgra = context->wic_cpu_svg_bgra;
+-        context->wic_cpu_svg_bgra = NULL;
++        context->wic_rt->cpu_svg_pix = context->wic_cpu_svg_pix;
++        context->wic_cpu_svg_pix = NULL;
+         context->wic_cpu_cleared = FALSE;
+     }
+     else if (context->wic_rt && context->wic_cpu_cleared)
+diff -ruN /tmp/d2d1-p7/orig/wine-11.21/dlls/d2d1/svg.c /Users/gilles/Documents/solid-edge-macos/d2d1-build/work/wine-11.21/dlls/d2d1/svg.c
+--- a/dlls/d2d1/svg.c	2026-12-15 21:47:12
++++ b/dlls/d2d1/svg.c	2026-12-15 21:46:46
+@@ -33,7 +33,7 @@
+     size_t xml_len;
+     unsigned int w, h;
+     UINT32 img_w_bits, img_h_bits, vp_w_bits, vp_h_bits;
+-    unsigned char *bgra;
++    struct d2d_svg_pixels *pix;
+     ULONGLONG last_used;
+ };
+ 
+@@ -77,50 +77,47 @@
+     return u;
+ }
+ 
+-static unsigned char *svg_cache_lookup(ULONGLONG h1, ULONGLONG h2, size_t xml_len,
++static struct d2d_svg_pixels *svg_cache_lookup(ULONGLONG h1, ULONGLONG h2, size_t xml_len,
+         unsigned int w, unsigned int h, float img_w, float img_h, D2D1_SIZE_F vp)
+ {
+     UINT32 iwb = float_bits(img_w), ihb = float_bits(img_h);
+     UINT32 vwb = float_bits(vp.width), vhb = float_bits(vp.height);
+-    unsigned char *copy = NULL;
++    struct d2d_svg_pixels *found = NULL;
+ 
+     EnterCriticalSection(&svg_cache_cs);
+     for (int i = 0; i < SVG_CACHE_CAP; ++i)
+     {
+         struct svg_cache_entry *e = &svg_cache[i];
+-        if (!e->bgra) continue;
++        if (!e->pix) continue;
+         if (e->hash1 == h1 && e->hash2 == h2 && e->xml_len == xml_len &&
+                 e->w == w && e->h == h && e->img_w_bits == iwb && e->img_h_bits == ihb &&
+                 e->vp_w_bits == vwb && e->vp_h_bits == vhb)
+         {
+             e->last_used = ++svg_cache_clock;
+-            if ((copy = malloc((size_t)w * h * 4)))
+-                memcpy(copy, e->bgra, (size_t)w * h * 4);
++            found = d2d_svg_pixels_addref(e->pix);
+             break;
+         }
+     }
+     LeaveCriticalSection(&svg_cache_cs);
+-    return copy;
++    return found;
+ }
+ 
+ static void svg_cache_insert(ULONGLONG h1, ULONGLONG h2, size_t xml_len,
+         unsigned int w, unsigned int h, float img_w, float img_h, D2D1_SIZE_F vp,
+-        const unsigned char *pixels)
++        struct d2d_svg_pixels *pix)
+ {
+     UINT32 iwb = float_bits(img_w), ihb = float_bits(img_h);
+     UINT32 vwb = float_bits(vp.width), vhb = float_bits(vp.height);
+-    unsigned char *stored = malloc((size_t)w * h * 4);
+     int victim = 0;
+     ULONGLONG oldest = (ULONGLONG)-1;
+ 
+-    if (!stored) return;
+-    memcpy(stored, pixels, (size_t)w * h * 4);
++    if (!pix) return;
+ 
+     EnterCriticalSection(&svg_cache_cs);
+     for (int i = 0; i < SVG_CACHE_CAP; ++i)
+     {
+         struct svg_cache_entry *e = &svg_cache[i];
+-        if (!e->bgra)
++        if (!e->pix)
+         {
+             victim = i;
+             break;
+@@ -131,7 +128,6 @@
+         {
+             e->last_used = ++svg_cache_clock;
+             LeaveCriticalSection(&svg_cache_cs);
+-            free(stored);
+             return;
+         }
+         if (e->last_used < oldest)
+@@ -140,7 +136,7 @@
+             victim = i;
+         }
+     }
+-    free(svg_cache[victim].bgra);
++    d2d_svg_pixels_release(svg_cache[victim].pix);
+     svg_cache[victim].hash1 = h1;
+     svg_cache[victim].hash2 = h2;
+     svg_cache[victim].xml_len = xml_len;
+@@ -150,7 +146,7 @@
+     svg_cache[victim].img_h_bits = ihb;
+     svg_cache[victim].vp_w_bits = vwb;
+     svg_cache[victim].vp_h_bits = vhb;
+-    svg_cache[victim].bgra = stored;
++    svg_cache[victim].pix = d2d_svg_pixels_addref(pix);
+     svg_cache[victim].last_used = ++svg_cache_clock;
+     LeaveCriticalSection(&svg_cache_cs);
+ }
+@@ -429,11 +425,11 @@
+         return;
+ 
+     InitOnceExecuteOnce(&svg_cache_once, svg_cache_init, NULL, NULL);
+-    pixels = NULL;
++    struct d2d_svg_pixels *pix = NULL;
+     if (svg_cache_enabled)
+-        pixels = svg_cache_lookup(doc->hash1, doc->hash2, doc->xml_len, w, h, 0.0f, 0.0f, doc->viewport);
++        pix = svg_cache_lookup(doc->hash1, doc->hash2, doc->xml_len, w, h, 0.0f, 0.0f, doc->viewport);
+ 
+-    if (pixels)
++    if (pix)
+     {
+         LONG hits = InterlockedIncrement((LONG *)&svg_cache_hits);
+         if (hits == 1 || hits % 50 == 0)
+@@ -473,8 +469,12 @@
+         misses = InterlockedIncrement((LONG *)&svg_cache_misses);
+         if (misses == 1 || misses % 50 == 0)
+             TRACE_(d2dstat)("svg_cache hit=%lu miss=%ld.\n", svg_cache_hits, misses);
+-        if (!(pixels = calloc(w * h, 4)))
++        if (!(pix = calloc(1, sizeof(*pix) + (size_t)w * h * 4)))
+             return;
++        pix->refcount = 1;
++        pix->w = w;
++        pix->h = h;
++        pixels = pix->data;
+         EnterCriticalSection(&svg_rast_cs);
+         if (!svg_shared_rast)
+             svg_shared_rast = nsvgCreateRasterizer();
+@@ -484,7 +484,7 @@
+         LeaveCriticalSection(&svg_rast_cs);
+         if (!rast)
+         {
+-            free(pixels);
++            d2d_svg_pixels_release(pix);
+             return;
+         }
+ 
+@@ -500,14 +500,14 @@
+             p[3] = a;
+         }
+         if (svg_cache_enabled)
+-            svg_cache_insert(doc->hash1, doc->hash2, doc->xml_len, w, h, 0.0f, 0.0f, doc->viewport, pixels);
++            svg_cache_insert(doc->hash1, doc->hash2, doc->xml_len, w, h, 0.0f, 0.0f, doc->viewport, pix);
+     }
+ 
+     dst.left = 0.0f;
+     dst.top = 0.0f;
+     dst.right = doc->viewport.width;
+     dst.bottom = doc->viewport.height;
+-    if (d2d_wic_accept_svg_cpu(rt, pixels, w, h, &dst))
++    if (d2d_wic_accept_svg_cpu(rt, pix, w, h, &dst))
+         return;
+ 
+     size.width = w;
+@@ -516,8 +516,8 @@
+     props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+     props.dpiX = 96.0f;
+     props.dpiY = 96.0f;
+-    hr = ID2D1RenderTarget_CreateBitmap(rt, size, pixels, w * 4, &props, &bitmap);
+-    free(pixels);
++    hr = ID2D1RenderTarget_CreateBitmap(rt, size, pix->data, w * 4, &props, &bitmap);
++    d2d_svg_pixels_release(pix);
+     if (FAILED(hr))
+     {
+         WARN("Failed to create bitmap, hr %#lx.\n", hr);
+diff -ruN /tmp/d2d1-p7/orig/wine-11.21/dlls/d2d1/wic_render_target.c /Users/gilles/Documents/solid-edge-macos/d2d1-build/work/wine-11.21/dlls/d2d1/wic_render_target.c
+--- a/dlls/d2d1/wic_render_target.c	2026-12-15 21:47:12
++++ b/dlls/d2d1/wic_render_target.c	2026-12-15 21:47:10
+@@ -41,13 +41,14 @@
+     unsigned int i;
+     HRESULT hr;
+ 
+-    if (render_target->cpu_svg_bgra)
++    if (render_target->cpu_svg_pix)
+     {
+         static ULONG cpu_fastpath_hits;
+-        unsigned char *cpu_src = render_target->cpu_svg_bgra;
++        struct d2d_svg_pixels *cpu_pix = render_target->cpu_svg_pix;
++        const unsigned char *cpu_src = cpu_pix->data;
+         ULONG hits;
+ 
+-        render_target->cpu_svg_bgra = NULL;
++        render_target->cpu_svg_pix = NULL;
+         dst_rect.X = 0;
+         dst_rect.Y = 0;
+         dst_rect.Width = render_target->width;
+@@ -66,13 +67,36 @@
+             }
+             IWICBitmapLock_Release(bitmap_lock);
+         }
+-        free(cpu_src);
++        d2d_svg_pixels_release(cpu_pix);
+         hits = InterlockedIncrement(&cpu_fastpath_hits);
+         if (hits == 1 || hits % 50 == 0)
+             TRACE_(d2dstat)("wic_cpu_svg_fastpath hits=%lu.\n", hits);
+         return S_OK;
+     }
+ 
++    if (!render_target->readback_texture)
++    {
++        D3D10_TEXTURE2D_DESC texture_desc;
++        memset(&texture_desc, 0, sizeof(texture_desc));
++        texture_desc.Width = render_target->width;
++        texture_desc.Height = render_target->height;
++        texture_desc.MipLevels = 1;
++        texture_desc.ArraySize = 1;
++        texture_desc.Format = render_target->staging_format;
++        texture_desc.SampleDesc.Count = 1;
++        texture_desc.SampleDesc.Quality = 0;
++        texture_desc.Usage = D3D10_USAGE_STAGING;
++        texture_desc.BindFlags = 0;
++        texture_desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
++        texture_desc.MiscFlags = 0;
++        if (FAILED(hr = ID3D10Device1_CreateTexture2D(render_target->pool_d3d_device, &texture_desc,
++                NULL, &render_target->readback_texture)))
++        {
++            WARN("Failed to lazily create readback texture, hr %#lx.\n", hr);
++            return hr;
++        }
++    }
++
+     if (FAILED(hr = IDXGISurface_QueryInterface(render_target->dxgi_surface,
+             &IID_ID3D10Resource, (void **)&src_resource)))
+     {
+@@ -153,7 +177,7 @@
+     return refcount;
+ }
+ 
+-#define WIC_RT_POOL_CAP 32
++#define WIC_RT_POOL_CAP 128
+ 
+ struct wic_pool_slot
+ {
+@@ -191,14 +215,18 @@
+ static void d2d_wic_destroy_final(struct d2d_wic_render_target *render_target)
+ {
+     d2d_stat_refs(render_target->stat_device, "wic release start");
+-    free(render_target->cpu_svg_bgra);
+-    render_target->cpu_svg_bgra = NULL;
++    d2d_svg_pixels_release(render_target->cpu_svg_pix);
++    render_target->cpu_svg_pix = NULL;
+     if (render_target->bitmap)
+     {
+         IWICBitmap_Release(render_target->bitmap);
+         render_target->bitmap = NULL;
+     }
+-    ID3D10Texture2D_Release(render_target->readback_texture);
++    if (render_target->readback_texture)
++    {
++        ID3D10Texture2D_Release(render_target->readback_texture);
++        render_target->readback_texture = NULL;
++    }
+     d2d_stat_refs(render_target->stat_device, "wic after readback");
+     IDXGISurface_Release(render_target->dxgi_surface);
+     d2d_stat_refs(render_target->stat_device, "wic after surface");
+@@ -266,7 +294,7 @@
+         found->refcount = 1;
+         found->bitmap = bitmap;
+         IWICBitmap_AddRef(bitmap);
+-        found->cpu_svg_bgra = NULL;
++        found->cpu_svg_pix = NULL;
+         d2d_device_context_reset_wic(found->dxgi_target);
+         if (hits == 1 || hits % 50 == 0)
+             TRACE_(d2dstat)("wic_rt_pool hits=%ld.\n", hits);
+@@ -285,8 +313,8 @@
+     {
+         struct d2d_wic_render_target *evicted = NULL;
+ 
+-        free(render_target->cpu_svg_bgra);
+-        render_target->cpu_svg_bgra = NULL;
++        d2d_svg_pixels_release(render_target->cpu_svg_pix);
++        render_target->cpu_svg_pix = NULL;
+         if (render_target->bitmap)
+         {
+             IWICBitmap_Release(render_target->bitmap);
+@@ -452,22 +480,12 @@
+         return hr;
+     }
+ 
+-    texture_desc.Usage = D3D10_USAGE_STAGING;
+-    texture_desc.BindFlags = 0;
+-    texture_desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+-    texture_desc.MiscFlags = 0;
++    render_target->staging_format = texture_desc.Format;
++    render_target->readback_texture = NULL;
+ 
+-    if (FAILED(hr = ID3D10Device1_CreateTexture2D(d3d_device, &texture_desc, NULL, &render_target->readback_texture)))
+-    {
+-        WARN("Failed to create readback texture, hr %#lx.\n", hr);
+-        IDXGISurface_Release(render_target->dxgi_surface);
+-        return hr;
+-    }
+-
+     if (FAILED(hr = ID3D10Device1_QueryInterface(d3d_device, &IID_IDXGIDevice, (void **)&dxgi_device)))
+     {
+         WARN("Failed to get DXGI device, hr %#lx.\n", hr);
+-        ID3D10Texture2D_Release(render_target->readback_texture);
+         IDXGISurface_Release(render_target->dxgi_surface);
+         return hr;
+     }
+@@ -477,7 +495,6 @@
+     if (FAILED(hr))
+     {
+         WARN("Failed to create D2D device, hr %#lx.\n", hr);
+-        ID3D10Texture2D_Release(render_target->readback_texture);
+         IDXGISurface_Release(render_target->dxgi_surface);
+         return hr;
+     }
+@@ -489,7 +506,6 @@
+     if (FAILED(hr))
+     {
+         WARN("Failed to create DXGI surface render target, hr %#lx.\n", hr);
+-        ID3D10Texture2D_Release(render_target->readback_texture);
+         IDXGISurface_Release(render_target->dxgi_surface);
+         return hr;
+     }
+@@ -499,7 +515,6 @@
+     {
+         WARN("Failed to retrieve ID2D1RenderTarget interface, hr %#lx.\n", hr);
+         IUnknown_Release(render_target->dxgi_inner);
+-        ID3D10Texture2D_Release(render_target->readback_texture);
+         IDXGISurface_Release(render_target->dxgi_surface);
+         return hr;
+     }

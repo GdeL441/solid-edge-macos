@@ -17,7 +17,8 @@ ABGEFANGEN = {
     'wglGetProcAddress', 'wglShareLists', 'wglUseFontOutlinesA', 'wglUseFontOutlinesW', 'glCallList', 'glCallLists',
     'glFlush', 'glFinish', 'glDrawBuffer', 'glReadBuffer', 'glCopyPixels', 'glDrawPixels', 'glLogicOp', 'glEnable', 'glDisable', 'glBegin',
     'glClear', 'glDrawArrays', 'glDrawElements', 'glRectf', 'glRectd', 'glRecti', 'glBitmap',
-    'glViewport', 'glScissor', 'glGetIntegerv', 'glGetFloatv', 'glReadPixels', 'glTexImage2D', 'glBindTexture',
+    'glViewport', 'glScissor', 'glGetIntegerv', 'glGetFloatv', 'glReadPixels', 'glTexImage2D', 'glTexSubImage2D',
+    'glCopyTexImage2D', 'glCopyTexSubImage2D', 'glBindTexture',
     # diagnostics only (logging, behavior unchanged):
     'glGetString', 'wglCreateLayerContext', 'wglDescribeLayerPlane', 'wglSwapLayerBuffers',
     'wglRealizeLayerPalette', 'wglSetLayerPaletteEntries', 'wglGetLayerPaletteEntries',

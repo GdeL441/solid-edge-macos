@@ -94,6 +94,11 @@ fi
 
 # Log and status for the wait window. If mode is not chosen yet, use a temporary folder first – after the choice
 # both move to the working folder, leaving symlinks in the temporary folder for the window (it cleans them up at the end).
+OPEN_EXISTING=0
+if [ "${1:-}" = "--open-existing" ]; then
+  OPEN_EXISTING=1
+  shift
+fi
 WAHL=""
 if [ -n "$MODUS" ]; then
   [ -d "$ARBEIT" ] || mkdir -p "$ARBEIT"; LOG="$ARBEIT/start.log"; STATUS="$ARBEIT/status.txt"
@@ -104,14 +109,16 @@ fi
 exec >>"$LOG" 2>&1
 
 # Status: one line per step, "⏳" running, "✓" done.
-: > "$STATUS"
-schritt() { printf '⏳  %s\n' "$*" >> "$STATUS"; echo "--- $*"; }
-fertig()  { LC_ALL=C sed -i '' '$ s/^⏳/✓ /' "$STATUS" 2>/dev/null || true; }
-echo "✓   macOS verified and launched the app" >> "$STATUS"
+if [ "$OPEN_EXISTING" = 0 ]; then
+  : > "$STATUS"
+fi
+schritt() { [ "$OPEN_EXISTING" = 0 ] && printf '⏳  %s\n' "$*" >> "$STATUS"; echo "--- $*"; }
+fertig()  { [ "$OPEN_EXISTING" = 0 ] && LC_ALL=C sed -i '' '$ s/^⏳/✓ /' "$STATUS" 2>/dev/null || true; }
+[ "$OPEN_EXISTING" = 0 ] && echo "✓   macOS verified and launched the app" >> "$STATUS"
 
 # Wait window. After exec below, $$ remains the PID of Edge.exe – that is how the window knows when to close.
 FENSTER=""
-if [ -z "${SE_NUR_EINRICHTEN:-}" ] && [ -f "$RES/warten.js" ]; then
+if [ "$OPEN_EXISTING" = 0 ] && [ -z "${SE_NUR_EINRICHTEN:-}" ] && [ -f "$RES/warten.js" ]; then
   if [ "$NOETIG" = 0 ]; then T1="Starting Solid Edge …"
   elif [ -n "$MODUS" ] && [ -f "$PREFIX/.se-ready" ]; then T1="Updating Solid Edge …"
   else T1="Setting up Solid Edge for the first time …"; fi
@@ -427,19 +434,15 @@ export DXVK_CONFIG_FILE="${DXVK_CONFIG_FILE:-$RES/dxvk.conf}"
 export ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-lazy}"
 export FREETYPE_PROPERTIES="${FREETYPE_PROPERTIES:-truetype:interpreter-version=40}"
 
-if [ -x "$RES/apply-config.sh" ]; then
+if [ "$OPEN_EXISTING" = 0 ] && [ -x "$RES/apply-config.sh" ]; then
   WINE="$WINE_BIN/wine" WINESERVER="$WINE_BIN/wineserver" SE_APP_RESOURCES="$RES" "$RES/apply-config.sh"
 fi
 
-# Dock name "Solid Edge 2026" instead of "wine" or "MetalSharp Wine" (app/wine-umbenennen.sh): build-dmg.sh already
-# configures Wine this way; apply here for older packages. Fast if already done.
-if [ -x "$RES/wine-umbenennen.sh" ] && [ -w "$RES/wine/lib/wine" ] \
+# Dock name "Solid Edge 2026" instead of "wine" (app/wine-umbenennen.sh): only for unsigned Wine Staging
+# (MetalSharp-Wine-x86_64.app is notarized and resolves lib/dxmt relative to lib/wine/x86_64-unix).
+if [ "$OPEN_EXISTING" = 0 ] && [ -x "$RES/wine-umbenennen.sh" ] && [ -w "$RES/wine/lib/wine" ] \
    && { [ ! -L "$RES/wine/lib/wine/x86_64-unix" ] || ! cmp -s "$RES/Wine-Info.plist" "$RES/wine/lib/wine/Solid Edge 2026.app/Info.plist"; }; then
   "$RES/wine-umbenennen.sh" "$RES/wine" "$RES/Wine-Info.plist" "$RES/AppIcon.icns" && echo "Dock name configured"
-fi
-if [ -x "$RES/wine-umbenennen.sh" ] && [ -w "$RES/MetalSharp-Wine-x86_64.app/Contents/lib/wine" ] \
-   && { [ ! -L "$RES/MetalSharp-Wine-x86_64.app/Contents/lib/wine/x86_64-unix" ] || ! cmp -s "$RES/Wine-Info.plist" "$RES/MetalSharp-Wine-x86_64.app/Contents/lib/wine/Solid Edge 2026.app/Info.plist"; }; then
-  "$RES/wine-umbenennen.sh" "$RES/MetalSharp-Wine-x86_64.app/Contents" "$RES/Wine-Info.plist" "$RES/AppIcon.icns" && echo "Dock name configured (MetalSharp)"
 fi
 [ -n "${SE_NUR_EINRICHTEN:-}" ] && { echo "Set up ($MODUS)."; exit 0; }
 unset SE_MODUS SE_NUR_EINRICHTEN
@@ -447,21 +450,36 @@ unset SE_MODUS SE_NUR_EINRICHTEN
 EDGE="$PREFIX/drive_c/$(cat "$RES/edge-path.txt")"
 cd "$(dirname "$EDGE")"
 WINE_ARGS=()
+RAW_FILES=()
 for arg in "$@"; do
   case "$arg" in
     -psn_*) continue ;;
   esac
   if [ "${arg#/}" != "$arg" ] && [ -e "$arg" ]; then
-    win_arg="$("$WINE_BIN/winepath" -w "$arg" 2>/dev/null || printf '%s' "$arg")"
+    RAW_FILES+=("$arg")
+    win_arg="Z:${arg//\//\\}"
     WINE_ARGS+=("$win_arg")
   else
     WINE_ARGS+=("$arg")
   fi
 done
-# If Solid Edge is already running and files were opened from Finder, forward directly without restarting config/wait UI.
-if [ "${#WINE_ARGS[@]}" -gt 0 ] && pgrep -qf 'Program[/\\]Edge\.exe' 2>/dev/null; then
+# If Solid Edge is already running and files were opened from Finder, forward via ShellExecute/DDE or Edge.exe.
+if [ "${#WINE_ARGS[@]}" -gt 0 ] && { [ "$OPEN_EXISTING" = 1 ] || pgrep -qf 'Program[/\\]Edge\.exe' 2>/dev/null; }; then
+  echo "Opening in running Solid Edge: ${WINE_ARGS[*]}"
+  if [ "${#RAW_FILES[@]}" -gt 0 ]; then
+    for rf in "${RAW_FILES[@]}"; do
+      case "$rf" in
+        *.par|*.PAR|*.asm|*.ASM|*.dft|*.DFT|*.psm|*.PSM|*.pwd|*.PWD)
+          "$WINE_BIN/wine" start /unix "$rf" || "$WINE_BIN/wine" "$EDGE" "Z:${rf//\//\\}" ;;
+        *)
+          "$WINE_BIN/wine" "$EDGE" "Z:${rf//\//\\}" ;;
+      esac
+    done
+    exit 0
+  fi
   exec "$WINE_BIN/wine" "$EDGE" "${WINE_ARGS[@]}"
 fi
+[ "${#WINE_ARGS[@]}" -gt 0 ] && echo "Opening on startup: ${WINE_ARGS[*]}"
 echo "msync: ${SE_MSYNC_STATUS:-unavailable} ($WINE_BIN)"
 schritt "Starting Windows environment (Wine) and loading Solid Edge – the Solid Edge splash screen will follow shortly"
 exec "$WINE_BIN/wine" "$EDGE" ${WINE_ARGS[@]+"${WINE_ARGS[@]}"}
