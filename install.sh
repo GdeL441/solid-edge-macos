@@ -143,6 +143,10 @@ if [ -f "$SE_EXE" ]; then
   "$SE_ROOT/set-standard.sh"
   step "UI fonts (Selawik) and Retina DPI"
   "$SE_ROOT/install-fonts.sh"
+  if [ "${SE_INSTALL_KEYSHOT:-1}" = "1" ] && [ -x "$SE_ROOT/install-keyshot.sh" ] && [ -f "$SE_INSTALLER/ISSetupPrerequisites/Keyshot/keyshot_w64.exe" ]; then
+    step "Install KeyShot Studio 2025.1 for Solid Edge"
+    "$SE_ROOT/install-keyshot.sh"
+  fi
   "$SE_ROOT/apply-config.sh"
   step "Done. Launch with: ./start.sh"
 else

@@ -249,7 +249,7 @@ elif [ "$NOETIG" = 1 ]; then
     if [ "$VERSCHIEBEN" = 1 ]; then
       schritt "Moving Windows environment with Solid Edge (first launch only)"
     else
-      schritt "Copying Windows environment with Solid Edge from the DMG (~13 GB, first launch only, several minutes) – keep the DMG open until done"
+      schritt "Copying Windows environment with Solid Edge from the DMG (~17 GB, first launch only, several minutes) – keep the DMG open until done"
     fi
     uebernehmen "$QUELLE/prefix" "$PREFIX"
     chmod -R u+w "$PREFIX.tmp"
@@ -285,6 +285,23 @@ elif [ "$NOETIG" = 1 ]; then
         cp "$QUELLE/prefix/$f" "$PREFIX/$f"; echo "updated: $f"
       fi
     done
+    if [ -f "$PREFIX/drive_c/Program Files/KeyShot Studio/bin/keyshot.exe" ]; then
+      for ksf in "drive_c/Program Files/KeyShot Studio/bin/opengl32.dll" \
+                 "drive_c/Program Files/KeyShot Studio/bin/qt.conf"; do
+        if [ -f "$QUELLE/prefix/$ksf" ] && ! cmp -s "$QUELLE/prefix/$ksf" "$PREFIX/$ksf"; then
+          cp "$QUELLE/prefix/$ksf" "$PREFIX/$ksf"
+          echo "updated: $ksf"
+        fi
+      done
+    elif [ -f "$QUELLE/prefix/drive_c/Program Files/KeyShot Studio/bin/keyshot.exe" ]; then
+      mkdir -p "$PREFIX/drive_c/Program Files" "$PREFIX/drive_c/users/Public/Documents"
+      kopieren "$QUELLE/prefix/drive_c/Program Files/KeyShot Studio" "$PREFIX/drive_c/Program Files/KeyShot Studio"
+      if [ -d "$QUELLE/prefix/drive_c/users/Public/Documents/KeyShot Studio" ] && \
+         [ ! -d "$PREFIX/drive_c/users/Public/Documents/KeyShot Studio" ]; then
+        kopieren "$QUELLE/prefix/drive_c/users/Public/Documents/KeyShot Studio" "$PREFIX/drive_c/users/Public/Documents/KeyShot Studio"
+      fi
+      echo "installed: KeyShot Studio 2025.1"
+    fi
     if [ ! -f "$PREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko/xul.dll" ] && \
        [ -d "$QUELLE/prefix/drive_c/windows/system32/gecko" ]; then
       mkdir -p "$PREFIX/drive_c/windows/system32"
@@ -331,6 +348,7 @@ _OVR_FAST_FINISH="${SE_FAST_FINISH-}"
 _OVR_GL_BACKEND="${SE_GL_BACKEND-}"
 _OVR_D3D_BACKEND="${SE_D3D_BACKEND-}"
 _OVR_VULKAN_ICD="${SE_VULKAN_ICD-}"
+_OVR_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE-}"
 CONF_FILE="$ARBEIT/config.conf"
 if [ ! -f "$CONF_FILE" ] && [ -f "$RES/config.conf.default" ]; then
   cp "$RES/config.conf.default" "$CONF_FILE"
@@ -344,7 +362,9 @@ fi
 [ -n "$_OVR_GL_BACKEND" ] && SE_GL_BACKEND="$_OVR_GL_BACKEND"
 [ -n "$_OVR_D3D_BACKEND" ] && SE_D3D_BACKEND="$_OVR_D3D_BACKEND"
 [ -n "$_OVR_VULKAN_ICD" ] && SE_VULKAN_ICD="$_OVR_VULKAN_ICD"
+[ -n "$_OVR_KEYSHOT_SCALE" ] && SE_KEYSHOT_SCALE="$_OVR_KEYSHOT_SCALE"
 
+export SE_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE:-2.5}"
 export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
 case "$SE_PERF_PROFILE" in
   balanced)
@@ -355,10 +375,21 @@ case "$SE_PERF_PROFILE" in
     [ -z "$_OVR_DPI" ] && SE_DPI=144
     ;;
 esac
-unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_GL_BACKEND _OVR_D3D_BACKEND _OVR_VULKAN_ICD
+unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_GL_BACKEND _OVR_D3D_BACKEND _OVR_VULKAN_ICD _OVR_KEYSHOT_SCALE
 
 export SE_RETINA_UI="${SE_RETINA_UI:-1}"
 export SE_DPI="${SE_DPI:-192}"
+if [ "$SE_RETINA_UI" = "1" ]; then
+  _KS_SCALE="${SE_KEYSHOT_SCALE:-2.5}"
+  [ "$_KS_SCALE" = "auto" ] && _KS_SCALE="2.5"
+else
+  _KS_SCALE="1"
+fi
+unset QT_SCALE_FACTOR
+export QT_ENABLE_HIGHDPI_SCALING=1
+export QT_SCREEN_SCALE_FACTORS="${_KS_SCALE};${_KS_SCALE};${_KS_SCALE};${_KS_SCALE}"
+export QT_SCALE_FACTOR_ROUNDING_POLICY="${QT_SCALE_FACTOR_ROUNDING_POLICY:-PassThrough}"
+unset _KS_SCALE
 export SE_RETINA_VIEWPORT="${SE_RETINA_VIEWPORT:-1}"
 export SE_FAST_FINISH="${SE_FAST_FINISH:-1}"
 if [ -x "$RES/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ]; then

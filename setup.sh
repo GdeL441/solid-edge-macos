@@ -89,7 +89,9 @@ else
   ok "Intel Mac (untested, but should work)"
 fi
 FREI=$(df -g "$ROOT" | awk 'NR==2 {print $4}')
-[ "$FREI" -ge 35 ] || fehler "Not enough disk space: $FREI GB free, at least 35 GB required (60 GB recommended)."
+MIN_GB=40
+[ "${SE_INSTALL_KEYSHOT:-1}" = "0" ] && MIN_GB=35
+[ "$FREI" -ge "$MIN_GB" ] || fehler "Not enough disk space: $FREI GB free, at least $MIN_GB GB required (65 GB recommended)."
 ok "$FREI GB free"
 
 # ---------------------------------------------------------------- 2. Tools

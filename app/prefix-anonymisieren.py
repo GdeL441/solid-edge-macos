@@ -152,6 +152,7 @@ profil = os.path.join(users, neu)
 
 for rel in ("AppData/Local/Temp", "AppData/Roaming/Microsoft/Windows/Recent", "Temp",
             "AppData/Local/Siemens/San",                                   # usage statistics
+            "AppData/Local/CrashDumps/Luxion",                             # KeyShot crash dumps
             "AppData/Roaming/Siemens/Solid Edge/Version 226/Log Files"):
     d = os.path.join(profil, rel)
     if os.path.isdir(d):
@@ -169,6 +170,18 @@ for wurzel, ordner, _ in os.walk(users):
         if o in ("EBWebView", "wine_gecko"):
             shutil.rmtree(os.path.join(wurzel, o), ignore_errors=True)
             ordner.remove(o)
+
+# Neutralize username/hostname paths in KeyShot KSSettings.xml if present under Public or user Documents.
+for ks_root in (os.path.join(users, "Public", "Documents"), os.path.join(profil, "Documents")):
+    if not os.path.isdir(ks_root):
+        continue
+    for ks_sub in ("KeyShot Studio", "KeyShot"):
+        ks_xml = os.path.join(ks_root, ks_sub, "KSSettings.xml")
+        if os.path.isfile(ks_xml):
+            xml_text = open(ks_xml, encoding="utf-8", errors="surrogateescape").read()
+            xml_text = re.sub(re.escape(alt), neu, xml_text, flags=re.I)
+            xml_text = neutralisieren(xml_text)
+            open(ks_xml, "w", encoding="utf-8", errors="surrogateescape").write(xml_text)
 
 # --- Residual scan: all files (text and binary, UTF-8/ASCII and UTF-16) plus file and symlink names -----------
 begriffe = ([alt] if alt != neu else []) + HOSTS + DOMAINS + KURZ + vollname()
@@ -211,9 +224,10 @@ for wurzel, ordner, dateien in os.walk(prefix):
                 rest.append((rel, "symlink target", {m.group()}))
             continue
         if n in dateien and os.path.isfile(p):
-            # Skip content scanning of Siemens's own read-only program files (OSS credits like "Gilles Vollant"
-            # in zlib.dll / ReadMe_OSS.htm) and Wine Gecko's built-in spellcheck dictionaries (en-US.dic).
+            # Skip content scanning of Siemens's and KeyShot's read-only program files (OSS credits like "Gilles Vollant"
+            # in zlib.dll / quazip.dll / zlib_ks.dll / ReadMe_OSS.htm) and Wine Gecko's built-in spellcheck dictionaries.
             if (rel.startswith("drive_c/Program Files/Siemens/") or
+                rel.startswith("drive_c/Program Files/KeyShot Studio/") or
                 rel.startswith("drive_c/windows/system32/gecko/") or
                 rel.startswith("drive_c/windows/syswow64/gecko/")):
                 continue

@@ -102,6 +102,7 @@ rm -rf "$P/drive_c/users/$U/AppData/Local/Temp/"* \
        "$P/drive_c/windows/Installer/"*.tmp \
        "$P/drive_c/windows/Logs/"* \
        "$P/drive_c/ProgramData/Package Cache" \
+       "$P/drive_c/users/$U/AppData/Local/CrashDumps/Luxion" \
        "$P/drive_c/users/$U/AppData/Roaming/Siemens/Solid Edge/Version 226/SEPDFScratch" \
        "$P/dosdevices" \
        "$P/drive_c/shaders" "$P/drive_c/secapture" "$P/drive_c/setrace" "$P/drive_c/skizze-test.par"   # Diagnostics (Mesa shader capture) / MCP image tool
@@ -138,7 +139,7 @@ Solid Edge 2026 for Mac
 2. KEEP THIS DMG MOUNTED and launch Solid Edge from "Applications"
    (on the very first launch: right-click the app → "Open").
 3. On first launch, choose "Installed" or "Portable". Solid Edge will then copy
-   the Windows environment (~13 GB) from this DMG – this takes a few minutes,
+   the Windows environment (~17 GB) from this DMG – this takes a few minutes,
    and a window will show progress.
 4. Once Solid Edge is running, you can eject the DMG.
 
