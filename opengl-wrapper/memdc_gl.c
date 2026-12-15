@@ -313,6 +313,8 @@ static void memdc_mark_dirty(struct memdc *md)
     }
 }
 
+static GLenum zeichenpuffer_aktuell;
+
 static void rpix_mark_draw_dirty(void);
 static void rpix_invalidate_tex(GLuint tex);
 static void rpix_invalidate_fbo(GLuint fbo);
@@ -572,45 +574,6 @@ static BOOL CALLBACK has_visible_desc_cb(HWND child, LPARAM lp)
         return FALSE;
     }
     return TRUE;
-}
-
-static UINT_PTR wmgl_remote_repaint_timer_id;
-static int wmgl_remote_repaint_stage;
-
-static void CALLBACK wmgl_remote_repaint_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
-{
-    HWND root;
-    (void)hwnd; (void)msg; (void)time;
-    KillTimer(NULL, id);
-    if (wmgl_remote_repaint_timer_id == id) wmgl_remote_repaint_timer_id = 0;
-    if (!wmgl_backstage || prozess_endet()) return;
-    root = find_main_root_hwnd(NULL);
-    if (root && IsWindow(root))
-    {
-        RedrawWindow(root, NULL, NULL,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-    }
-    if (wmgl_remote_repaint_stage == 1)
-    {
-        wmgl_remote_repaint_stage = 2;
-        wmgl_remote_repaint_timer_id = SetTimer(NULL, 0, 140, wmgl_remote_repaint_timer);
-    }
-    else
-    {
-        wmgl_remote_repaint_stage = 0;
-    }
-}
-
-static void wmgl_schedule_remote_repaint(HWND root)
-{
-    if (root && IsWindow(root))
-    {
-        RedrawWindow(root, NULL, NULL,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-    }
-    wmgl_remote_repaint_stage = 1;
-    if (wmgl_remote_repaint_timer_id) KillTimer(NULL, wmgl_remote_repaint_timer_id);
-    wmgl_remote_repaint_timer_id = SetTimer(NULL, 0, 35, wmgl_remote_repaint_timer);
 }
 
 static void wmgl_sync_remote_children(HWND any_hwnd, BOOL force_scan)
@@ -1764,12 +1727,14 @@ struct gl_scale_state
     uint64_t back_lineage_gen;
     GLint back_lineage_w, back_lineage_h;
     uint64_t default_fb_gen;
+    HDC last_dc;
+    HGLRC last_rc;
 };
 
 /* ---- FBO Content-Generation CPU Readback Cache (MEMDC_GL_READPIX_CACHE=1) ---- */
 #define RPIX_MAX_FBOS 256
 #define RPIX_CACHE_SLOTS 2
-#define RPIX_MAX_BYTES (32u * 1024u * 1024u)
+#define RPIX_MAX_BYTES (64u * 1024u * 1024u)
 
 struct rpix_fbo_entry
 {
@@ -1920,6 +1885,8 @@ static void rpix_invalidate_default_fb(void)
     }
 }
 
+static GLenum zeichenpuffer_aktuell;
+
 static void rpix_mark_draw_dirty(void)
 {
     struct gl_scale_state *st;
@@ -1928,7 +1895,7 @@ static void rpix_mark_draw_dirty(void)
     if (!st) return;
     if (st->draw_fbo)
         rpix_invalidate_fbo(st->draw_fbo);
-    else
+    else if (zeichenpuffer_aktuell != 0x0404 /* GL_FRONT */)
     {
         st->default_fb_gen = rpix_next_gen();
         st->back_lineage_gen = 0;
@@ -2997,21 +2964,25 @@ static void APIENTRY my_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint s
             }
             else if (st)
             {
-                r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &rfb);
-                st->default_fb_gen = rpix_next_gen();
-                if (rfb && (mask & GL_COLOR_BUFFER_BIT) &&
-                    sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 &&
-                    sx1 == dx1 && sy1 == dy1 && sx1 > 0 && sy1 > 0 &&
-                    (zeichenpuffer_aktuell == 0x0405 || zeichenpuffer_aktuell == 0x0408))
+                GLint db = (GLint)zeichenpuffer_aktuell;
+                r_glGetIntegerv(GL_DRAW_BUFFER, &db);
+                if (db != 0x0404 /* GL_FRONT */)
                 {
-                    st->back_lineage_fbo = (GLuint)rfb;
-                    st->back_lineage_gen = rpix_get_or_init_fbo_gen((GLuint)rfb);
-                    st->back_lineage_w = dx1;
-                    st->back_lineage_h = dy1;
-                }
-                else
-                {
-                    st->back_lineage_gen = 0;
+                    r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &rfb);
+                    st->default_fb_gen = rpix_next_gen();
+                    if (rfb && (mask & GL_COLOR_BUFFER_BIT) &&
+                        sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 &&
+                        sx1 == dx1 && sy1 == dy1 && sx1 > 0 && sy1 > 0)
+                    {
+                        st->back_lineage_fbo = (GLuint)rfb;
+                        st->back_lineage_gen = rpix_get_or_init_fbo_gen((GLuint)rfb);
+                        st->back_lineage_w = dx1;
+                        st->back_lineage_h = dy1;
+                    }
+                    else
+                    {
+                        st->back_lineage_gen = 0;
+                    }
                 }
             }
         }
@@ -3441,12 +3412,22 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format
                 eff_gen = rpix_get_or_init_fbo_gen(eff_fbo);
                 key_rb = (GLenum)rb;
             }
-            else if (rb == GL_BACK && rst && rst->back_lineage_gen != 0 &&
-                     x >= 0 && y >= 0 && x + w <= rst->back_lineage_w && y + h <= rst->back_lineage_h)
+            else if (rb == GL_BACK && rst)
             {
-                eff_fbo = rst->back_lineage_fbo;
-                eff_gen = rst->back_lineage_gen;
-                key_rb = 0x8CE0; /* GL_COLOR_ATTACHMENT0 lineage */
+                if (rst->back_lineage_gen != 0 &&
+                    x >= 0 && y >= 0 && x + w <= rst->back_lineage_w && y + h <= rst->back_lineage_h)
+                {
+                    eff_fbo = rst->back_lineage_fbo;
+                    eff_gen = rst->back_lineage_gen;
+                    key_rb = 0x8CE0; /* GL_COLOR_ATTACHMENT0 lineage */
+                }
+                else
+                {
+                    if (!rst->default_fb_gen) rst->default_fb_gen = rpix_next_gen();
+                    eff_fbo = 0;
+                    eff_gen = rst->default_fb_gen;
+                    key_rb = GL_BACK;
+                }
             }
             if (eff_gen != 0)
             {
@@ -5335,6 +5316,17 @@ BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
             last_vsync_hwnd = glw;
         }
         if (wmgl_backstage && glw) wmgl_register_view(glw, hdc, rc);
+        if (readpix_cache)
+        {
+            struct gl_scale_state *st = cur_glstate();
+            if (st && (st->last_rc != rc || st->last_dc != hdc))
+            {
+                st->last_rc = rc;
+                st->last_dc = hdc;
+                st->default_fb_gen = rpix_next_gen();
+                st->back_lineage_gen = 0;
+            }
+        }
     }
     return ok;
 }
