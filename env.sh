@@ -65,7 +65,7 @@ if [ "$SE_VULKAN_ICD" = "kosmickrisp" ] && [ -f "$SE_ROOT/runtime/kosmickrisp-x8
   export VK_DRIVER_FILES="$SE_ROOT/runtime/kosmickrisp-x86_64/kosmickrisp_mesa_icd.json"
 fi
 
-# Runtime: metalsharp-x64 = MetalSharp Wine 11.0 x86_64 + MSync + DXMT/Mullion (default when installed)
+# Runtime: metalsharp-x64 = MetalSharp Wine 17.0 x86_64 + MSync + DXMT/Mullion (default when installed)
 #          staging        = WineHQ Staging 11.18 + DXVK-macOS + patched d2d1 (fallback when MetalSharp is absent)
 #          gptk           = Gcenx's Game Porting Toolkit Wine 7.7 with D3DMetal – for comparison only
 if [ -z "${SE_RUNTIME:-}" ] || [ "${SE_RUNTIME:-}" = "auto" ]; then

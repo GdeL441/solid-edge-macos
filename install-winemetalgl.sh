@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Installs the WineMetalGL 4.1.0 Wine module (OpenGL 1.0–4.6 -> Apple Metal) into Wine Staging
+# Installs the WineMetalGL 4.9.1 Wine module (OpenGL 1.0–4.6 -> Apple Metal) into Wine Staging
 # without replacing any existing Wine binaries.
-# Downloads and verifies SHA256 into downloads/ and extracts into runtime/winemetalgl-4.1.0/.
+# Downloads and verifies SHA256 into downloads/ and extracts into runtime/winemetalgl-4.9.1/.
 set -euo pipefail
 SE_ROOT="$(cd "$(dirname "$0")" && pwd)"
 source "$SE_ROOT/env.sh"
 
-WMGL_VER="${SE_WMGL_VER:-4.1.0}"
+WMGL_VER="${SE_WMGL_VER:-4.9.1}"
 WMGL_URL="https://github.com/metalsharp/WineMetalGL/releases/download/winemetalgl-${WMGL_VER}"
 WMGL_NAME="winemetalgl-${WMGL_VER}-x86_64"
 TAR="$SE_ROOT/downloads/${WMGL_NAME}.tar.gz"

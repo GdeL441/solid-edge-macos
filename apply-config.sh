@@ -24,7 +24,7 @@ KEYSHOT_SCALE="${SE_KEYSHOT_SCALE:-2.5}"
 [ "$KEYSHOT_SCALE" = "auto" ] && KEYSHOT_SCALE="2.5"
 [ "$RETINA_UI" != "1" ] && KEYSHOT_SCALE="1"
 
-STATE="retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;gl=${GL_BACKEND};ui=snappy-v15;pdf=v4;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric}"
+STATE="retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;gl=${GL_BACKEND};ui=snappy-v16;pdf=v4;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric}"
 [ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 [ "$D3D_BACKEND" != "dxvk" ] && STATE="${STATE};d3d=${D3D_BACKEND}"
@@ -43,6 +43,21 @@ PD="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Program"
 KS_BIN="$WINEPREFIX/drive_c/Program Files/KeyShot Studio/bin"
 [ -f "$KS_BIN/keyshot.exe" ] && STATE="${STATE};ksinst=1"
 
+# Prevent Wine's automatic wineboot --init on existing .NET 4.8 prefixes after a Wine runtime upgrade:
+# wineboot's 32-bit Wow64Install pass hangs indefinitely under .NET 4.8 (see install.sh).
+# Wine builtins in system32/syswow64 carry the "Wine builtin DLL" marker so Wine still loads the
+# active runtime's builtins from lib/wine/, and apply-config.sh syncs the explicit native DLLs below.
+if [ -f "$WINEPREFIX/system.reg" ]; then
+  WINE_INF="$WINE_LIB/../../share/wine/wine.inf"
+  if [ -f "$WINE_INF" ]; then
+    WINE_INF_MTIME="$(stat -f %m "$WINE_INF" 2>/dev/null || true)"
+    CUR_TS="$(tr -d '\r\n' < "$WINEPREFIX/.update-timestamp" 2>/dev/null || true)"
+    if [ -n "$WINE_INF_MTIME" ] && [ "$CUR_TS" != "disable" ] && [ "$CUR_TS" != "$WINE_INF_MTIME" ]; then
+      printf '%s\r\n' "$WINE_INF_MTIME" > "$WINEPREFIX/.update-timestamp"
+    fi
+  fi
+fi
+
 WRAPPER_GL_SRC=""
 for _cand_gl in "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "${SE_APP_RESOURCES:-}/dlls/opengl32.dll"; do
   [ -f "$_cand_gl" ] && { WRAPPER_GL_SRC="$_cand_gl"; break; }
@@ -52,7 +67,34 @@ for _cand_d2d in "$SE_ROOT/d2d1-build/out/d2d1.dll" "${SE_APP_RESOURCES:-}/dlls/
   [ -f "$_cand_d2d" ] && { CUSTOM_D2D1_SRC="$_cand_d2d"; break; }
 done
 
-# Check if state stamp matches AND deployed OpenGL wrapper / Direct2D DLLs match build output.
+_MS_CONTENTS="$(cd "$(dirname "$WINE")/.." && pwd)"
+WMGL_VER="${SE_WMGL_VER:-4.9.1}"
+BACKEND_GL_SRC=""
+if [ "$GL_BACKEND" = "winemetalgl" ]; then
+  case "$WINE" in
+    *MetalSharp-Wine*)
+      for cand in \
+        "$WINE_LIB/../winemetalgl/x86_64-windows/opengl32.dll" \
+        "$SE_ROOT/runtime/winemetalgl-${WMGL_VER}/winemetalgl-${WMGL_VER}-x86_64/module/x86_64-windows/opengl32.dll" \
+        "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
+        [ -f "$cand" ] && { BACKEND_GL_SRC="$cand"; break; }
+      done
+      ;;
+    *)
+      for cand in \
+        "$SE_ROOT/runtime/winemetalgl-${WMGL_VER}/winemetalgl-${WMGL_VER}-x86_64/module/x86_64-windows/opengl32.dll" \
+        "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
+        [ -f "$cand" ] && { BACKEND_GL_SRC="$cand"; break; }
+      done
+      ;;
+  esac
+else
+  for cand in "$SE_ROOT/opengl-wrapper/out/mesaogl32.dll" "$SE_ROOT/runtime/mesa-22.0.3/x64/opengl32.dll" "$WINE_LIB/../zink/x86_64-windows/opengl32.dll"; do
+    [ -f "$cand" ] && { BACKEND_GL_SRC="$cand"; break; }
+  done
+fi
+
+# Check if state stamp matches AND deployed OpenGL wrapper / Direct2D / backend DLLs match source.
 NEED_APPLY=0
 if [ "$OLD_STATE" != "$STATE" ] || ! ls "$FONTS_DIR"/selawk*.ttf >/dev/null 2>&1; then
   NEED_APPLY=1
@@ -61,13 +103,45 @@ if [ -n "$WRAPPER_GL_SRC" ] && [ -d "$PD" ] && \
    ! cmp -s "$WRAPPER_GL_SRC" "$PD/opengl32.dll"; then
   NEED_APPLY=1
 fi
+if [ -n "$BACKEND_GL_SRC" ] && [ -d "$PD" ] && \
+   ! cmp -s "$BACKEND_GL_SRC" "$PD/mesaogl32.dll"; then
+  NEED_APPLY=1
+fi
+if [ "$GL_BACKEND" = "winemetalgl" ] && [ -f "$WINE_LIB/x86_64-windows/winemetalgl.dll" ] && \
+   ! cmp -s "$WINE_LIB/x86_64-windows/winemetalgl.dll" "$WINEPREFIX/drive_c/windows/system32/winemetalgl.dll"; then
+  NEED_APPLY=1
+fi
 if [ -n "$CUSTOM_D2D1_SRC" ] && \
    ! cmp -s "$CUSTOM_D2D1_SRC" "$WINEPREFIX/drive_c/windows/system32/d2d1.dll"; then
   NEED_APPLY=1
 fi
-if [ -f "$KS_BIN/keyshot.exe" ] && { [ ! -f "$KS_BIN/opengl32.dll" ] || ! grep -qs 'fontengine=directwrite' "$KS_BIN/qt.conf" 2>/dev/null; }; then
+if [ -f "$KS_BIN/keyshot.exe" ] && { [ ! -f "$KS_BIN/opengl32.dll" ] || { [ -n "$BACKEND_GL_SRC" ] && ! cmp -s "$BACKEND_GL_SRC" "$KS_BIN/opengl32.dll"; } || ! grep -qs 'fontengine=directwrite' "$KS_BIN/qt.conf" 2>/dev/null; }; then
   NEED_APPLY=1
 fi
+case "$WINE:$D3D_BACKEND" in
+  *MetalSharp-Wine*:mullion|*MetalSharp-Wine*:dxmt)
+    for f in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
+      [ -f "$_MS_CONTENTS/lib/dxmt/x86_64-windows/$f" ] && ! cmp -s "$_MS_CONTENTS/lib/dxmt/x86_64-windows/$f" "$WINEPREFIX/drive_c/windows/system32/$f" && NEED_APPLY=1
+      [ -f "$_MS_CONTENTS/lib/dxmt/i386-windows/$f" ] && ! cmp -s "$_MS_CONTENTS/lib/dxmt/i386-windows/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f" && NEED_APPLY=1
+    done
+    ;;
+  *MetalSharp-Wine*:vkd3d-dxvk)
+    for f in d3d10core.dll d3d11.dll dxgi.dll; do
+      [ -f "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/x86_64-windows/$f" ] && ! cmp -s "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/x86_64-windows/$f" "$WINEPREFIX/drive_c/windows/system32/$f" && NEED_APPLY=1
+      [ -f "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/i386-windows/$f" ] && ! cmp -s "$_MS_CONTENTS/share/metalsharp/vkd3d/dxvk/i386-windows/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f" && NEED_APPLY=1
+    done
+    ;;
+  *)
+    for dx in "$SE_ROOT"/runtime/dxvk/dxvk-*; do
+      [ -d "$dx/x64" ] || continue
+      for f in d3d10core.dll d3d11.dll dxgi.dll; do
+        [ -f "$dx/x64/$f" ] && ! cmp -s "$dx/x64/$f" "$WINEPREFIX/drive_c/windows/system32/$f" && NEED_APPLY=1
+        [ -f "$dx/x32/$f" ] && ! cmp -s "$dx/x32/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f" && NEED_APPLY=1
+      done
+      break
+    done
+    ;;
+esac
 if [ "$NEED_APPLY" = 0 ]; then
   exit 0
 fi
@@ -100,7 +174,10 @@ if [ -d "$PD" ]; then
   if [ "$GL_BACKEND" = "winemetalgl" ]; then
     case "$WINE" in
       *MetalSharp-Wine*)
-        for cand in "$WINE_LIB/../winemetalgl/x86_64-windows/opengl32.dll" "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
+        for cand in \
+          "$WINE_LIB/../winemetalgl/x86_64-windows/opengl32.dll" \
+          "$SE_ROOT/runtime/winemetalgl-${WMGL_VER}/winemetalgl-${WMGL_VER}-x86_64/module/x86_64-windows/opengl32.dll" \
+          "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
           [ -f "$cand" ] || continue
           cmp -s "$cand" "$PD/mesaogl32.dll" || cp -f "$cand" "$PD/mesaogl32.dll"
           break
@@ -110,7 +187,9 @@ if [ -d "$PD" ]; then
         if [ ! -f "$WINE_LIB/x86_64-unix/libwinemetalgl.dylib" ] && [ -x "$SE_ROOT/install-winemetalgl.sh" ]; then
           "$SE_ROOT/install-winemetalgl.sh"
         fi
-        for cand in "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
+        for cand in \
+          "$SE_ROOT/runtime/winemetalgl-${WMGL_VER}/winemetalgl-${WMGL_VER}-x86_64/module/x86_64-windows/opengl32.dll" \
+          "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
           [ -f "$cand" ] || continue
           cmp -s "$cand" "$PD/mesaogl32.dll" || cp -f "$cand" "$PD/mesaogl32.dll"
           break
@@ -133,7 +212,10 @@ fi
 # Configure OpenGL backend (winemetalgl or mesa) directly for KeyShot Studio (without Solid Edge's CAD opengl-wrapper).
 if [ -f "$KS_BIN/keyshot.exe" ]; then
   if [ "$GL_BACKEND" = "winemetalgl" ]; then
-    for cand in "$WINE_LIB/../winemetalgl/x86_64-windows/opengl32.dll" "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
+    for cand in \
+      "$WINE_LIB/../winemetalgl/x86_64-windows/opengl32.dll" \
+      "$SE_ROOT/runtime/winemetalgl-${WMGL_VER}/winemetalgl-${WMGL_VER}-x86_64/module/x86_64-windows/opengl32.dll" \
+      "$SE_ROOT"/runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
       [ -f "$cand" ] || continue
       cmp -s "$cand" "$KS_BIN/opengl32.dll" || cp -f "$cand" "$KS_BIN/opengl32.dll"
       break
@@ -162,7 +244,6 @@ QTCONF
 fi
 
 # Ensure D3D10/D3D11/DXGI DLLs match the active D3D backend for Direct2D SVG rasterization.
-_MS_CONTENTS="$(cd "$(dirname "$WINE")/.." && pwd)"
 case "$WINE:$D3D_BACKEND" in
   *MetalSharp-Wine*:mullion|*MetalSharp-Wine*:dxmt)
     for f in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do

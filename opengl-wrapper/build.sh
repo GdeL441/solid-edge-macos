@@ -23,7 +23,10 @@ command -v "$CC" >/dev/null || { echo "$CC missing – first run: brew install m
 
 mkdir -p "$AUS"
 ALT_GL=""
-for cand in "$HIER"/../runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
+for cand in \
+  "$HIER/../runtime/MetalSharp-Wine-x86_64.app/Contents/lib/winemetalgl/x86_64-windows/opengl32.dll" \
+  "$HIER/../runtime/winemetalgl-${SE_WMGL_VER:-4.9.1}/winemetalgl-${SE_WMGL_VER:-4.9.1}-x86_64/module/x86_64-windows/opengl32.dll" \
+  "$HIER"/../runtime/winemetalgl-*/winemetalgl-*-x86_64/module/x86_64-windows/opengl32.dll; do
   [ -f "$cand" ] && { ALT_GL="$cand"; break; }
 done
 python3 -I "$HIER/gen-def.py" "$MESA/x64/opengl32.dll" "$AUS/opengl32.def" "$ALT_GL"

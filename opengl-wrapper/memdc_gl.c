@@ -334,7 +334,9 @@ static BOOL (WINAPI *orig_GetClientRect)(HWND, RECT *);
  * WineMetalGL's hwnd_placement() only checks direct WS_CHILD windows of the GL HWND and triggers
  * updates via child_window_event() when those direct children show/hide/move. When Solid Edge opens
  * File Backstage, it hides MDIClient and raises a sibling Backstage view in front without generating
- * events on children of Jupiter 3D View. Maintaining transparent disabled MemDcGLCover child HWNDs
+ * events on children of Jupiter 3D View. Maintaining disabled MemDcGLCover child HWNDs
+ * (without WS_EX_TRANSPARENT, which WineMetalGL 4.9.0+ PR #169 skips when cutting Metal layer holes;
+ * cover_proc returns HTTRANSPARENT on WM_NCHITTEST so mouse input passes through)
  * under each GL HWND whenever it is invisible or overlapped by a GW_HWNDPREV ancestor sibling
  * keeps WineMetalGL's Metal layer hidden/masked cleanly. */
 #define MAX_WMGL_VIEWS 8
@@ -894,7 +896,7 @@ static void wmgl_update_view_covers(struct wmgl_view *v, HWND hiding_hwnd, BOOL 
                 {
                     if (!v->covers[i] || !IsWindow(v->covers[i]))
                     {
-                        v->covers[i] = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                        v->covers[i] = CreateWindowExW(WS_EX_NOACTIVATE,
                                                        L"MemDcGLCover", L"", WS_CHILD | WS_DISABLED,
                                                        0, 0, 0, 0, v->gl_hwnd, NULL, hi, NULL);
                     }
