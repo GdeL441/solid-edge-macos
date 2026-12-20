@@ -21,14 +21,14 @@ WV2_ARGS="--no-sandbox --disable-gpu --disable-gpu-compositing --disable-direct-
 for h in HKCU HKLM; do
   "$WINE" reg add "$h\\Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments" /v Edge.exe /t REG_SZ /d "$WV2_ARGS" /f >/dev/null
 done
-# WebView2 draws via DirectComposition (CreateSwapChainForComposition) – DXVK 1.10 does not support this,
-# so the start page would remain blank. Therefore, only msedgewebview2.exe uses Wine's built-in Direct3D.
+# WebView2 draws via DirectComposition (CreateSwapChainForComposition), which can render blank
+# under translated D3D11 layers. Use Wine's built-in Direct3D only for msedgewebview2.exe.
 for f in d3d11 dxgi d2d1 d3d10core; do
   "$WINE" reg add "HKCU\\Software\\Wine\\AppDefaults\\msedgewebview2.exe\\DllOverrides" /v "$f" /t REG_SZ /d builtin /f >/dev/null
 done
 
-$NIEDRIG "$WINE" "$WV2" /silent /install >"$SE_LOGS/webview2-install.log" 2>&1 \
-  || echo "WebView2 installer exited with code $? – see logs/webview2-install.log"
+"$WINE" "$WV2" /silent /install >"$SE_LOGS/webview2-install.log" 2>&1 \
+  || echo "WebView2 installer exited with code $? - see logs/webview2-install.log"
 
 # Otherwise Edge update services keep running indefinitely (blocking "wineserver -w" and wasting CPU).
 for svc in edgeupdate edgeupdatem MicrosoftEdgeElevationService; do

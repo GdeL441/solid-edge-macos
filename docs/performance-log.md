@@ -2,6 +2,10 @@
 
 Baseline and A/B measurements collected on Apple Silicon (M4 Pro, macOS 27.2.1), keeping 2× Retina UI (`SE_RETINA_UI=1`, `SE_DPI=192`) and 2× Retina 3D viewport (`SE_RETINA_VIEWPORT=1`) as the default configuration unless explicitly noted for reference.
 
+## Notes on Tested Upstream Alternatives (Phases 5–6)
+- **DXMT (`3Shain/dxmt` `v0.80`, released 2026-04-23):** Still the latest release and already confirmed to lack `IDXGISurface1` needed by `d2d1.dll` for `WICBitmapRenderTarget` / SVG rendering; `DXVK-macOS 1.10.3` remains required. Instead, `d2d1-build/patches/0003-d2d1-svg-raster-cache.patch` adds a process-wide 256-entry premultiplied BGRA SVG raster cache + reused `NSVGrasterizer` (`D2D1_SVG_CACHE=1`).
+- **KosmicKrisp (`Sikarugir-App/mesa-kosmickrisp` `20261102`, Vulkan 1.4.366):** Passed standalone `run-memdc-test.sh zink` offscreen/BitBlt tests, but `Edge.exe` crashed at startup with an unhandled null-pointer page fault while Zink warned of missing `fillModeNonSolid`, `wideLines`, and `EXT_custom_border_color`. `SE_VULKAN_ICD=moltenvk` stays the default (`SE_VULKAN_ICD=kosmickrisp` kept opt-in).
+
 ## Results
 
 | Date / Commit | Phase / Change | Config Overrides | `bench` median (ms) | `bench` p95 (ms) | `StretchDIBits/s` | `MB/s` blitted | `stretch_ms/s` | `copy_back/s` (`cb_ms/s`) | Ribbon / UI latency | Notes |
@@ -25,9 +29,6 @@ Baseline and A/B measurements collected on Apple Silicon (M4 Pro, macOS 27.2.1),
 | 2026-11-29 00:00 `c101740` | phase4-mesa-skip-dup | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **250.11** | 255.62 | avg 5.9 / peak 49 | avg 144.2 / peak 1202.4 | avg 4.0 / peak 33.7 | avg 0.0 (0.3 ms) | cmd 577.35 ms | mesa+MEMDC_GL_SKIP_DUP=1 |
 | 2026-11-29 00:08 `c101740` | phase6-kosmickrisp-retina (`20261102`) | `gl=mesa, SE_VULKAN_ICD=kosmickrisp, prefix-exp` | FAIL | - | - | - | - | - | - | `run-memdc-test.sh zink` OK, but Zink warns `Apple M4 Pro` lacks `fillModeNonSolid`/`wideLines`/`EXT_custom_border_color` and `Edge.exe` hits null-pointer page fault on startup |
 | 2026-11-29 00:11 `c101740` | final-default-retina | `gl=mesa, r_ui=1, r_vp=1, dpi=192` | **251.93** | 566.51 | avg 11.8 / peak 97 | avg 288.8 / peak 2380.3 | avg 8.1 / peak 67.3 | avg 0.0 (0.3 ms) | cmd 566.24 ms | d2d1_svg_cache+phase1-4_defaults |
-
-## Notes on Tested Upstream Alternatives (Phases 5–6)
-- **DXMT (`3Shain/dxmt` `v0.80`, released 2026-04-23):** Still the latest release and already confirmed to lack `IDXGISurface1` needed by `d2d1.dll` for `WICBitmapRenderTarget` / SVG rendering; `DXVK-macOS 1.10.3` remains required. Instead, `d2d1-build/patches/0003-d2d1-svg-raster-cache.patch` adds a process-wide 256-entry premultiplied BGRA SVG raster cache + reused `NSVGrasterizer` (`D2D1_SVG_CACHE=1`).
-- **KosmicKrisp (`Sikarugir-App/mesa-kosmickrisp` `20261102`, Vulkan 1.4.366):** Passed standalone `run-memdc-test.sh zink` offscreen/BitBlt tests, but `Edge.exe` crashed at startup with an unhandled null-pointer page fault while Zink warned of missing `fillModeNonSolid`, `wideLines`, and `EXT_custom_border_color`. `SE_VULKAN_ICD=moltenvk` stays the default (`SE_VULKAN_ICD=kosmickrisp` kept opt-in).
 | 2026-11-29 20:43 `f1abe04` | metalsharp-11.0-x64-mullion | `gl=winemetalgl, r_ui=1, r_vp=1, dpi=192` | **417.1** | 423.7 | avg 0 / peak 0 | avg 0.0 / peak 0.0 | avg 0.0 / peak 0.0 | avg 0 (0.0 ms) | cmd 650.15 ms | msync+mullion+wmgl |
 | 2026-12-20 00:18 `82253ae` | metalsharp-17.0-x64-mullion | `gl=winemetalgl, r_ui=1, r_vp=1, dpi=192` | **29.28** | 30.61 | avg 0 / peak 0 | avg 0.0 / peak 0.0 | avg 0.0 / peak 0.0 | avg 0 (0.0 ms) | cmd 412.29 ms | msync+mullion+wmgl4.9.1 |
+| 2026-12-20 10:47 `659bf23` | metalsharp-17-clean | `gl=winemetalgl, r_ui=1, r_vp=1, dpi=192` | **27.33** | 28.65 | avg 0 / peak 0 | avg 0.0 / peak 0.0 | avg 0.0 / peak 0.0 | avg 0 (0.0 ms) | cmd 413.31 ms | quit=True(4.15s), wmgl_fswap_peak=74, dup_skip_tot=0 |

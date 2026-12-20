@@ -146,7 +146,7 @@ Custom `d2d1.dll`, built from Wine 11.21 sources (`d2d1-build/build.sh`, mingw-w
 It contains:
 
 1. `0001-d2d1-implement-svg-documents-with-nanosvg.patch` (unchanged, from `downloads/se-wine-fixes/`).
-2. **`d2d1-build/patches/0002-d2d1-geteiltes-d3d-geraet.patch`**:
+2. **`d2d1-build/patches/0002-d2d1-shared-d3d-device.patch`**:
    - **One D3D device per thread** (`dlls/d2d1/shared.c`): `d2d_factory_get_device()` queries a cache keyed by the
      caller's thread ID. The cache holds its own reference so the device survives the "create factory, one icon, release
      everything" pattern. Everything a thread does with D2D runs sequentially anyway. Factories on different threads
@@ -240,7 +240,7 @@ No hang occurred in any measurement run. Assessment:
 
 - The script downloads `downloads/wine-11.21.tar.xz` (~47 MB, SHA-256 verified) once and, if needed, the nanosvg headers
   (`downloads/se-wine-fixes/third_party/nanosvg/`). It requires `brew install mingw-w64` and builds in ~25 s.
-- The previous DLL is kept as `system32/d2d1.dll.vor-geteilt`. **Rollback:** copy this file back (or
+- The previous DLL is kept as `system32/d2d1.dll.pre-shared`. **Rollback:** copy this file back (or
   `downloads/se-wine-fixes/d2d1.fixed.dll`).
 - **`install.sh` (updated):** If `d2d1-build/out/d2d1.dll` is present, it copies it directly to `system32`. Otherwise
   the previous path applies (`patch-d2d1.py` on `downloads/se-wine-fixes/d2d1.dll` or Wine's d2d1). The byte patch
@@ -254,7 +254,7 @@ No hang occurred in any measurement run. Assessment:
 | Path | Contents |
 |---|---|
 | `d2d1-build/build.sh` | build and installation of d2d1 |
-| `d2d1-build/patches/0002-d2d1-geteiltes-d3d-geraet.patch` | shared device, shader cache, release order, statistics (new file `shared.c`) |
+| `d2d1-build/patches/0002-d2d1-shared-d3d-device.patch` | shared device, shader cache, release order, statistics (new file `shared.c`) |
 | `d2d1-build/out/d2d1.dll` | built DLL (installed in system32) |
 | `downloads/wine-11.21.tar.xz` | Wine sources (only `include/`, `dlls/d2d1`, `libs/uuid`, `libs/dxguid` are used) |
 | `downloads/se-wine-fixes/third_party/nanosvg/` | nanosvg headers (zlib license) from solid-edge-wine-fixes |

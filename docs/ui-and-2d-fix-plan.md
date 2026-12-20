@@ -12,7 +12,7 @@
    - `MEMDC_GL_OLEMENU=fix` (`jengine.dll` `OleSetMenuDescriptor` hook in `opengl-wrapper/memdc_gl.c` — needed for "Close Sketch").
    - `MEMDC_GL_EXIT` (`RtlDllShutdownInProgress` + FLS exit guard in `opengl-wrapper/memdc_gl.c`).
    - `opengl-wrapper/font_outlines.c` (`wglUseFontOutlinesA/W` trapezoid tessellator) and `opengl-wrapper/bufregion.c` (`GL_KTX_buffer_region` / `WGL_ARB_buffer_region`).
-   - `d2d1.dll` export ordinals in `d2d1-build/build.sh` (**Solid Edge imports `D2D1CreateFactory` by ordinal 1** — never change `.spec` export ordering) and shared per-thread D3D10 device (`0002-d2d1-geteiltes-d3d-geraet.patch`).
+   - `d2d1.dll` export ordinals in `d2d1-build/build.sh` (**Solid Edge imports `D2D1CreateFactory` by ordinal 1** — never change `.spec` export ordering) and shared per-thread D3D10 device (`0002-d2d1-shared-d3d-device.patch`).
 2. **Keep 2× Retina enabled by default:**
    - Do **not** set `SE_RETINA_UI=0`, `SE_RETINA_VIEWPORT=0`, or lower `SE_DPI` below `192` as a "fix". All fixes must work cleanly at full 2× Retina (`SE_DPI=192`).
 3. **Always bump `STATE` in `apply-config.sh`:**

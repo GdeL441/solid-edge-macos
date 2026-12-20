@@ -11,7 +11,7 @@ the coordinator's request; open items are listed in Section 5.
   (0x575c6–0x575f6). This is a reset of the drawing mode. Afterward there is **no** `glGetError` and no
   capability check.
 - `Visual.dll` and `igl.dll` also import `glLogicOp` directly. Those call sites were not inspected individually
-  because the coordinator closed the question as answered (Section 6.3 (c) in `rechteck-und-wuerfel.md`).
+  because the coordinator closed the question as answered (Section 6.3 (c) in `selection-rect-and-viewcube.md`).
 - **Assessment:** This is unrelated to the HUD. That matches the fact that view cube and rectangle are also missing
   under llvmpipe, even though llvmpipe supports logicOp.
 - Note on the tooling: The names in `re/gltab.pkl` are inaccurate for later slots. Example: slot 0x1808997a0 is

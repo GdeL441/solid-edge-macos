@@ -95,7 +95,7 @@ This also clarifies **who calls `FlushBuffers`**:
   So it uses the same recorder-opcode path (`SendRecorderOpcode`), just with a different opcode. [verified]
 - FlushBuffers is the **full** render pass. It removes pending HUD_REFRESH messages only because a full frame already
   includes the HUD. At the end it posts `InvalidateRect` + `PostMessageW(DeferPaint)` if needed (0x163ec–0x16423).
-  **It is not the consumer of HUD_REFRESH.** The assumption in `rechteck-und-wuerfel.md` 6.2 that drawing happens
+  **It is not the consumer of HUD_REFRESH.** The assumption in `selection-rect-and-viewcube.md` 6.2 that drawing happens
   “only via FlushBuffers” is therefore superseded. [verified]
 - `DeferPaint` (0xC094) is handled by `JView::WindowProc` at 0x246e1: counter JView+0x488, on first occurrence
   `InvalidateRect(hwnd, NULL, TRUE)`. During dragging, DeferPaint is not posted (only in the load phase,

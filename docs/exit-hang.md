@@ -174,7 +174,7 @@ blocks until answered.
 - The new DLL is deployed in both the development prefix and the installed app's prefix
   (`~/Library/Application Support/SolidEdge2026/prefix/…/Program/opengl32.dll`, with the old file kept alongside
   as `opengl32.dll.vor-beenden-fix`).
-- **Still pending:** Without `--selbst-bauen`, `setup.sh` downloads `opengl32.dll` from GitHub Release v1.0. That
+- **Still pending:** Without `--rebuild`, `setup.sh` downloads `opengl32.dll` from GitHub Release v1.0. That
   version does not have the fix; the release and `SHA256SUMS` must be re-uploaded. The template in the app bundle
   (`/Applications/Solid Edge 2026.app/Contents/Resources/prefix`) and the DMG also still contain the old DLL:
   rebuild with `./setup.sh --app` or `build-dmg.sh`.

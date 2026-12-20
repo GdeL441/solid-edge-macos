@@ -47,7 +47,7 @@ if [ ! -f "$KS_EXE" ] || [ "$FORCE" = 1 ]; then
   ln -sfn "$SE_INSTALLER" "$LW_S"
 
   step "Install KeyShot Studio 2025.1 silently (this takes ~1–3 minutes)"
-  $NIEDRIG "$WINE" 'S:\ISSetupPrerequisites\Keyshot\keyshot_w64.exe' /S /AllUsers /no-firewall-rules \
+  "$WINE" 'S:\ISSetupPrerequisites\Keyshot\keyshot_w64.exe' /S /AllUsers /no-firewall-rules \
     2>&1 | tee "$SE_LOGS/keyshot-install.log" || true
 
   # Wait briefly for wineserver to settle, then terminate any lingering updater/daemon helpers

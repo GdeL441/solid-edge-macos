@@ -7,7 +7,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>Uninstall Solid Edge</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.wine.solidedge2026.deinstallieren</string>
+	<string>local.wine.solidedge2026.uninstall</string>
 	<key>CFBundleVersion</key>
 	<string>226.00.01004</string>
 	<key>CFBundleShortVersionString</key>
@@ -15,7 +15,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleExecutable</key>
-	<string>deinstallieren</string>
+	<string>uninstall</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>11.0</string>
 	<key>NSHighResolutionCapable</key>

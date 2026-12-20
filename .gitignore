@@ -7,7 +7,7 @@ dist/
 build/
 *.dmg
 *.lic
-# Downloaded runtimes and sources (see ANLEITUNG-DMG.md)
+# Downloaded runtimes and sources (see docs/dmg-guide.md)
 runtime/
 downloads/
 d2d1-build/work/

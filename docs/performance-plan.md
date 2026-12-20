@@ -121,7 +121,7 @@ Add a default `MVK_CONFIG_LOG_LEVEL=1` (errors only). Then A/B each of the follo
 - `MVK_CONFIG_MAX_ACTIVE_METAL_COMMAND_BUFFERS_PER_QUEUE=64`
 
 ### 1.3 Mesa (viewport) A/B
-- `mesa_glthread=true`: offloads GL calls to a worker thread and helps CPU-bound immediate-mode rendering under Rosetta. **Mandatory check:** the quit test (exit hang, see `docs/beenden-haenger.md`). The wrapper's exit guard should cover it, but verify.
+- `mesa_glthread=true`: offloads GL calls to a worker thread and helps CPU-bound immediate-mode rendering under Rosetta. **Mandatory check:** the quit test (exit hang, see `docs/exit-hang.md`). The wrapper's exit guard should cover it, but verify.
 - `GALLIUM_THREAD` (leave the default on; only confirm it is not forced off anywhere).
 - Make sure no debug variable leaks into normal launches: `MESA_DEBUG`, `GALLIUM_HUD` and `MESA_SHADER_CAPTURE_PATH` must only ever be set in `mesa-test.sh`.
 
@@ -188,7 +188,7 @@ and at runtime, `WINEMSYNC=1 wine cmd /c exit`. msync builds print a line such a
 3. **Build Wine 11.18-staging + msync yourself** (marzent's `wine-msync` patch set, as rebased in CrossOver/WineCX). Only do this if 1 and 2 fail. It is a large job. Write down the build steps in `docs/msync-build.md` and stop to ask the user before investing in it.
 
 ### 2.3 Validation per candidate
-Prefix compatibility (a prefix created by Wine 11 may complain on an older Wine). Then the full regression checklist plus the Phase 0 bench and ribbon latency. Also check thread and memory behavior with `ps -M` like in `docs/threads-und-haenger.md`.
+Prefix compatibility (a prefix created by Wine 11 may complain on an older Wine). Then the full regression checklist plus the Phase 0 bench and ribbon latency. Also check thread and memory behavior with `ps -M` like in `docs/threads-and-hangs.md`.
 
 ### 2.4 Housekeeping regardless of the outcome
 - In `env.sh` and `launcher.sh`, replace the comment "Faster synchronization via Mach semaphores" with an honest one, and set `WINEMSYNC`/`WINEESYNC` only when the runtime supports it (use the grep detection, cached in a stamp file).
@@ -273,7 +273,7 @@ The README rejected DXMT v0.80 because it lacked `IDXGISurface1::GetDC`, which d
    ```
    Add `SE_VULKAN_ICD=moltenvk|kosmickrisp` to `env.sh`/`launcher.sh`, mapping to `VK_DRIVER_FILES` (unset = MoltenVK as today).
 3. Verify that both DXVK (ribbon icons) and Zink (viewport) work, then run the bench.
-4. Only if 3 passes: try upstream **DXVK 2.x** instead of DXVK-macOS 1.10.3 (KosmicKrisp provides the `nullDescriptor`/robustness2 features that DXVK 2 needs). Keep the d2d1 shared-device patch. Watch the thread count (`docs/threads-und-haenger.md`), because DXVK 2 has a different thread model.
+4. Only if 3 passes: try upstream **DXVK 2.x** instead of DXVK-macOS 1.10.3 (KosmicKrisp provides the `nullDescriptor`/robustness2 features that DXVK 2 needs). Keep the d2d1 shared-device patch. Watch the thread count (`docs/threads-and-hangs.md`), because DXVK 2 has a different thread model.
 5. Do **not** try a newer Mesa Zink for the viewport as part of this phase: Mesa ≥ 22.1 presents through a Vulkan swapchain (the gray-block-over-UI problem in the README) regardless of the ICD.
 
 ---

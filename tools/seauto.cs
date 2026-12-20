@@ -1,5 +1,5 @@
 // Controls the running Solid Edge instance via its COM automation interface (SolidEdge.Application).
-// Usage: seauto.exe info | bild <output.png> [width height] | befehl <id>
+// Usage: seauto.exe info | image <output.png> [width height] | command <id>
 using System;
 using System.Runtime.InteropServices;
 
@@ -15,12 +15,12 @@ class SeAuto
             Console.WriteLine("Version: " + app.Version);
             Console.WriteLine("Documents: " + app.Documents.Count);
             if (app.Documents.Count > 0) Console.WriteLine("Active: " + app.ActiveDocument.Name);
-        } else if (cmd == "bild") {
+        } else if (cmd == "image") {
             dynamic view = app.ActiveWindow.View;
             if (a.Length > 3) view.SaveAsImage(a[1], int.Parse(a[2]), int.Parse(a[3]));
             else view.SaveAsImage(a[1]);
             Console.WriteLine("saved: " + a[1]);
-        } else if (cmd == "befehl") {
+        } else if (cmd == "command") {
             app.StartCommand(int.Parse(a[1]));
             Console.WriteLine("started: " + a[1]);
         }

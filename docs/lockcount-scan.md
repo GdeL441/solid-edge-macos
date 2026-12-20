@@ -1,7 +1,7 @@
 # Scan: Control Flow Depending on CRITICAL_SECTION Fields (Wine Semantics)
 
 As of 2026-11-02. Purely static analysis, no Wine runs. Triggered by the confirmed bug in `view.dvx`
-(`docs/rechteck-und-wuerfel.md` 7.7). The same pattern was searched across all PE modules of Solid Edge 2026.
+(`docs/selection-rect-and-viewcube.md` 7.7). The same pattern was searched across all PE modules of Solid Edge 2026.
 
 ## 1. Summary
 
