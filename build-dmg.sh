@@ -83,7 +83,7 @@ cp -cR "$MS_APP" "$CONTENT/MetalSharp-Wine-x86_64.app"
 step "Copy prefix as template (APFS clone) and clean up"
 cp -cR "$WINEPREFIX" "$CONTENT/prefix"
 P="$CONTENT/prefix"
-if [ -n "${USER:-}" ] && [ -d "$P/drive_c/users/$USER" ]; then
+if [ -n "${USER:-}" ] && [ -d "$P/drive_c/users/$USER" ] && [ ! -L "$P/drive_c/users/$USER" ]; then
   U="$USER"
 else
   U="$(basename "$(find "$P/drive_c/users" -mindepth 1 -maxdepth 1 -type d ! -name Public ! -name Default ! -name 'All Users' | head -1)")"
@@ -102,7 +102,7 @@ rm -rf "$P/drive_c/users/$U/AppData/Local/Temp/"* \
        "$P/drive_c/users/$U/AppData/Roaming/Siemens/Solid Edge/Version 226/SEPDFScratch" \
        "$P/dosdevices" \
        "$P/drive_c/shaders" "$P/drive_c/secapture" "$P/drive_c/setrace"
-find "$P/drive_c/users" -mindepth 2 -maxdepth 2 -type l -delete
+find "$P/drive_c/users" -mindepth 1 -maxdepth 2 -type l -delete
 find "$P/drive_c" -iname '*.log' -path '*Temp*' -delete 2>/dev/null || true
 
 step "Strip personal data (username, hostname, recent files lists, Mac paths, browser profiles)"

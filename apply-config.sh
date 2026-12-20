@@ -28,7 +28,7 @@ USER_NAME="${SE_USER_NAME:-}"
 USER_ORG="${SE_ORGANIZATION:-}"
 SAFE_USER="${USER_NAME//[;$'\r\n']/}"
 SAFE_ORG="${USER_ORG//[;$'\r\n']/}"
-STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;ui=snappy-v17;pdf=v4;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
+STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;ui=snappy-v17;pdf=v5;uprof=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
 [ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -97,6 +97,17 @@ for f in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
   [ -f "$MS_CONTENTS/lib/dxmt/x86_64-windows/$f" ] && ! cmp -s "$MS_CONTENTS/lib/dxmt/x86_64-windows/$f" "$WINEPREFIX/drive_c/windows/system32/$f" && NEED_APPLY=1
   [ -f "$MS_CONTENTS/lib/dxmt/i386-windows/$f" ] && ! cmp -s "$MS_CONTENTS/lib/dxmt/i386-windows/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f" && NEED_APPLY=1
 done
+SPOOL_ROOT="$WINEPREFIX/drive_c/windows/system32/spool"
+if [ -f "$WINE_LIB/x86_64-windows/wineps.drv" ]; then
+  for dst in "$SPOOL_ROOT/drivers/x64/3/wineps.drv" "$SPOOL_ROOT/prtprocs/x64/wineps.drv"; do
+    ! cmp -s "$WINE_LIB/x86_64-windows/wineps.drv" "$dst" && NEED_APPLY=1
+  done
+fi
+if [ -f "$WINE_LIB/i386-windows/wineps.drv" ]; then
+  for dst in "$SPOOL_ROOT/drivers/w32x86/3/wineps.drv" "$SPOOL_ROOT/prtprocs/w32x86/wineps.drv"; do
+    ! cmp -s "$WINE_LIB/i386-windows/wineps.drv" "$dst" && NEED_APPLY=1
+  done
+fi
 if [ "$NEED_APPLY" = 0 ]; then
   exit 0
 fi
@@ -183,13 +194,29 @@ for ppd_name in seps2pdf.ppd ugssepdf.ppd; do
   fi
 done
 
+# Sync MetalSharp Wine 17.0 wineps.drv into spool driver and print processor directories.
+if [ -f "$WINE_LIB/x86_64-windows/wineps.drv" ]; then
+  for dst_dir in "$SPOOL_ROOT/drivers/x64/3" "$SPOOL_ROOT/prtprocs/x64"; do
+    mkdir -p "$dst_dir"
+    cmp -s "$WINE_LIB/x86_64-windows/wineps.drv" "$dst_dir/wineps.drv" || \
+      cp -f "$WINE_LIB/x86_64-windows/wineps.drv" "$dst_dir/wineps.drv"
+  done
+fi
+if [ -f "$WINE_LIB/i386-windows/wineps.drv" ]; then
+  for dst_dir in "$SPOOL_ROOT/drivers/w32x86/3" "$SPOOL_ROOT/prtprocs/w32x86"; do
+    mkdir -p "$dst_dir"
+    cmp -s "$WINE_LIB/i386-windows/wineps.drv" "$dst_dir/wineps.drv" || \
+      cp -f "$WINE_LIB/i386-windows/wineps.drv" "$dst_dir/wineps.drv"
+  done
+fi
+
 REG_TMP="$(mktemp /tmp/se-config.XXXXXX)"
 trap 'rm -f "$REG_TMP"' EXIT
 
 PY=(python3)
 [ -d /Library/Apple/usr/libexec/oah ] && PY=(arch -arm64 python3)
 
-"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$PERF_PROFILE" "$WINEPREFIX" "${SE_STANDARD:-ISO Metric}" "$KEYSHOT_SCALE" "$USER_NAME" "$USER_ORG" <<'PY'
+"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$PERF_PROFILE" "$WINEPREFIX" "${SE_STANDARD:-ISO Metric}" "$KEYSHOT_SCALE" "$USER_NAME" "$USER_ORG" "$OLD_STATE" <<'PY'
 import glob, os, struct, sys
 
 dpi = int(sys.argv[1])
@@ -203,6 +230,7 @@ std = sys.argv[8]
 ks_scale = sys.argv[9]
 user_name = sys.argv[10].strip()
 user_org = sys.argv[11].strip()
+old_state = sys.argv[12]
 
 def reg_escape(s):
     return s.replace("\\", "\\\\").replace('"', '\\"')
@@ -280,6 +308,8 @@ with open(out_reg, "w", encoding="utf-16") as f:
             f.write("[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\PrefSets\\Options-UserInfo]\r\n")
             f.write(f'"Name"="{esc_name}"\r\n')
             f.write(f'"Initials"="{reg_escape(initials)}"\r\n\r\n')
+            f.write("[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\Global]\r\n")
+            f.write('"Add user profile information to Solid Edge Documents"=dword:00000001\r\n\r\n')
 
     f.write("[HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]\r\n")
     f.write(f'"RetinaMode"="{mac_retina}"\r\n\r\n')
@@ -497,10 +527,27 @@ with open(out_reg, "w", encoding="utf-16") as f:
 
     f.write("\r\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\Print\\Printers\\Solid Edge PS Printer 3.0\\PPD Overrides]\r\n")
     f.write('"DefaultPageSize"="A4"\r\n')
-    f.write('"DefaultResolution"="1200dpi"\r\n')
+    f.write('"DefaultResolution"=-\r\n')
+
+    has_global_pdf_dpi = False
+    user_reg_path = os.path.join(wineprefix, "user.reg")
+    if os.path.isfile(user_reg_path):
+        in_global = False
+        with open(user_reg_path, "r", encoding="utf-8", errors="replace") as ur:
+            for line in ur:
+                s = line.strip()
+                if s.startswith("["):
+                    in_global = s.startswith("[Software\\\\Siemens\\\\Solid Edge\\\\Version 226\\\\Global]")
+                elif in_global and s.startswith('"PDF_PRINT_QUALITY_DPI"='):
+                    has_global_pdf_dpi = True
+                    break
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\PrefSets\\Options-Save As PDF]\r\n")
-    f.write('"PDF_PRINT_QUALITY_DPI"=dword:000004b0\r\n')
+    f.write('"PDF_PRINT_QUALITY_DPI"=-\r\n')
+
+    if not has_global_pdf_dpi or not old_state or "pdf=v3" in old_state or "pdf=v4" in old_state:
+        f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\Global]\r\n")
+        f.write('"PDF_PRINT_QUALITY_DPI"=dword:000004b0\r\n')
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices]\r\n")
     f.write('"Solid Edge PS Printer 3.0"="wineps.drv,FILE:"\r\n')

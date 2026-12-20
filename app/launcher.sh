@@ -211,6 +211,44 @@ link_user_folders() {
   done
 }
 
+sanitize_win_user() {
+  local s
+  s="$(printf '%s' "$1" | LC_ALL=C tr -d '/\\:*?"<>|\000-\037' | LC_ALL=C sed -E 's/^[[:space:]]+//; s/[[:space:].]+$//')"
+  case "$(printf '%s' "$s" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+    ""|"."|".."|"public"|"default"|"all users"|"con"|"prn"|"aux"|"nul"|com[1-9]|lpt[1-9])
+      printf '' ;;
+    *)
+      printf '%s' "$s" ;;
+  esac
+}
+
+apply_win_user_profile() {
+  local prefix="$1" base_profile="$2" raw_name="$3"
+  local users_dir="$prefix/drive_c/users"
+  local win_user entry target bn
+  win_user="$(sanitize_win_user "$raw_name")"
+  if [ -d "$users_dir" ]; then
+    for entry in "$users_dir"/*; do
+      [ -L "$entry" ] || continue
+      target="$(readlink "$entry" 2>/dev/null || true)"
+      bn="$(basename "$entry")"
+      if [ "$target" = "$base_profile" ] && [ "$bn" != "$win_user" ]; then
+        rm -f "$entry"
+      fi
+    done
+  fi
+  if [ -n "$win_user" ] && [ "$win_user" != "$base_profile" ] && [ -d "$users_dir/$base_profile" ]; then
+    if [ ! -e "$users_dir/$win_user" ] || [ -L "$users_dir/$win_user" ]; then
+      ln -sfn "$base_profile" "$users_dir/$win_user"
+    fi
+  fi
+  if [ -n "$win_user" ] && [ -d "$users_dir/$win_user" ]; then
+    export WINEUSERNAME="$win_user" USER="$win_user"
+  else
+    export WINEUSERNAME="$base_profile" USER="$base_profile"
+  fi
+}
+
 install_uninstaller() {
   local src="$RES/$UNINSTALL_APP" dst; dst="$(dirname "$APP")/$UNINSTALL_APP"
   [ -d "$src" ] || return 0
@@ -332,7 +370,6 @@ fi
 
 export PATH="$WINE_BIN:$PATH"
 export WINEPREFIX="$PREFIX"
-WINEUSERNAME="$(find_profile "$PREFIX")"; export WINEUSERNAME USER="$WINEUSERNAME"
 
 # Load user config.conf while preserving explicit caller overrides.
 _OVR_PERF_PROFILE="${SE_PERF_PROFILE-}"
@@ -383,6 +420,8 @@ for key, val in (("SE_USER_NAME", name), ("SE_ORGANIZATION", org)):
 open(path, "w", encoding="utf-8").write(text)
 PY
 fi
+
+apply_win_user_profile "$PREFIX" "$(find_profile "$PREFIX")" "$SE_USER_NAME"
 
 export SE_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE:-2.5}"
 export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"

@@ -156,11 +156,21 @@ for name in ("system.reg", "user.reg", "userdef.reg"):
         out.append(line)
     text = "\n".join(out)
     text = re.sub(re.escape(old_user), new_user, text, flags=re.I)
+    text = re.sub(
+        r'(?i)(C:\\\\users\\\\)(?!Public(?:\\\\|"|$)|Default(?:\\\\|"|$)|All Users(?:\\\\|"|$))[^"\\\\]+',
+        lambda m: m.group(1) + new_user,
+        text,
+    )
     text = neutralize(text)
     open(path, "w", encoding="utf-8", errors="surrogateescape").write(text)
     print(f"{name}: {removed} entries removed")
 
 users = os.path.join(prefix, "drive_c", "users")
+if os.path.isdir(users):
+    for entry in os.listdir(users):
+        ep = os.path.join(users, entry)
+        if os.path.islink(ep):
+            os.remove(ep)
 if os.path.isdir(os.path.join(users, old_user)) and old_user != new_user:
     shutil.rmtree(os.path.join(users, new_user), ignore_errors=True)
     os.rename(os.path.join(users, old_user), os.path.join(users, new_user))
