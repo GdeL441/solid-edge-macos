@@ -50,6 +50,14 @@ chmod +x "$APP/Contents/MacOS/SolidEdge2026"
 cp "$SE_ROOT/app/Info.plist" "$APP/Contents/Info.plist"
 cp "$SE_ROOT/app/wait-window.js" "$APP/Contents/Resources/wait-window.js"
 cp "$SE_ROOT/config.conf" "$APP/Contents/Resources/config.conf.default"
+python3 -I - "$APP/Contents/Resources/config.conf.default" <<'PY'
+import re, sys
+p = sys.argv[1]
+text = open(p, encoding="utf-8").read()
+text = re.sub(r'^SE_USER_NAME=.*$', 'SE_USER_NAME=""', text, flags=re.M)
+text = re.sub(r'^SE_ORGANIZATION=.*$', 'SE_ORGANIZATION=""', text, flags=re.M)
+open(p, "w", encoding="utf-8").write(text)
+PY
 cp "$SE_ROOT/apply-config.sh" "$APP/Contents/Resources/apply-config.sh"
 chmod +x "$APP/Contents/Resources/apply-config.sh"
 mkdir -p "$APP/Contents/Resources/dlls"
@@ -67,7 +75,7 @@ chmod +x "$UAPP/Contents/MacOS/uninstall"
 cp "$SE_ROOT/app/Uninstall-Info.plist" "$UAPP/Contents/Info.plist"
 # App icon extracted from the installed Edge.exe (Siemens icon is not committed to the repo).
 "$SE_ROOT/app/create-icon.sh" "$SE_EXE" "$APP/Contents/Resources/AppIcon.icns" \
-  || echo "Note: no app icon created (7z missing?) - the app will use the default icon."
+  || echo "Note: no app icon created (icon extraction failed?) - the app will use the default icon."
 
 step "Copy MetalSharp Wine 17.0 runtime (APFS clone)"
 cp -cR "$MS_APP" "$CONTENT/MetalSharp-Wine-x86_64.app"
@@ -82,7 +90,8 @@ else
 fi
 echo "${SE_EXE#$WINEPREFIX/drive_c/}" > "$APP/Contents/Resources/edge-path.txt"
 rm -f "$P/.se-ready" "$P/.se-config-state" "$P/winetricks.log"
-rm -f "$P/drive_c/users/$U/AppData/Roaming/Siemens/Solid Edge/Version 226/Customization/"*/*-LayoutCustom.xml 2>/dev/null || true
+rm -f "$P/drive_c/users/$U/AppData/Roaming/Siemens/Solid Edge/Version 226/Customization/"*/*-LayoutCustom.xml \
+      "$P/drive_c/users/$U/AppData/Roaming/Siemens/Solid Edge/Version 226/KeyshotProcesses.txt" 2>/dev/null || true
 rm -rf "$P/drive_c/users/$U/AppData/Local/Temp/"* \
        "$P/drive_c/users/$U/Temp/"* \
        "$P/drive_c/windows/temp/"* \

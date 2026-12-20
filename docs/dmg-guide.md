@@ -47,14 +47,14 @@ After `./setup.sh` has finished and `./start.sh` launches cleanly:
 1. Stops Wine and runs `./apply-config.sh` so the prefix carries the latest DLLs, Selawik fonts, Gecko 2.47.4, PDF printer, KeyShot configuration, and Retina defaults.
 2. Compiles `app/SolidEdge2026.m` (native Cocoa delegate that handles Finder `odoc` double-click events cleanly).
 3. Clones `runtime/MetalSharp-Wine-x86_64.app` and `prefix/` via APFS copy-on-write (`cp -cR`).
-4. Strips temp files, caches, WebView2/Gecko user profiles, MRU lists, Mac paths, hostnames, and personal identifiers via `app/anonymize-prefix.py` (aborts if any residual personal data is found).
+4. Strips temp files, caches, WebView2/Gecko user profiles, MRU lists, `KeyshotProcesses.txt`, Mac paths, hostnames, and personal identifiers (including the builder's configured name and organization) via `app/anonymize-prefix.py` (aborts if any residual personal data is found). `config.conf.default` also ships with blank `SE_USER_NAME` and `SE_ORGANIZATION`.
 5. Writes `build-id.txt` and builds the DMG (`DMG_FORMAT=ULFO` by default; `ULMO` for smaller/slower LZMA).
 
 ## 4. Using the DMG on Another Mac
 
 1. Drag **Solid Edge 2026** into **Applications**.
 2. **Keep the DMG mounted** and open Solid Edge from Applications (first launch: right-click → **Open**).
-3. Choose **Installed** or **Portable** in the setup prompt. MetalSharp Wine 17.0 (~4.7 GB) and the Windows environment (~17 GB) are copied from the DMG with live progress.
+3. Choose **Installed** or **Portable** in the setup prompt, then enter your own **Full Name** and optional **Organization** (e.g., university or company). MetalSharp Wine 17.0 (~4.7 GB) and the Windows environment (~17 GB) are copied from the DMG with live progress.
 4. Once Solid Edge opens, you can eject the DMG.
 
 ## 5. Uninstalling (Installed Mode)

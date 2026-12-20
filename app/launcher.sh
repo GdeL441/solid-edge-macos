@@ -140,15 +140,21 @@ if [ "$OPEN_EXISTING" = 0 ] && [ -z "${SE_SETUP_ONLY:-}" ] && [ -f "$RES/wait-wi
 fi
 echo "=== $(date) Start (user $ME, app $APP, mode ${MODE:-pending}, work dir ${WORK_DIR:-pending})"
 
+PROMPT_USER_NAME=""
+PROMPT_USER_ORG=""
 if [ -z "$MODE" ]; then
   if [ -z "$WAIT_PID" ]; then MODE=portable
   else
-    echo "Prompting for mode (installed/portable) ..."
+    echo "Prompting for mode (installed/portable) and user profile ..."
     while [ ! -s "$CHOICE_FILE" ]; do
       kill -0 "$WAIT_PID" 2>/dev/null || { echo "Wait window closed, no choice made - aborting."; exit 1; }
       sleep 0.2
     done
-    MODE="$(cat "$CHOICE_FILE")"
+    {
+      IFS= read -r MODE || true
+      IFS= read -r PROMPT_USER_NAME || true
+      IFS= read -r PROMPT_USER_ORG || true
+    } < "$CHOICE_FILE"
     case "$MODE" in installed|portable) ;; *) echo "Cancelled."; exit 0 ;; esac
   fi
   echo "Selected: $MODE"
@@ -336,6 +342,8 @@ _OVR_RETINA_VP="${SE_RETINA_VIEWPORT-}"
 _OVR_FAST_FINISH="${SE_FAST_FINISH-}"
 _OVR_STANDARD="${SE_STANDARD-}"
 _OVR_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE-}"
+_OVR_USER_NAME="${SE_USER_NAME-}"
+_OVR_ORGANIZATION="${SE_ORGANIZATION-}"
 CONF_FILE="$WORK_DIR/config.conf"
 if [ ! -f "$CONF_FILE" ] && [ -f "$RES/config.conf.default" ]; then
   cp "$RES/config.conf.default" "$CONF_FILE"
@@ -348,6 +356,33 @@ fi
 [ -n "$_OVR_FAST_FINISH" ] && SE_FAST_FINISH="$_OVR_FAST_FINISH"
 [ -n "$_OVR_STANDARD" ] && SE_STANDARD="$_OVR_STANDARD"
 [ -n "$_OVR_KEYSHOT_SCALE" ] && SE_KEYSHOT_SCALE="$_OVR_KEYSHOT_SCALE"
+[ -n "$_OVR_USER_NAME" ] && SE_USER_NAME="$_OVR_USER_NAME"
+[ -n "$_OVR_ORGANIZATION" ] && SE_ORGANIZATION="$_OVR_ORGANIZATION"
+[ -n "$PROMPT_USER_NAME" ] && SE_USER_NAME="$PROMPT_USER_NAME"
+[ -n "$PROMPT_USER_ORG" ] && SE_ORGANIZATION="$PROMPT_USER_ORG"
+
+export SE_USER_NAME="${SE_USER_NAME:-}"
+export SE_ORGANIZATION="${SE_ORGANIZATION:-}"
+if [ "$NEED_SETUP" = 1 ] && [ -f "$CONF_FILE" ] && { [ -n "$SE_USER_NAME" ] || [ -n "$SE_ORGANIZATION" ]; }; then
+  python3 -I - "$CONF_FILE" "$SE_USER_NAME" "$SE_ORGANIZATION" <<'PY' || true
+import re, sys
+path, name, org = sys.argv[1], sys.argv[2], sys.argv[3]
+def esc(v):
+    return v.replace("\\", "\\\\").replace('"', '\\"')
+text = open(path, encoding="utf-8").read()
+for key, val in (("SE_USER_NAME", name), ("SE_ORGANIZATION", org)):
+    if not val:
+        continue
+    line = f'{key}="{esc(val)}"'
+    if re.search(rf'^{key}=.*$', text, re.M):
+        text = re.sub(rf'^{key}=.*$', lambda _, l=line: l, text, count=1, flags=re.M)
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += line + "\n"
+open(path, "w", encoding="utf-8").write(text)
+PY
+fi
 
 export SE_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE:-2.5}"
 export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
@@ -360,7 +395,7 @@ case "$SE_PERF_PROFILE" in
     [ -z "$_OVR_DPI" ] && SE_DPI=144
     ;;
 esac
-unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_STANDARD _OVR_KEYSHOT_SCALE
+unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_STANDARD _OVR_KEYSHOT_SCALE _OVR_USER_NAME _OVR_ORGANIZATION PROMPT_USER_NAME PROMPT_USER_ORG
 
 export SE_RETINA_UI="${SE_RETINA_UI:-1}"
 export SE_DPI="${SE_DPI:-192}"

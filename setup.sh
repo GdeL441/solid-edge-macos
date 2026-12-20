@@ -4,7 +4,9 @@
 #   ./setup.sh              set up, then launch with ./start.sh
 #   ./setup.sh --app        also create "Solid Edge 2026.app" under /Applications (double-click to launch);
 #                           prompts for mode: portable (default, self-contained) or installed
-#   ./setup.sh --portable   or --installed: like --app, sets mode without prompting
+#   ./setup.sh --installed  or --portable: like --app, sets mode without prompting
+#   ./setup.sh --name NAME  full name for Solid Edge document properties (prompted if blank)
+#   ./setup.sh --org ORG    organization/university for Solid Edge metadata (optional, prompted if blank)
 #   ./setup.sh --dmg        also build a DMG for your other Macs (do not redistribute publicly!)
 #   ./setup.sh --rebuild    rebuild custom DLLs (d2d1.dll, opengl32.dll) and init-se-printer.exe from source
 #   ./setup.sh --clean      after --app, delete build files (installer copy, runtimes, prefix; app remains)
@@ -26,9 +28,10 @@ GECKO_URL="https://dl.winehq.org/wine/wine-gecko/2.47.4/${GECKO_MSI}"
 SIEMENS_URL="https://resources.sw.siemens.com/en-US/download-solid-edge-community-edition"
 
 APP=0; DMG=0; REBUILD=0; CLEAN=0; LAUNCH=0; MODE=""
+CLI_NAME_SET=0; CLI_NAME=""; CLI_ORG_SET=0; CLI_ORG=""
 DATA="${SE_DATA_DIR:-$HOME/Library/Application Support/SolidEdge2026}"
-for a in "$@"; do
-  case "$a" in
+while [ $# -gt 0 ]; do
+  case "$1" in
     --app) APP=1 ;;
     --dmg) DMG=1 ;;
     --rebuild) REBUILD=1 ;;
@@ -36,9 +39,14 @@ for a in "$@"; do
     --launch) LAUNCH=1 ;;
     --installed) MODE=installed; APP=1 ;;
     --portable) MODE=portable; APP=1 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
-    *) echo "Unknown option: $a (see ./setup.sh --help)" >&2; exit 2 ;;
+    --name=*) CLI_NAME="${1#--name=}"; CLI_NAME_SET=1 ;;
+    --name) [ $# -ge 2 ] || { echo "Missing value for --name" >&2; exit 2; }; shift; CLI_NAME="$1"; CLI_NAME_SET=1 ;;
+    --org=*) CLI_ORG="${1#--org=}"; CLI_ORG_SET=1 ;;
+    --org) [ $# -ge 2 ] || { echo "Missing value for --org" >&2; exit 2; }; shift; CLI_ORG="$1"; CLI_ORG_SET=1 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    *) echo "Unknown option: $1 (see ./setup.sh --help)" >&2; exit 2 ;;
   esac
+  shift
 done
 
 step()     { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
@@ -76,6 +84,76 @@ PROMPT
   fi
 fi
 
+# ---------------------------------------------------------------- User profile (name & organization)
+CFG_USER_NAME=""
+CFG_ORG=""
+if [ -f config.conf ]; then
+  read -r CFG_USER_NAME CFG_ORG < <(python3 -I - config.conf <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+def get(key):
+    m = re.search(rf'^{key}="((?:\\.|[^"\\])*)"', text, re.M)
+    if not m:
+        return ""
+    return re.sub(r'\\(.)', r'\1', m.group(1))
+print(get("SE_USER_NAME").replace("\t", " "), end="\t")
+print(get("SE_ORGANIZATION").replace("\t", " "))
+PY
+) || true
+fi
+if [ "$CLI_NAME_SET" = 1 ]; then
+  SE_USER_NAME="$CLI_NAME"
+elif [ -z "${SE_USER_NAME+x}" ]; then
+  SE_USER_NAME="$CFG_USER_NAME"
+fi
+if [ "$CLI_ORG_SET" = 1 ]; then
+  SE_ORGANIZATION="$CLI_ORG"
+elif [ -z "${SE_ORGANIZATION+x}" ]; then
+  SE_ORGANIZATION="$CFG_ORG"
+fi
+if [ -t 0 ] && [ "$CLI_NAME_SET" = 0 ] && [ -z "$SE_USER_NAME" ]; then
+  DEFAULT_FULL_NAME="$(id -F 2>/dev/null || true)"
+  echo ""
+  echo "    Solid Edge user profile (used for document Author/Owner and Company metadata):"
+  printf '    Full name [%s] (Enter to accept, - to skip): ' "$DEFAULT_FULL_NAME"
+  read -r _NAME_IN || _NAME_IN=""
+  if [ "$_NAME_IN" = "-" ]; then
+    SE_USER_NAME=""
+  elif [ -n "$_NAME_IN" ]; then
+    SE_USER_NAME="$_NAME_IN"
+  else
+    SE_USER_NAME="$DEFAULT_FULL_NAME"
+  fi
+  if [ "$CLI_ORG_SET" = 0 ] && [ -z "$SE_ORGANIZATION" ]; then
+    printf '    Organization (e.g. KU Leuven, optional) []: '
+    read -r _ORG_IN || _ORG_IN=""
+    SE_ORGANIZATION="$_ORG_IN"
+  fi
+  unset _NAME_IN _ORG_IN DEFAULT_FULL_NAME
+elif [ -n "$SE_USER_NAME" ] || [ -n "$SE_ORGANIZATION" ]; then
+  ok "User profile: ${SE_USER_NAME:-<blank>}${SE_ORGANIZATION:+ ($SE_ORGANIZATION)}"
+fi
+export SE_USER_NAME="${SE_USER_NAME:-}"
+export SE_ORGANIZATION="${SE_ORGANIZATION:-}"
+if [ -f config.conf ]; then
+  python3 -I - config.conf "$SE_USER_NAME" "$SE_ORGANIZATION" <<'PY'
+import re, sys
+path, name, org = sys.argv[1], sys.argv[2], sys.argv[3]
+def esc(v):
+    return v.replace("\\", "\\\\").replace('"', '\\"')
+text = open(path, encoding="utf-8").read()
+for key, val in (("SE_USER_NAME", name), ("SE_ORGANIZATION", org)):
+    line = f'{key}="{esc(val)}"'
+    if re.search(rf'^{key}=.*$', text, re.M):
+        text = re.sub(rf'^{key}=.*$', lambda _, l=line: l, text, count=1, flags=re.M)
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += line + "\n"
+open(path, "w", encoding="utf-8").write(text)
+PY
+fi
+
 # ---------------------------------------------------------------- 1. Check Mac
 step "Check Mac"
 [ "$(uname -s)" = Darwin ] || fail "This script is for macOS."
@@ -98,11 +176,11 @@ ok "${FREE_GB} GB free"
 step "Tools (Homebrew)"
 command -v brew >/dev/null || fail "Homebrew is missing. Install: https://brew.sh - then re-run ./setup.sh."
 MISSING=()
-for p in winetricks p7zip mingw-w64; do
+for p in winetricks mingw-w64; do
   brew list --formula "$p" >/dev/null 2>&1 || MISSING+=("$p")
 done
 if [ ${#MISSING[@]} -gt 0 ]; then brew install "${MISSING[@]}"; fi
-ok "winetricks, p7zip, mingw-w64"
+ok "winetricks, mingw-w64"
 
 # ---------------------------------------------------------------- 3. Solid Edge Installer
 step "Solid Edge Installer"
@@ -222,7 +300,8 @@ if [ -n "$APP_PATH" ] && [ -d "$DATA/new" ]; then
     done
   }
   tail_log "$WORK_DIR/start.log" & TAIL_PID=$!
-  open -n -W --env SE_SETUP_ONLY=1 --env SE_MODE="$MODE" ${SE_DATA_DIR:+--env SE_DATA_DIR="$SE_DATA_DIR"} "$APP_PATH" || true
+  open -n -W --env SE_SETUP_ONLY=1 --env SE_MODE="$MODE" ${SE_DATA_DIR:+--env SE_DATA_DIR="$SE_DATA_DIR"} \
+    ${SE_USER_NAME:+--env SE_USER_NAME="$SE_USER_NAME"} ${SE_ORGANIZATION:+--env SE_ORGANIZATION="$SE_ORGANIZATION"} "$APP_PATH" || true
   sleep 1.2; kill "$TAIL_PID" 2>/dev/null; wait "$TAIL_PID" 2>/dev/null || true
   [ -x "$APP_PATH/Contents/Resources/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ] && [ -f "$WORK_DIR/prefix/.se-ready" ] \
     || fail "App setup failed - see $WORK_DIR/start.log"

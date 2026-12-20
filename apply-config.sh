@@ -24,7 +24,11 @@ KEYSHOT_SCALE="${SE_KEYSHOT_SCALE:-2.5}"
 [ "$KEYSHOT_SCALE" = "auto" ] && KEYSHOT_SCALE="2.5"
 [ "$RETINA_UI" != "1" ] && KEYSHOT_SCALE="1"
 
-STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;ui=snappy-v17;pdf=v4;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric}"
+USER_NAME="${SE_USER_NAME:-}"
+USER_ORG="${SE_ORGANIZATION:-}"
+SAFE_USER="${USER_NAME//[;$'\r\n']/}"
+SAFE_ORG="${USER_ORG//[;$'\r\n']/}"
+STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;ui=snappy-v17;pdf=v4;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
 [ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -185,7 +189,7 @@ trap 'rm -f "$REG_TMP"' EXIT
 PY=(python3)
 [ -d /Library/Apple/usr/libexec/oah ] && PY=(arch -arm64 python3)
 
-"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$PERF_PROFILE" "$WINEPREFIX" "${SE_STANDARD:-ISO Metric}" "$KEYSHOT_SCALE" <<'PY'
+"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$PERF_PROFILE" "$WINEPREFIX" "${SE_STANDARD:-ISO Metric}" "$KEYSHOT_SCALE" "$USER_NAME" "$USER_ORG" <<'PY'
 import glob, os, struct, sys
 
 dpi = int(sys.argv[1])
@@ -197,6 +201,11 @@ perf_profile = sys.argv[6]
 wineprefix = sys.argv[7]
 std = sys.argv[8]
 ks_scale = sys.argv[9]
+user_name = sys.argv[10].strip()
+user_org = sys.argv[11].strip()
+
+def reg_escape(s):
+    return s.replace("\\", "\\\\").replace('"', '\\"')
 
 def read_ttf_full_name(path):
     data = open(path, "rb").read()
@@ -238,8 +247,39 @@ for p in sorted(glob.glob(os.path.join(fonts_dir, "selawk*.ttf"))):
     full = read_ttf_full_name(p) or os.path.splitext(fn)[0]
     font_entries.append((f"{full} (TrueType)", fn))
 
-with open(out_reg, "w", encoding="utf-8") as f:
+with open(out_reg, "w", encoding="utf-16") as f:
     f.write("Windows Registry Editor Version 5.00\r\n\r\n")
+
+    if user_name or user_org:
+        esc_name = reg_escape(user_name)
+        esc_org = reg_escape(user_org)
+        for key in (
+            "HKEY_LOCAL_MACHINE\\Software\\Siemens\\Solid Edge",
+            "HKEY_LOCAL_MACHINE\\Software\\Siemens\\Solid Edge\\Version 226\\CurrentVersion",
+        ):
+            f.write(f"[{key}]\r\n")
+            if user_name:
+                f.write(f'"Owner"="{esc_name}"\r\n')
+            if user_org:
+                f.write(f'"Company"="{esc_org}"\r\n')
+            f.write("\r\n")
+        for key in (
+            "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion",
+            "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion",
+            "HKEY_LOCAL_MACHINE\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion",
+            "HKEY_LOCAL_MACHINE\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion",
+        ):
+            f.write(f"[{key}]\r\n")
+            if user_name:
+                f.write(f'"RegisteredOwner"="{esc_name}"\r\n')
+            if user_org:
+                f.write(f'"RegisteredOrganization"="{esc_org}"\r\n')
+            f.write("\r\n")
+        if user_name:
+            initials = "".join(part[0].upper() for part in user_name.split() if part)[:4]
+            f.write("[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\PrefSets\\Options-UserInfo]\r\n")
+            f.write(f'"Name"="{esc_name}"\r\n')
+            f.write(f'"Initials"="{reg_escape(initials)}"\r\n\r\n')
 
     f.write("[HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]\r\n")
     f.write(f'"RetinaMode"="{mac_retina}"\r\n\r\n')

@@ -44,6 +44,7 @@ cd solid-edge-macos
 Useful `./setup.sh` flags:
 - `--app` — also create `/Applications/Solid Edge 2026.app` (prompts for **Installed** or **Portable** mode)
 - `--installed` / `--portable` — imply `--app` and skip the prompt
+- `--name <name>` / `--org <org>` — set full name and organization for document metadata (otherwise prompted during setup)
 - `--dmg` — build `dist/SolidEdge2026-macOS.dmg` for your other Macs (**do not redistribute publicly**)
 - `--rebuild` — force rebuilding `d2d1.dll`, `opengl32.dll`, and `init-se-printer.exe` from source
 - `--clean` — after `--app`, remove temporary build/installer files
@@ -53,7 +54,7 @@ Useful `./setup.sh` flags:
 
 - **Apple Silicon Mac** (M1–M4) running macOS 15 or newer (tested on M4 Pro, macOS 27.3)
 - **Rosetta 2** (installed automatically if absent)
-- **Homebrew** with `winetricks`, `p7zip`, and `mingw-w64` (installed automatically by `setup.sh`)
+- **Homebrew** with `winetricks` and `mingw-w64` (installed automatically by `setup.sh`)
 - **Free Siemens account** to download Solid Edge 2026 Community Edition (~5 GB)
 - **Disk space:** ~45 GB free during setup (~22 GB afterward with KeyShot Studio 2025.1; ~17 GB prefix + ~4.7 GB runtime)
 - **Time:** ~30–40 minutes on first install (mostly .NET Framework 4.8)
@@ -105,6 +106,8 @@ Edit `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdg
 | `SE_STANDARD` | `"ISO Metric"` | Default drafting/drawing template standard (`ISO Metric`, `DIN Metric`, `ANSI Inch`, etc.) |
 | `SE_INSTALL_KEYSHOT` | `1` | Install bundled KeyShot Studio 2025.1 during setup |
 | `SE_KEYSHOT_SCALE` | `2.5` | KeyShot Qt HiDPI scale factor when `SE_RETINA_UI=1` |
+| `SE_USER_NAME` | `""` | Full name stored in Solid Edge document properties (`Owner`, `RegisteredOwner`, `Options-UserInfo`); prompted during setup if blank |
+| `SE_ORGANIZATION` | `""` | Organization/university stored in Solid Edge metadata (`Company`, `RegisteredOrganization`); optional, prompted during setup if blank |
 
 Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed). Re-running `./apply-config.sh` is an instant no-op when already up to date.
 

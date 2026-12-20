@@ -95,8 +95,12 @@ step "Install Solid Edge 2026 (silent, log: logs/msi-install.log)"
 DRIVE_S="$WINEPREFIX/dosdevices/s:"
 ln -sfn "$SE_INSTALLER" "$DRIVE_S"
 rm -f "$WINEPREFIX/drive_c/windows/temp/msi-install.log"
-"$WINE" msiexec /i 'S:\Siemens Solid Edge 2026.msi' /qn /norestart LICENSEDIR='S:\LicenseFile' \
-  /l*v 'C:\windows\temp\msi-install.log' \
+MSI_ARGS=(/i 'S:\Siemens Solid Edge 2026.msi' /qn /norestart 'LICENSEDIR=S:\LicenseFile' /l*v 'C:\windows\temp\msi-install.log')
+[ -n "${SE_USER_NAME:-}" ] && MSI_ARGS+=("USERNAME=${SE_USER_NAME}")
+if [ -n "${SE_ORGANIZATION:-}" ]; then
+  MSI_ARGS+=("ORGANIZATION=${SE_ORGANIZATION}" "COMPANYNAME=${SE_ORGANIZATION}")
+fi
+"$WINE" msiexec "${MSI_ARGS[@]}" \
   || echo "msiexec exited with code $? (often 103 under Wine despite success) - checking Edge.exe."
 "$WINESERVER" -w
 cp "$WINEPREFIX/drive_c/windows/temp/msi-install.log" "$SE_LOGS/msi-install.log" 2>/dev/null || true

@@ -28,6 +28,8 @@ function run(argv) {
     ui.steps.stringValue = readTail(statusFile, 1) + '\n⏳  Waiting for your choice: Installed or Portable';
     showFront(ui.win);
     let answer = 'cancel';
+    let userName = '';
+    let userOrg = '';
     try {
       SA.activate();
       const r = SA.displayDialog(CHOICE_TEXT, {
@@ -37,7 +39,35 @@ function run(argv) {
       });
       answer = r.buttonReturned === 'Portable' ? 'portable' : 'installed';
     } catch (e) { answer = 'cancel'; }
-    $(answer).writeToFileAtomicallyEncodingError(choiceFile, true, $.NSUTF8StringEncoding, null);
+    if (answer !== 'cancel') {
+      ui.steps.stringValue = readTail(statusFile, 1) + '\n⏳  Waiting for your user profile (Full Name & Organization)';
+      let defaultName = '';
+      try { defaultName = (ObjC.unwrap($.NSFullUserName()) || '').replace(/[\r\n]+/g, ' ').trim(); } catch (e) {}
+      try {
+        SA.activate();
+        const rn = SA.displayDialog('Enter your full name for Solid Edge document properties (Author / Owner):', {
+          withTitle: 'Solid Edge 2026 – User Profile',
+          defaultAnswer: defaultName,
+          buttons: ['Skip', 'Continue'],
+          defaultButton: 'Continue',
+          withIcon: 'note'
+        });
+        if (rn.buttonReturned === 'Continue') userName = (rn.textReturned || '').replace(/[\r\n]+/g, ' ').trim();
+      } catch (e) { userName = ''; }
+      try {
+        SA.activate();
+        const ro = SA.displayDialog('Enter your organization or university (optional, e.g. KU Leuven):', {
+          withTitle: 'Solid Edge 2026 – Organization',
+          defaultAnswer: '',
+          buttons: ['Skip', 'Continue'],
+          defaultButton: 'Continue',
+          withIcon: 'note'
+        });
+        if (ro.buttonReturned === 'Continue') userOrg = (ro.textReturned || '').replace(/[\r\n]+/g, ' ').trim();
+      } catch (e) { userOrg = ''; }
+    }
+    const payload = answer + '\n' + userName + '\n' + userOrg + '\n';
+    $(payload).writeToFileAtomicallyEncodingError(choiceFile, true, $.NSUTF8StringEncoding, null);
     if (answer === 'cancel') { ui.win.close; cleanup(statusFile, logFile, choiceFile); return; }
     showFront(ui.win);
   } else {

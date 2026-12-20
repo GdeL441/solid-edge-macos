@@ -37,7 +37,17 @@ HOST_VALUES = [
      {"hostname", "domain", "nv hostname", "nv domain", "dhcpdomain", "dhcpnameserver", "nameserver"}),
 ]
 VOLATILE_SECTION = re.compile(r"^\[Volatile Environment(\\\\[^\]]*)?\]", re.I)
+IDENTITY_VALUES = [
+    (re.compile(r"^\[Software\\\\Siemens\\\\Solid Edge(\\\\Version \d+\\\\CurrentVersion)?\]", re.I),
+     {"owner", "company"}),
+    (re.compile(r"^\[Software\\\\(Wow6432Node\\\\)?Microsoft\\\\Windows( NT)?\\\\CurrentVersion\]", re.I),
+     {"registeredowner", "registeredorganization"}),
+    (re.compile(r"^\[Software\\\\Siemens\\\\Solid Edge\\\\Version \d+\\\\PrefSets\\\\Options-UserInfo\]", re.I),
+     {"name", "initials", "address"}),
+]
+GENERIC_IDENTITY = {"user", "siemens", "solid edge", "microsoft", "apple", "localhost", "wine"}
 VALUE_NAME = re.compile(r'^"((?:[^"\\]|\\.)*)"=')
+STRING_VALUE = re.compile(r'^"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"\s*$')
 GENERIC_DOMAINS = {"local", "lan", "home", "localdomain", "domain", "box", "intern", "internal", "home.arpa"}
 
 
@@ -97,17 +107,24 @@ def neutralize(text):
     return text
 
 
+extra_identity_terms = []
+for env_key in ("SE_USER_NAME", "SE_ORGANIZATION"):
+    env_val = os.environ.get(env_key, "").strip()
+    if len(env_val) >= 4 and env_val.lower() not in GENERIC_IDENTITY:
+        extra_identity_terms.append(env_val)
+
 for name in ("system.reg", "user.reg", "userdef.reg"):
     path = os.path.join(prefix, name)
     if not os.path.exists(path):
         continue
     lines = open(path, encoding="utf-8", errors="surrogateescape").read().split("\n")
-    out, in_mru, host_keys, in_volatile, removed = [], False, set(), False, 0
+    out, in_mru, host_keys, id_keys, in_volatile, removed = [], False, set(), set(), False, 0
     for line in lines:
         if line.startswith("["):
             in_mru = bool(MRU_SECTION.match(line))
             in_volatile = bool(VOLATILE_SECTION.match(line))
             host_keys = next((keys for pat, keys in HOST_VALUES if pat.match(line)), set())
+            id_keys = next((keys for pat, keys in IDENTITY_VALUES if pat.match(line)), set())
             if in_volatile:
                 removed += 1
         if in_volatile:
@@ -118,6 +135,15 @@ for name in ("system.reg", "user.reg", "userdef.reg"):
             continue
         if single_line and host_keys and (m := VALUE_NAME.match(line)) and m.group(1).lower() in host_keys:
             removed += 1
+            continue
+        if single_line and id_keys and (m := STRING_VALUE.match(line)) and m.group(1).lower() in id_keys:
+            old_val = m.group(2).replace('\\\\', '\\').replace('\\"', '"').strip()
+            if old_val:
+                if len(old_val) >= 4 and old_val.lower() not in GENERIC_IDENTITY:
+                    extra_identity_terms.append(old_val)
+                line = f'"{m.group(1)}"=""'
+                removed += 1
+            out.append(line)
             continue
         in_home = home_win.lower() in line.lower() or home_unix.lower() in line.lower()
         if single_line and SOURCE_VALUE.match(line) and in_home:
@@ -142,13 +168,20 @@ profile = os.path.join(users, new_user)
 
 for rel in ("AppData/Local/Temp", "AppData/Roaming/Microsoft/Windows/Recent", "Temp",
             "AppData/Local/Siemens/San",
+            "AppData/Local/Siemens/Splm",
             "AppData/Local/CrashDumps/Luxion",
-            "AppData/Roaming/Siemens/Solid Edge/Version 226/Log Files"):
+            "AppData/Roaming/Siemens/Solid Edge/Version 226/Log Files",
+            "AppData/Roaming/Siemens/Solid Edge/Version 226/Open Documents"):
     d = os.path.join(profile, rel)
     if os.path.isdir(d):
         for e in os.listdir(d):
             p = os.path.join(d, e)
             shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
+
+for rel_file in ("AppData/Roaming/Siemens/Solid Edge/Version 226/KeyshotProcesses.txt",):
+    fp = os.path.join(profile, rel_file)
+    if os.path.isfile(fp) or os.path.islink(fp):
+        os.remove(fp)
 
 # Remove WebView2/Gecko user profiles under users/ only (do not touch Program Files or system32/gecko).
 for root_dir, dirs, _ in os.walk(users):
@@ -168,7 +201,7 @@ for ks_root in (os.path.join(users, "Public", "Documents"), os.path.join(profile
             xml_text = neutralize(xml_text)
             open(ks_xml, "w", encoding="utf-8", errors="surrogateescape").write(xml_text)
 
-terms = ([old_user] if old_user != new_user else []) + HOSTS + DOMAINS + SHORT + full_name()
+terms = ([old_user] if old_user != new_user else []) + HOSTS + DOMAINS + SHORT + full_name() + extra_identity_terms
 if not terms:
     sys.exit("No search terms determined for the residual scan.")
 terms = [t for t in dict.fromkeys(terms) if not any(a != t and a.lower() in t.lower() for a in terms)]
