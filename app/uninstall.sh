@@ -158,6 +158,12 @@ Everything goes to the Trash - it is only permanently removed when you empty the
       END { exit !f }' <<<"$with_env" && return 0
     grep -qF -e "$DATA/prefix/" ${APP:+-e "$APP/Contents/Resources/MetalSharp-Wine-x86_64.app/"} <<<"$no_env"
   }
+  if [ -n "$DATA" ] && [ -n "$APP" ] && [ -x "$APP/Contents/Resources/MetalSharp-Wine-x86_64.app/Contents/MacOS/wineserver" ]; then
+    if ! ps axo command= 2>/dev/null | grep -qE 'Program[/\\]Edge\.exe|KeyShot Studio[/\\]bin[/\\]keyshot\.exe'; then
+      WINEPREFIX="$DATA/prefix" "$APP/Contents/Resources/MetalSharp-Wine-x86_64.app/Contents/MacOS/wineserver" -k >/dev/null 2>&1 || true
+      sleep 0.5
+    fi
+  fi
   while is_running; do
     TEXT_RUN="Solid Edge is still running. Please quit Solid Edge (close all windows or File -> Exit) and then click \"Check Again\"."
     if [ -n "$NO_PROMPT" ]; then echo "Solid Edge is still running. Please quit Solid Edge - nothing was removed."; exit 1; fi

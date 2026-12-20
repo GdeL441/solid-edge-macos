@@ -72,6 +72,7 @@ Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D vi
 | Image export / thumbnails blank | WGL backends omit `PFD_DRAW_TO_BITMAP` | Hidden helper window + `glReadPixels` copy-back in `opengl-wrapper` | `opengl-wrapper/` |
 | "Close Sketch" does nothing | Wine's `OleSetMenuDescriptor` returns `E_FAIL` on redundant unhook | `MEMDC_GL_OLEMENU=fix` in `opengl-wrapper` | [docs/close-sketch.md](docs/close-sketch.md) |
 | Exit hang (`Edge.exe` stays alive) | Static destructors call GL after `ExitProcess` stops worker threads | FLS + `RtlDllShutdownInProgress` guard (`MEMDC_GL_EXIT=1`) | [docs/exit-hang.md](docs/exit-hang.md) |
+| Slow startup (~50 s) / ConcRT spin-wait | Wine builtin `concrt140.dll` livelocks Codejock `parallel_for`; native `concrt140.dll` deadlocks `NtFlushProcessWriteBuffers` under Rosetta 2; Codejock `AllocBitmap` grows icon atlas by +1 slot | Native `concrt140=native,builtin` for `Edge.exe`, serialized `NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grow `AllocBitmap` hook (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, warm `wineserver` (`SE_WINESERVER_PERSIST=300`) | `opengl-wrapper/memdc_gl.c`, `apply-config.sh` |
 | 3D viewport bleeding over 2D Draft / stale gray box on active 3D tab | `CAMetalLayer` ignores Win32 sibling Z-order; Wine skips `EVENT_OBJECT_REORDER` on `HWND_TOP` | Disjoint `HRGN` `MemDcGLCover` holes + 3-stage settle timer + focus & active-render reconciliation + empty `WM_PAINT` | `opengl-wrapper/memdc_gl.c` |
 | WebView2 missing / blank | Solid Edge requires WebView2 and ignores env var flags | Silent install + policy flags + Wine builtin D3D override for `msedgewebview2.exe` | `install-webview2.sh` |
 | Floating menus cover other Mac apps | Mac driver keeps topmost windows floating when inactive | `WindowsFloatWhenInactive=none` | `install.sh` |
@@ -90,6 +91,7 @@ All of the following optimizations are enabled automatically by default:
 - **Custom `d2d1.dll` (patches 0001–0007):** nanosvg support, shared per-thread D3D10 device, 256-entry zero-copy SVG raster LRU cache, CPU WIC SVG fast-path, 128-entry WIC GPU pool, lazy staging readback, and 16-entry `BindDC` pool.
 - **Crisp 2× Retina UI & fonts:** Native macOS `RetinaMode`, Microsoft **Selawik** (metric-compatible with `Segoe UI`), ClearType smoothing, and `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
 - **Snappy Win32 UI:** `MenuShowDelay=0`, `DragFullWindows=0`, disabled menu/combo animations, `SEFadingContextToolbar=0`, `ENABLE_QUICKBAR_TRANSLUCENCY=0`, threaded MRU thumbnails, instant radial menu flash, and `EnableLocatePerformanceFix=1`.
+- **Startup optimizations:** Scoped native Microsoft `concrt140.dll` for `Edge.exe`, serialized `ntdll!NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grown Codejock ribbon icon atlas (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, disabled Product Excellence telemetry, and persistent warm `wineserver` (`SE_WINESERVER_PERSIST=300`).
 - **KeyShot Studio 2025.1:** Direct WineMetalGL 4.9.1 (no CAD wrapper), Qt `fontengine=directwrite`, HiDPI scaling (`SE_KEYSHOT_SCALE=2.5`), disabled CUDA/OptiX probe delays, and disabled auto-update checks.
 
 ## Configuration (`config.conf`)
@@ -108,6 +110,7 @@ Edit `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdg
 | `SE_KEYSHOT_SCALE` | `2.5` | KeyShot Qt HiDPI scale factor when `SE_RETINA_UI=1` |
 | `SE_USER_NAME` | `""` | Full name stored in Solid Edge document properties (`Owner`, `RegisteredOwner`, `Options-UserInfo`); prompted during setup if blank |
 | `SE_ORGANIZATION` | `""` | Organization/university stored in Solid Edge metadata (`Company`, `RegisteredOrganization`); optional, prompted during setup if blank |
+| `SE_WINESERVER_PERSIST` | `300` | Seconds to keep `wineserver` warm after closing Solid Edge for faster relaunches (`0` = disabled) |
 
 Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed). Re-running `./apply-config.sh` is an instant no-op when already up to date.
 

@@ -28,7 +28,7 @@ USER_NAME="${SE_USER_NAME:-}"
 USER_ORG="${SE_ORGANIZATION:-}"
 SAFE_USER="${USER_NAME//[;$'\r\n']/}"
 SAFE_ORG="${USER_ORG//[;$'\r\n']/}"
-STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;ui=snappy-v17;pdf=v5;uprof=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
+STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
 [ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -108,9 +108,23 @@ if [ -f "$WINE_LIB/i386-windows/wineps.drv" ]; then
     ! cmp -s "$WINE_LIB/i386-windows/wineps.drv" "$dst" && NEED_APPLY=1
   done
 fi
+CONCRT_SYS="$WINEPREFIX/drive_c/windows/system32/concrt140.dll"
+CONCRT_WV2=""
+for _cand in "$WINEPREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application"/*/concrt140.dll; do
+  [ -f "$_cand" ] && CONCRT_WV2="$_cand"
+done
+unset _cand
+if [ -n "$CONCRT_WV2" ] && { [ ! -f "$CONCRT_SYS" ] || grep -qa 'Wine builtin DLL' "$CONCRT_SYS" 2>/dev/null; }; then
+  NEED_APPLY=1
+fi
 if [ "$NEED_APPLY" = 0 ]; then
   exit 0
 fi
+
+# Stop any idle persistent wineserver so DLL deployment and regedit run on a clean non-persistent server
+# and the trailing "wineserver -w" flushes registry hives immediately without waiting for the idle timer.
+"$WINESERVER" -k >/dev/null 2>&1 || true
+"$WINESERVER" -w >/dev/null 2>&1 || true
 
 REVERT_TIER1=0
 case "$OLD_STATE" in
@@ -170,6 +184,12 @@ for f in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
       cp -f "$MS_CONTENTS/lib/dxmt/i386-windows/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f"
   }
 done
+
+# Ensure native Microsoft concrt140.dll is present for Edge.exe (avoids builtin ConcRT spin-wait livelock).
+if [ -n "$CONCRT_WV2" ] && { [ ! -f "$CONCRT_SYS" ] || grep -qa 'Wine builtin DLL' "$CONCRT_SYS" 2>/dev/null; }; then
+  mkdir -p "$(dirname "$CONCRT_SYS")"
+  cp -f "$CONCRT_WV2" "$CONCRT_SYS"
+fi
 
 # Sync custom SVG-cached d2d1.dll.
 if [ -n "$CUSTOM_D2D1_SRC" ]; then
@@ -416,6 +436,7 @@ with open(out_reg, "w", encoding="utf-16") as f:
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\Edge.exe\\DllOverrides]\r\n")
     f.write('"opengl32"="native,builtin"\r\n')
+    f.write('"concrt140"="native,builtin"\r\n')
     f.write('"ieframe"=-\r\n')
     f.write('"mshtml"=-\r\n')
     f.write('"winemetalgl"="builtin"\r\n')
@@ -459,6 +480,7 @@ with open(out_reg, "w", encoding="utf-16") as f:
     f.write('"d3d11"="native,builtin"\r\n')
     f.write('"dxgi"="native,builtin"\r\n')
     f.write('"winemetal"="native,builtin"\r\n')
+    f.write('"winemenubuilder.exe"=""\r\n')
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\ContextToolbar]\r\n")
     f.write('"SEFadingContextToolbar"=dword:00000000\r\n')
@@ -545,8 +567,9 @@ with open(out_reg, "w", encoding="utf-16") as f:
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\PrefSets\\Options-Save As PDF]\r\n")
     f.write('"PDF_PRINT_QUALITY_DPI"=-\r\n')
 
+    f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\Global]\r\n")
+    f.write('"Enable Product Excellence Program"=dword:00000000\r\n')
     if not has_global_pdf_dpi or not old_state or "pdf=v3" in old_state or "pdf=v4" in old_state:
-        f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\Global]\r\n")
         f.write('"PDF_PRINT_QUALITY_DPI"=dword:000004b0\r\n')
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices]\r\n")

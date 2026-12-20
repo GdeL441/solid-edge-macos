@@ -2654,6 +2654,300 @@ static void prepare_process_exit(void)
           p_RtlDllShutdownInProgress, p_glapi_set_dispatch, (unsigned long)fls_exit);
 }
 
+/* ---- Serialize ntdll!NtFlushProcessWriteBuffers (MEMDC_GL_FLUSH_WB=0 disables) ----
+ * Native Microsoft concrt140.dll invokes FlushProcessWriteBuffers() concurrently from ~15 worker threads.
+ * MetalSharp Wine's macOS ntdll.so:_NtFlushProcessWriteBuffers walks all Mach threads calling
+ * thread_get_register_pointer_values() -> thread_get_state() without a mutex, which deadlocks Rosetta 2
+ * when two threads enter simultaneously (hanging Edge.exe on exit after opening a Part). */
+static BOOL flush_wb_fix = TRUE;
+static CRITICAL_SECTION flush_wb_cs;
+static void (WINAPI *orig_NtFlushProcessWriteBuffers)(void);
+
+static void WINAPI serialized_NtFlushProcessWriteBuffers(void)
+{
+    if (process_exiting())
+        return;
+    EnterCriticalSection(&flush_wb_cs);
+    if (!process_exiting() && orig_NtFlushProcessWriteBuffers)
+        orig_NtFlushProcessWriteBuffers();
+    LeaveCriticalSection(&flush_wb_cs);
+}
+
+static void install_flush_wb_fix(void)
+{
+    const char *e = getenv("MEMDC_GL_FLUSH_WB");
+    HMODULE ntdll;
+    unsigned char *fn, *tramp;
+    unsigned char patch[12];
+    DWORD old_prot;
+    if (e && *e == '0')
+    {
+        flush_wb_fix = FALSE;
+        return;
+    }
+    ntdll = GetModuleHandleA("ntdll.dll");
+    fn = ntdll ? (unsigned char *)GetProcAddress(ntdll, "NtFlushProcessWriteBuffers") : NULL;
+    if (!fn ||
+        !(fn[0] == 0x4C && fn[1] == 0x8B && fn[2] == 0xD1 && fn[3] == 0xB8 &&
+          fn[8] == 0xF6 && fn[9] == 0x04 && fn[10] == 0x25 && fn[11] == 0x08 &&
+          fn[12] == 0x03 && fn[13] == 0xFE && fn[14] == 0x7F && fn[15] == 0x01 &&
+          fn[18] == 0x0F && fn[19] == 0x05 && fn[20] == 0xC3 && fn[31] == 0xC3))
+    {
+        if (debug)
+            fprintf(stderr, "memdc_gl: NtFlushProcessWriteBuffers signature mismatch (%p), skipping fix\n", fn);
+        return;
+    }
+    tramp = (unsigned char *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp)
+    {
+        if (debug)
+            fprintf(stderr, "memdc_gl: NtFlushProcessWriteBuffers VirtualAlloc failed\n");
+        return;
+    }
+    InitializeCriticalSection(&flush_wb_cs);
+    memcpy(tramp, fn, 32);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 32);
+    orig_NtFlushProcessWriteBuffers = (void (WINAPI *)(void))tramp;
+
+    patch[0] = 0x48;
+    patch[1] = 0xB8;
+    *(void **)(patch + 2) = (void *)serialized_NtFlushProcessWriteBuffers;
+    patch[10] = 0xFF;
+    patch[11] = 0xE0;
+    if (!VirtualProtect(fn, sizeof(patch), PAGE_EXECUTE_READWRITE, &old_prot))
+    {
+        if (debug)
+            fprintf(stderr, "memdc_gl: NtFlushProcessWriteBuffers VirtualProtect failed\n");
+        return;
+    }
+    memcpy(fn, patch, sizeof(patch));
+    VirtualProtect(fn, sizeof(patch), old_prot, &old_prot);
+    FlushInstructionCache(GetCurrentProcess(), fn, sizeof(patch));
+    if (debug)
+        fprintf(stderr, "memdc_gl: serialized ntdll!NtFlushProcessWriteBuffers (%p -> %p)\n",
+                fn, (void *)serialized_NtFlushProcessWriteBuffers);
+}
+
+/* ---- Chunk-grow hook for CXTPImageManagerResource::AllocBitmap (MEMDC_GL_XTP_ATLAS=0 disables) ----
+ * Codejock ToolkitPro2410vc170x64U.dll grows its 32-bpp DIB icon strip by +1 icon width per call,
+ * copying the entire strip row-by-row on every icon (O(N^2), ~5.5-6.5 s at 192 DPI).
+ * Growing in batches (32..256 slots) and pushing extras onto m_arrFree turns startup atlas growth into O(N). */
+struct xtp_img_res_info
+{
+    BOOL bAlpha;
+    RECT rc;
+    DWORD pad;
+    void *pResource;
+};
+_Static_assert(sizeof(struct xtp_img_res_info) == 0x20, "XTP_IMAGERESOURCE_INFO must be 32 bytes");
+
+static HBITMAP (*xtp_create_dib)(HDC hdc, int cx, int cy, BYTE **bits);
+static void (*xtp_set_bitmap)(void *bmp_dc, HBITMAP hbmp);
+static void (*xtp_arr_remove_at)(void *arr, INT_PTR index, INT_PTR count);
+static void (*xtp_arr_set_at_grow)(void *arr, INT_PTR index, void *elem);
+static void *(*xtp_op_new)(size_t sz);
+static void (*xtp_op_delete)(void *ptr, size_t sz);
+
+static unsigned char *xtp_decode_rel32(unsigned char *call_site)
+{
+    int32_t rel = 0;
+    memcpy(&rel, call_site + 1, sizeof(rel));
+    return call_site + 5 + rel;
+}
+
+static void *xtp_alloc_bitmap_chunked(unsigned char *res)
+{
+    INT_PTR free_cnt = *(INT_PTR *)(res + 0x98);
+    if (free_cnt > 0)
+    {
+        void **free_data = *(void ***)(res + 0x90);
+        void *info = free_data[free_cnt - 1];
+        xtp_arr_remove_at(res + 0x88, free_cnt - 1, 1);
+        xtp_arr_set_at_grow(res + 0x60, *(INT_PTR *)(res + 0x70), info);
+        return info;
+    }
+
+    int icon_w = *(int *)(res + 0x50);
+    int icon_h = *(int *)(res + 0x54);
+    int cur_w = *(int *)(res + 0x58);
+    HBITMAP old_img = *(HBITMAP *)(res + 0x00);
+    HBITMAP old_mask = *(HBITMAP *)(res + 0x08);
+    BYTE *old_bits = *(BYTE **)(res + 0x40);
+    int batch, new_w = 0, i;
+    BYTE *new_bits = NULL;
+    HBITMAP new_img = NULL, new_mask = NULL;
+    struct xtp_img_res_info *infos[256];
+
+    if (icon_w <= 0 || icon_h <= 0 || cur_w < 0)
+        return NULL;
+
+    if (icon_w > 128 || icon_h > 128)
+    {
+        batch = 1;
+    }
+    else
+    {
+        int cur_slots = (cur_w > 0) ? (cur_w / icon_w) : 0;
+        batch = (cur_slots < 32) ? 32 : (cur_slots > 256 ? 256 : cur_slots);
+        while (batch > 1 && ((INT64)cur_w + (INT64)batch * icon_w) > (0x0fffffffLL / icon_h))
+            batch >>= 1;
+    }
+
+    for (;;)
+    {
+        new_w = cur_w + batch * icon_w;
+        new_bits = NULL;
+        new_img = xtp_create_dib(NULL, new_w, icon_h, &new_bits);
+        new_mask = CreateBitmap(new_w, icon_h, 1, 1, NULL);
+        if (new_img && new_mask && new_bits)
+            break;
+        if (new_img) DeleteObject(new_img);
+        if (new_mask) DeleteObject(new_mask);
+        new_img = NULL;
+        new_mask = NULL;
+        new_bits = NULL;
+        if (batch > 1)
+        {
+            batch = 1;
+            continue;
+        }
+        return NULL;
+    }
+
+    for (i = 0; i < batch; i++)
+    {
+        infos[i] = (struct xtp_img_res_info *)xtp_op_new(sizeof(struct xtp_img_res_info));
+        if (!infos[i])
+        {
+            while (i-- > 0)
+                xtp_op_delete(infos[i], sizeof(struct xtp_img_res_info));
+            DeleteObject(new_img);
+            DeleteObject(new_mask);
+            return NULL;
+        }
+    }
+
+    if (old_img || old_mask)
+    {
+        if (cur_w > 0 && old_bits)
+        {
+            size_t old_stride = (size_t)cur_w * 4;
+            size_t new_stride = (size_t)new_w * 4;
+            int y;
+            for (y = 0; y < icon_h; y++)
+                memcpy(new_bits + (size_t)y * new_stride, old_bits + (size_t)y * old_stride, old_stride);
+        }
+        if (old_mask)
+        {
+            xtp_set_bitmap(res + 0x10, new_mask);
+            DrawStateW(*(HDC *)(res + 0x18), NULL, NULL, (LPARAM)old_mask, 0, 0, 0, 0, 0, DST_BITMAP);
+            xtp_set_bitmap(res + 0x10, NULL);
+        }
+        if (old_img) DeleteObject(old_img);
+        if (old_mask) DeleteObject(old_mask);
+    }
+
+    *(HBITMAP *)(res + 0x00) = new_img;
+    *(HBITMAP *)(res + 0x08) = new_mask;
+    *(BYTE **)(res + 0x40) = new_bits;
+    *(int *)(res + 0x58) = new_w;
+
+    for (i = 0; i < batch; i++)
+    {
+        infos[i]->bAlpha = 0;
+        infos[i]->rc.left = cur_w + i * icon_w;
+        infos[i]->rc.top = 0;
+        infos[i]->rc.right = cur_w + (i + 1) * icon_w;
+        infos[i]->rc.bottom = icon_h;
+        infos[i]->pad = 0;
+        infos[i]->pResource = res;
+    }
+
+    xtp_arr_set_at_grow(res + 0x60, *(INT_PTR *)(res + 0x70), infos[0]);
+    for (i = batch - 1; i >= 1; i--)
+        xtp_arr_set_at_grow(res + 0x88, *(INT_PTR *)(res + 0x98), infos[i]);
+    return infos[0];
+}
+
+static void install_xtp_atlas_fix(void)
+{
+    static const unsigned char alloc_sig[20] = {
+        0x40, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x68, 0x48,
+        0x8B, 0x81, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8B,
+        0xD9, 0x48, 0x85, 0xC0
+    };
+    const char *e = getenv("MEMDC_GL_XTP_ATLAS");
+    HMODULE xtp;
+    unsigned char *alloc_fn, *remove_all_fn, patch[12];
+    DWORD old_prot;
+
+    if (e && *e == '0')
+        return;
+    xtp = GetModuleHandleA("ToolkitPro2410vc170x64U.dll");
+    if (!xtp)
+        return;
+
+    alloc_fn = (unsigned char *)GetProcAddress(xtp,
+        "?AllocBitmap@CXTPImageManagerResource@@AEAAPEAUXTP_IMAGERESOURCE_INFO@@XZ");
+    remove_all_fn = (unsigned char *)GetProcAddress(xtp,
+        "?RemoveAll@CXTPImageManagerResource@@AEAAXXZ");
+    xtp_create_dib = (HBITMAP (*)(HDC, int, int, BYTE **))GetProcAddress(xtp,
+        "?Create32BPPDIBSection@CXTPImageManager@@SAPEAUHBITMAP__@@PEAUHDC__@@HHPEAPEAE@Z");
+    xtp_set_bitmap = (void (*)(void *, HBITMAP))GetProcAddress(xtp,
+        "?SetBitmap@CXTPBitmapDC@@QEAAXPEAUHBITMAP__@@@Z");
+
+    if (!alloc_fn || !remove_all_fn || !xtp_create_dib || !xtp_set_bitmap)
+    {
+        if (debug)
+            fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap exports missing, skipping atlas fix\n");
+        return;
+    }
+
+    if (memcmp(alloc_fn, alloc_sig, sizeof(alloc_sig)) != 0 ||
+        alloc_fn[0x44] != 0xE8 || alloc_fn[0x54] != 0xE8 || alloc_fn[0xA2] != 0xE8 ||
+        !(alloc_fn[0xE1] == 0xB9 && alloc_fn[0xE2] == 0x20 && alloc_fn[0xE3] == 0x00 &&
+          alloc_fn[0xE4] == 0x00 && alloc_fn[0xE5] == 0x00 && alloc_fn[0xE6] == 0xE8) ||
+        alloc_fn[0x20D] != 0xE8 ||
+        !(remove_all_fn[0x39] == 0xBA && remove_all_fn[0x3A] == 0x20 && remove_all_fn[0x3B] == 0x00 &&
+          remove_all_fn[0x3C] == 0x00 && remove_all_fn[0x3D] == 0x00 && remove_all_fn[0x42] == 0xE8))
+    {
+        if (debug)
+            fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap signature mismatch, skipping atlas fix\n");
+        return;
+    }
+
+    if (xtp_decode_rel32(alloc_fn + 0xA2) != (unsigned char *)xtp_create_dib ||
+        xtp_decode_rel32(alloc_fn + 0x20D) != (unsigned char *)xtp_set_bitmap)
+    {
+        if (debug)
+            fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap helper cross-check failed, skipping atlas fix\n");
+        return;
+    }
+
+    xtp_arr_remove_at = (void (*)(void *, INT_PTR, INT_PTR))xtp_decode_rel32(alloc_fn + 0x44);
+    xtp_arr_set_at_grow = (void (*)(void *, INT_PTR, void *))xtp_decode_rel32(alloc_fn + 0x54);
+    xtp_op_new = (void *(*)(size_t))xtp_decode_rel32(alloc_fn + 0xE6);
+    xtp_op_delete = (void (*)(void *, size_t))xtp_decode_rel32(remove_all_fn + 0x42);
+
+    patch[0] = 0x48;
+    patch[1] = 0xB8;
+    *(void **)(patch + 2) = (void *)xtp_alloc_bitmap_chunked;
+    patch[10] = 0xFF;
+    patch[11] = 0xE0;
+    if (!VirtualProtect(alloc_fn, sizeof(patch), PAGE_EXECUTE_READWRITE, &old_prot))
+    {
+        if (debug)
+            fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap VirtualProtect failed\n");
+        return;
+    }
+    memcpy(alloc_fn, patch, sizeof(patch));
+    VirtualProtect(alloc_fn, sizeof(patch), old_prot, &old_prot);
+    FlushInstructionCache(GetCurrentProcess(), alloc_fn, sizeof(patch));
+    if (debug)
+        fprintf(stderr, "memdc_gl: installed CXTPImageManagerResource::AllocBitmap chunk-grow hook (%p -> %p)\n",
+                alloc_fn, (void *)xtp_alloc_bitmap_chunked);
+}
+
 /* Record the thread for the FLS callback (only threads that ever made a context current). */
 static void track_exit_thread(void)
 {
@@ -6557,6 +6851,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         setup_backend_hooks();
         setup_trnsup_hook();
         prepare_process_exit();
+        install_flush_wb_fix();
+        install_xtp_atlas_fix();
         TRACE("loaded, WineMetalGL opengl32 as wmgl_opengl32.dll (fast_finish=%d, half_vp=%d)\n", fast_finish, vp_scale_half);
     }
     else if (reason == DLL_PROCESS_DETACH && !process_exiting())

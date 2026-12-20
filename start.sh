@@ -56,6 +56,10 @@ unset _d _bn BASE_PROFILE
 
 [ -x "$(dirname "$0")/apply-config.sh" ] && "$(dirname "$0")/apply-config.sh"
 
+if [ "${SE_WINESERVER_PERSIST:-0}" -gt 0 ] 2>/dev/null; then
+  "$WINESERVER" -p"$SE_WINESERVER_PERSIST" >/dev/null 2>&1 || true
+fi
+
 cd "$(dirname "$SE_EXE")"
 echo "msync: ${SE_MSYNC_STATUS:-active} ($WINE_BIN)" >>"$SE_LOGS/start.log"
 exec "$WINE" "$SE_EXE" "$@" >>"$SE_LOGS/start.log" 2>&1

@@ -381,6 +381,7 @@ _OVR_STANDARD="${SE_STANDARD-}"
 _OVR_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE-}"
 _OVR_USER_NAME="${SE_USER_NAME-}"
 _OVR_ORGANIZATION="${SE_ORGANIZATION-}"
+_OVR_WINESERVER_PERSIST="${SE_WINESERVER_PERSIST-}"
 CONF_FILE="$WORK_DIR/config.conf"
 if [ ! -f "$CONF_FILE" ] && [ -f "$RES/config.conf.default" ]; then
   cp "$RES/config.conf.default" "$CONF_FILE"
@@ -395,6 +396,7 @@ fi
 [ -n "$_OVR_KEYSHOT_SCALE" ] && SE_KEYSHOT_SCALE="$_OVR_KEYSHOT_SCALE"
 [ -n "$_OVR_USER_NAME" ] && SE_USER_NAME="$_OVR_USER_NAME"
 [ -n "$_OVR_ORGANIZATION" ] && SE_ORGANIZATION="$_OVR_ORGANIZATION"
+[ -n "$_OVR_WINESERVER_PERSIST" ] && SE_WINESERVER_PERSIST="$_OVR_WINESERVER_PERSIST"
 [ -n "$PROMPT_USER_NAME" ] && SE_USER_NAME="$PROMPT_USER_NAME"
 [ -n "$PROMPT_USER_ORG" ] && SE_ORGANIZATION="$PROMPT_USER_ORG"
 
@@ -424,6 +426,7 @@ fi
 apply_win_user_profile "$PREFIX" "$(find_profile "$PREFIX")" "$SE_USER_NAME"
 
 export SE_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE:-2.5}"
+export SE_WINESERVER_PERSIST="${SE_WINESERVER_PERSIST:-300}"
 export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
 case "$SE_PERF_PROFILE" in
   balanced)
@@ -434,7 +437,7 @@ case "$SE_PERF_PROFILE" in
     [ -z "$_OVR_DPI" ] && SE_DPI=144
     ;;
 esac
-unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_STANDARD _OVR_KEYSHOT_SCALE _OVR_USER_NAME _OVR_ORGANIZATION PROMPT_USER_NAME PROMPT_USER_ORG
+unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_STANDARD _OVR_KEYSHOT_SCALE _OVR_USER_NAME _OVR_ORGANIZATION _OVR_WINESERVER_PERSIST PROMPT_USER_NAME PROMPT_USER_ORG
 
 export SE_RETINA_UI="${SE_RETINA_UI:-1}"
 export SE_DPI="${SE_DPI:-192}"
@@ -516,6 +519,9 @@ if [ "${#WINE_ARGS[@]}" -gt 0 ] && { [ "$OPEN_EXISTING" = 1 ] || pgrep -qf 'Prog
   exec "$WINE_BIN/wine" "$EDGE" "${WINE_ARGS[@]}"
 fi
 [ "${#WINE_ARGS[@]}" -gt 0 ] && echo "Opening on startup: ${WINE_ARGS[*]}"
+if [ "${SE_WINESERVER_PERSIST:-0}" -gt 0 ] 2>/dev/null; then
+  "$WINE_BIN/wineserver" -p"$SE_WINESERVER_PERSIST" >/dev/null 2>&1 || true
+fi
 echo "msync: ${SE_MSYNC_STATUS:-active} ($WINE_BIN)"
 step "Starting MetalSharp Wine 17.0 and loading Solid Edge ..."
 exec "$WINE_BIN/wine" "$EDGE" ${WINE_ARGS[@]+"${WINE_ARGS[@]}"}
