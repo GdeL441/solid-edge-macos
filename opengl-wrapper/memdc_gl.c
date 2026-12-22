@@ -122,6 +122,8 @@ static volatile LONGLONG perf_reg_qpc;
 static volatile LONG perf_blit_calls;
 static volatile LONGLONG perf_blit_qpc;
 static volatile LONGLONG perf_wmgl_fswap_qpc;
+static volatile LONG perf_front_msg, perf_front_timer;   /* delayed front presents: shown after the message, by the timer */
+static volatile LONGLONG perf_front_wait_qpc, perf_front_wait_max;
 static volatile LONGLONG perf_finish_qpc;
 static volatile LONG perf_seed_calls;
 static volatile LONG perf_seed_skipped;
@@ -264,6 +266,9 @@ static BOOL readpix_cache = TRUE;
 static BOOL mshtml_adj_fix = TRUE;
 static BOOL maxframe_fix = TRUE;
 static BOOL sizegrip_fix = TRUE;
+static BOOL framergn_fix = TRUE;
+static BOOL xul_shortpath_fix = TRUE;
+static BOOL early_present = TRUE;
 static BOOL hide_covered = TRUE;
 static BOOL tex_seed = TRUE;
 static BOOL pbo_read = TRUE;
@@ -6150,6 +6155,8 @@ static HWND size_grip_frame(HWND hwnd, WPARAM hit)
     return frame;
 }
 
+static void wmgl_message_done(void);
+
 static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
 {
     MSG grip;
@@ -6172,6 +6179,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     if (!mshtml_adj_patched && mshtml_adj_fix && GetModuleHandleW(L"mshtml.dll") && !process_exiting())
         patch_mshtml_adjacent_text();
     ret = (r_DispatchMessageW ? r_DispatchMessageW : DispatchMessageW)(lpMsg);
+    wmgl_message_done();
     if (hanglog_ms > 0) hanglog_alive();
     return ret;
 }
@@ -6385,6 +6393,121 @@ static void patch_dwm_module(HMODULE mod)
         TRACE("patched dwmapi/radial imports (%p)\n", (void *)mod);
 }
 
+/* Point one imported function of a module to ours. *orig gets the previous address the first time. */
+static BOOL hook_import(HMODULE mod, const char *func, void *hook, void **orig)
+{
+    BYTE *b = (BYTE *)mod;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)b;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY *dd;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+
+    if (!mod || dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+    nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return FALSE;
+    dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dd->VirtualAddress) return FALSE;
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(b + dd->VirtualAddress); imp->Name; imp++)
+    {
+        IMAGE_THUNK_DATA *name, *iat;
+        if (!imp->OriginalFirstThunk) continue;   /* the names are only there */
+        name = (IMAGE_THUNK_DATA *)(b + imp->OriginalFirstThunk);
+        iat = (IMAGE_THUNK_DATA *)(b + imp->FirstThunk);
+        for (; name->u1.AddressOfData; name++, iat++)
+        {
+            DWORD prot;
+            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
+            if (strcmp((const char *)((IMAGE_IMPORT_BY_NAME *)(b + name->u1.AddressOfData))->Name, func)) continue;
+            if ((void *)iat->u1.Function == hook) return TRUE;
+            if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &prot)) return FALSE;
+            if (orig && !*orig) *orig = (void *)iat->u1.Function;
+            iat->u1.Function = (ULONG_PTR)hook;
+            VirtualProtect(&iat->u1.Function, sizeof(void *), prot, &prot);
+            TRACE("patched import %s (%p)\n", func, (void *)mod);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Wine Gecko (xul.dll) shows the Enhanced Tooltips. nsLocalFile::Equals and Contains compare the short 8.3 forms of
+ * two paths, and a tooltip page compares the addresses of its files with each other again and again. Wine's
+ * GetShortPathNameW opens and lists every folder of the path each time: the UI thread stood in it for 6 seconds.
+ * Answer with the path itself, as Windows does on a volume without short names. Gecko then compares the long paths,
+ * which it also does by itself whenever the call fails. */
+static DWORD WINAPI se_xul_GetShortPathNameW(LPCWSTR path, LPWSTR out, DWORD size)
+{
+    static volatile LONG calls;
+    size_t len;
+
+    if (hanglog_ms > 0)
+    {
+        LONG n = InterlockedIncrement(&calls);
+        if (n == 1 || n == 100 || n == 1000 || n % 10000 == 0)
+        {
+            fprintf(stderr, "memdc_gl: %ld short path requests from xul.dll answered without the disk\n", n);
+            fflush(stderr);
+        }
+    }
+    if (!path)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    len = wcslen(path);
+    if (!out || size <= len) return (DWORD)len + 1;
+    memmove(out, path, (len + 1) * sizeof(*path));
+    return (DWORD)len;
+}
+
+static void patch_xul_module(HMODULE mod)
+{
+    if (xul_shortpath_fix) hook_import(mod, "GetShortPathNameW", (void *)se_xul_GetShortPathNameW, NULL);
+}
+
+/* Each time the title of the main window changes, Codejock's CXTPCommandBarsFrameHook recalculates the frame twice, and
+ * each time cuts a maximized window to the work area with SetWindowRgn. maxframe_wndproc then takes that region away
+ * again. Under Wine each of the two calls changes the shape of the Mac window and starts a complete frame calculation
+ * of its own, so a title change took six of them instead of two: 0.6 to 1.1 s in the hang log. Do not let the region
+ * reach the maximized main window. */
+static int (WINAPI *r_xtp_SetWindowRgn)(HWND, HRGN, BOOL);
+
+static int WINAPI se_xtp_SetWindowRgn(HWND hwnd, HRGN rgn, BOOL redraw)
+{
+    RECT box;
+    /* While the window is being maximized it still has its rounded region: leave that change as it was. */
+    if (hwnd && hwnd == maxframe_hwnd && IsZoomed(hwnd) && GetWindowRgnBox(hwnd, &box) == ERROR)
+    {
+        if (rgn) DeleteObject(rgn);   /* on success the region belongs to the window */
+        return TRUE;
+    }
+    return (r_xtp_SetWindowRgn ? r_xtp_SetWindowRgn : SetWindowRgn)(hwnd, rgn, redraw);
+}
+
+/* In the same calculations the toolkit asks whether the Windows taskbar hides itself, to leave a line for it. Wine
+ * asks another process (explorer.exe) with FindWindow and SendMessageTimeout, which always says yes. There is no such
+ * bar on the Mac: say no at once. */
+static UINT_PTR (WINAPI *r_xtp_SHAppBarMessage)(DWORD, PAPPBARDATA);
+
+static UINT_PTR WINAPI se_xtp_SHAppBarMessage(DWORD msg, PAPPBARDATA data)
+{
+    if (msg == ABM_GETSTATE || !r_xtp_SHAppBarMessage) return msg == ABM_GETSTATE ? ABS_ALWAYSONTOP : 0;
+    return r_xtp_SHAppBarMessage(msg, data);
+}
+
+static void patch_xtp_frame_module(HMODULE mod)
+{
+    if (!maxframe_fix || !framergn_fix) return;
+    hook_import(mod, "SetWindowRgn", (void *)se_xtp_SetWindowRgn, (void **)&r_xtp_SetWindowRgn);
+    hook_import(mod, "SHAppBarMessage", (void *)se_xtp_SHAppBarMessage, (void **)&r_xtp_SHAppBarMessage);
+}
+
+static BOOL dll_name_is(const SE_UNICODE_STRING *name, const wchar_t *want)
+{
+    size_t len = wcslen(want);
+    return name->Length == len * sizeof(wchar_t) && _wcsnicmp(name->Buffer, want, len) == 0;
+}
+
 static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFICATION_DATA *data, PVOID ctx)
 {
     (void)ctx;
@@ -6420,6 +6543,10 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
     {
         patch_dwm_module((HMODULE)data->Loaded.DllBase);
     }
+    if (dll_name_is(data->Loaded.BaseDllName, L"xul.dll"))
+        patch_xul_module((HMODULE)data->Loaded.DllBase);
+    if (dll_name_is(data->Loaded.BaseDllName, L"ToolkitPro2410vc170x64U.dll"))
+        patch_xtp_frame_module((HMODULE)data->Loaded.DllBase);
     if (!win32u_layered_hooked && !is_system_dll_name(data->Loaded.BaseDllName->Buffer, data->Loaded.BaseDllName->Length))
     {
         patch_colorkey_module((HMODULE)data->Loaded.DllBase);
@@ -6490,6 +6617,8 @@ static void setup_trnsup_hook(void)
     HMODULE hbr = GetModuleHandleW(L"hbr.dll");
     HMODULE mfc = GetModuleHandleW(L"mfc140u.dll");
     HMODULE jen = GetModuleHandleW(L"jengine.dll");
+    HMODULE xul = GetModuleHandleW(L"xul.dll");
+    HMODULE xtp = GetModuleHandleW(L"ToolkitPro2410vc170x64U.dll");
     int i;
     if (trn) patch_trnsup_module(trn);
     if (svw) patch_sheetvw_module(svw);
@@ -6498,6 +6627,8 @@ static void setup_trnsup_hook(void)
     if (hbr) patch_dwm_module(hbr);
     if (mfc) patch_dispatch_module(mfc);
     if (jen) patch_dispatch_module(jen);
+    if (xul) patch_xul_module(xul);
+    if (xtp) patch_xtp_frame_module(xtp);
     if (!win32u) win32u = LoadLibraryW(L"win32u.dll");
     if (win32u)
     {
@@ -6753,6 +6884,10 @@ static void perf_tick(void)
             LONG lc = InterlockedExchange(&perf_layered_calls, 0);
             LONG ls = InterlockedExchange(&perf_layered_snapped, 0);
             LONG ef = InterlockedExchange(&perf_exstyle_flips, 0);
+            LONG fm = InterlockedExchange(&perf_front_msg, 0);
+            LONG ft = InterlockedExchange(&perf_front_timer, 0);
+            LONGLONG fw = InterlockedExchange64(&perf_front_wait_qpc, 0);
+            LONGLONG fx = InterlockedExchange64(&perf_front_wait_max, 0);
             if (rh || rm || wt || cr || rs || lc)
             {
                 fprintf(stderr,
@@ -6761,6 +6896,9 @@ static void perf_tick(void)
                         (unsigned long)now, rh, rm, (double)rhq * 1000.0 / freq,
                         wt, ws, cr, (double)cq * 1000.0 / freq, rs, lc, ls, ef);
             }
+            if (fm || ft)
+                fprintf(stderr, "memdc_gl perf4: [%lu] delayed_front msg=%ld timer=%ld (wait avg %.1f ms, max %.1f ms)\n",
+                        (unsigned long)now, fm, ft, (double)fw * 1000.0 / freq / (fm + ft), (double)fx * 1000.0 / freq);
         }
         fflush(stderr);
     }
@@ -6769,6 +6907,7 @@ static void perf_tick(void)
 static LARGE_INTEGER last_wmgl_swap;
 static UINT_PTR wmgl_front_timer_id;
 static HDC wmgl_pending_dc;
+static LARGE_INTEGER wmgl_pending_since;
 
 static void wmgl_cancel_front_timer(void)
 {
@@ -6895,32 +7034,59 @@ static void forget_rc_state(HGLRC rc)
     free(s);
 }
 
+/* Show a front-buffer flush that wmgl_present_or_flush put off. FALSE if there is none for the current context. */
+static BOOL wmgl_show_delayed_front(volatile LONG *perf_count)
+{
+    HDC dc = wmgl_pending_dc;
+    LARGE_INTEGER t0, t1;
+
+    if (process_exiting() || !front_dirty || !dc || !WindowFromDC(dc) || !drawing_to_front() ||
+        !r_GetCurrentDC || r_GetCurrentDC() != dc)
+        return FALSE;
+    wmgl_pending_dc = NULL;
+    front_dirty = FALSE;
+    QueryPerformanceCounter(&last_wmgl_swap);
+    if (perf)
+    {
+        LONGLONG wait = last_wmgl_swap.QuadPart - wmgl_pending_since.QuadPart;
+        InterlockedIncrement(perf_count);
+        InterlockedExchangeAdd64(&perf_front_wait_qpc, wait);
+        if (wait > perf_front_wait_max) InterlockedExchange64(&perf_front_wait_max, wait);
+        InterlockedIncrement(&perf_wmgl_front_swap);
+        QueryPerformanceCounter(&t0);
+        r_SwapBuffers(dc);
+        QueryPerformanceCounter(&t1);
+        InterlockedExchangeAdd64(&perf_wmgl_fswap_qpc, t1.QuadPart - t0.QuadPart);
+    }
+    else
+        r_SwapBuffers(dc);
+    return TRUE;
+}
+
 static void CALLBACK wmgl_front_flush_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
 {
     (void)hwnd; (void)msg; (void)time;
     KillTimer(NULL, id);
     if (wmgl_front_timer_id == id) wmgl_front_timer_id = 0;
-    if (!process_exiting() && front_dirty && wmgl_pending_dc && WindowFromDC(wmgl_pending_dc) &&
-        drawing_to_front() && r_GetCurrentDC && r_GetCurrentDC() == wmgl_pending_dc)
-    {
-        HDC dc = wmgl_pending_dc;
-        LARGE_INTEGER t0, t1;
-        wmgl_pending_dc = NULL;
-        front_dirty = FALSE;
-        QueryPerformanceCounter(&last_wmgl_swap);
-        if (perf)
-        {
-            InterlockedIncrement(&perf_wmgl_front_swap);
-            QueryPerformanceCounter(&t0);
-            r_SwapBuffers(dc);
-            QueryPerformanceCounter(&t1);
-            InterlockedExchangeAdd64(&perf_wmgl_fswap_qpc, t1.QuadPart - t0.QuadPart);
-        }
-        else
-            r_SwapBuffers(dc);
-    }
-    else
-        wmgl_pending_dc = NULL;
+    if (!wmgl_show_delayed_front(&perf_front_timer)) wmgl_pending_dc = NULL;
+}
+
+/* After each message: show what it drew into the front buffer but could not present yet.
+ * On a hover, Solid Edge first restores the picture without the old highlight and flushes, then draws the new one and
+ * flushes again. The second flush comes within the 8 ms of wmgl_present_or_flush and was left to the timer. WM_TIMER
+ * is only delivered when nothing else waits, so a highlight came at least 10 ms late, and while the mouse kept moving
+ * over a model that takes longer to search than the mouse needs for its next step, it came when the mouse stopped.
+ * The timer stays armed for drawing outside of a message. MEMDC_GL_EARLY_PRESENT=0 leaves everything to it again. */
+static void wmgl_message_done(void)
+{
+    static LARGE_INTEGER last;
+    LARGE_INTEGER now;
+
+    if (!early_present || !wmgl_pending_dc) return;
+    /* at most 250 a second; the next message or the timer takes the rest */
+    QueryPerformanceCounter(&now);
+    if (last.QuadPart && (now.QuadPart - last.QuadPart) * 1000 < 4 * perf_qpc_freq.QuadPart) return;
+    if (wmgl_show_delayed_front(&perf_front_msg)) last = now;
 }
 
 BOOL WINAPI wglSwapBuffers(HDC hdc)
@@ -6969,6 +7135,7 @@ static void wmgl_present_or_flush(BOOL want_finish)
                 if (last_wmgl_swap.QuadPart &&
                     (now.QuadPart - last_wmgl_swap.QuadPart) * 1000 < 8 * perf_qpc_freq.QuadPart)
                 {
+                    if (!wmgl_pending_dc) wmgl_pending_since = now;
                     wmgl_pending_dc = dc;
                     if (!wmgl_front_timer_id)
                         wmgl_front_timer_id = SetTimer(NULL, 0, 8, wmgl_front_flush_timer);
@@ -7539,6 +7706,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *maf = getenv("MEMDC_GL_MSHTML_ADJ_FIX");
         const char *mff = getenv("MEMDC_GL_MAXFRAME_FIX");
         const char *sgf = getenv("MEMDC_GL_SIZEGRIP_FIX");
+        const char *frf = getenv("MEMDC_GL_FRAMERGN_FIX");
+        const char *xsp = getenv("MEMDC_GL_XUL_SHORTPATH");
+        const char *ep = getenv("MEMDC_GL_EARLY_PRESENT");
         const char *hc = getenv("MEMDC_GL_HIDE_COVERED");
         const char *ts = getenv("MEMDC_GL_TEX_SEED");
         const char *pbr = getenv("MEMDC_GL_PBO_READ");
@@ -7569,6 +7739,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         mshtml_adj_fix = !(maf && *maf == '0');
         maxframe_fix = !(mff && *mff == '0');
         sizegrip_fix = !(sgf && *sgf == '0');
+        framergn_fix = !(frf && *frf == '0');
+        xul_shortpath_fix = !(xsp && *xsp == '0');
+        early_present = !(ep && *ep == '0');
         hide_covered = !(hc && *hc == '0');
         tex_seed = !(ts && *ts == '0');
         pbo_read = !(pbr && *pbr == '0');
