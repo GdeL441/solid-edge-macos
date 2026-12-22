@@ -1,0 +1,1053 @@
+Draw what Solid Edge's icon strips contain and nanosvg leaves out: embedded PNGs (<image>, also through <use>),
+clip-path, gradients that take over coordinates from another gradient, and fill-opacity/stroke-opacity on gradients.
+Files without pictures and clip paths are still drawn by nanosvg in one go. D2D1_SVG_PICTURES=0 disables all of it.
+Test: d2d1-build/tests/run-svg-test.sh
+
+diff -ruN a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
+--- a/dlls/d2d1/svg.c
++++ b/dlls/d2d1/svg.c
+@@ -3,7 +3,8 @@
+  *
+  * Parses an SVG stream with nanosvg and draws it by rasterising it into a
+  * premultiplied BGRA bitmap which is then drawn with DrawBitmap(). The DOM
+- * manipulation parts of the interface are not implemented.
++ * manipulation parts of the interface are not implemented. Embedded pictures
++ * and clip paths, which nanosvg does not know, are handled in svg_scene.h.
+  */
+ 
+ #include <stdlib.h>
+@@ -12,6 +13,7 @@
+ #include <stdio.h>
+ 
+ #include "d2d1_private.h"
++#include "wincodec.h"
+ 
+ #undef strncpy
+ #define NANOSVG_IMPLEMENTATION
+@@ -23,6 +25,7 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(d2d);
+ WINE_DECLARE_DEBUG_CHANNEL(d2dstat);
+ 
++#include "svg_scene.h"
+ 
+ /* ---- SVG rasterization cache (2048-entry LRU, disable with D2D1_SVG_CACHE=0) ---- */
+ #define SVG_CACHE_CAP 2048
+@@ -41,6 +44,7 @@
+ static CRITICAL_SECTION svg_rast_cs;
+ static INIT_ONCE svg_cache_once = INIT_ONCE_STATIC_INIT;
+ static BOOL svg_cache_enabled = TRUE;
++static BOOL svg_pictures_enabled = TRUE;    /* disable with D2D1_SVG_PICTURES=0 */
+ static NSVGrasterizer *svg_shared_rast;
+ static struct svg_cache_entry svg_cache[SVG_CACHE_CAP];
+ static ULONGLONG svg_cache_clock;
+@@ -52,9 +56,97 @@
+     InitializeCriticalSection(&svg_cache_cs);
+     InitializeCriticalSection(&svg_rast_cs);
+     svg_cache_enabled = !(e && *e == '0');
++    e = getenv("D2D1_SVG_PICTURES");
++    svg_pictures_enabled = !(e && *e == '0');
+     return TRUE;
+ }
+ 
++/* The pictures embedded in SVG files are PNGs; WIC reads them. */
++static BOOL svg_decode_picture(const unsigned char *data, size_t size, struct svg_picture *picture)
++{
++    IWICFormatConverter *converter = NULL;
++    IWICBitmapFrameDecode *frame = NULL;
++    IWICImagingFactory *factory = NULL;
++    IWICBitmapDecoder *decoder = NULL;
++    HRESULT hr, init = E_FAIL;
++    IWICStream *stream = NULL;
++    UINT w = 0, h = 0;
++
++    picture->data = NULL;
++    hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
++            (void **)&factory);
++    if (hr == CO_E_NOTINITIALIZED)
++    {
++        /* Direct2D itself works on threads without COM. */
++        init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
++        hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
++                (void **)&factory);
++    }
++    if (SUCCEEDED(hr))
++        hr = IWICImagingFactory_CreateStream(factory, &stream);
++    if (SUCCEEDED(hr))
++        hr = IWICStream_InitializeFromMemory(stream, (BYTE *)data, size);
++    if (SUCCEEDED(hr))
++        hr = IWICImagingFactory_CreateDecoderFromStream(factory, (IStream *)stream, NULL,
++                WICDecodeMetadataCacheOnDemand, &decoder);
++    if (SUCCEEDED(hr))
++        hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
++    if (SUCCEEDED(hr))
++        hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
++    if (SUCCEEDED(hr))
++        hr = IWICFormatConverter_Initialize(converter, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppPBGRA,
++                WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
++    if (SUCCEEDED(hr))
++        hr = IWICFormatConverter_GetSize(converter, &w, &h);
++    if (SUCCEEDED(hr) && (!w || !h || w > 4096 || h > 4096))
++        hr = E_INVALIDARG;
++    if (SUCCEEDED(hr) && !(picture->data = malloc((size_t)w * h * 4)))
++        hr = E_OUTOFMEMORY;
++    if (SUCCEEDED(hr))
++        hr = IWICFormatConverter_CopyPixels(converter, NULL, w * 4, w * h * 4, picture->data);
++
++    if (converter) IWICFormatConverter_Release(converter);
++    if (frame) IWICBitmapFrameDecode_Release(frame);
++    if (decoder) IWICBitmapDecoder_Release(decoder);
++    if (stream) IWICStream_Release(stream);
++    if (factory) IWICImagingFactory_Release(factory);
++    if (SUCCEEDED(init)) CoUninitialize();
++
++    if (FAILED(hr))
++    {
++        WARN("Failed to decode an embedded picture, hr %#lx.\n", hr);
++        free(picture->data);
++        picture->data = NULL;
++        return FALSE;
++    }
++    picture->w = w;
++    picture->h = h;
++    return TRUE;
++}
++
++static struct svg_scene *svg_parse_document(const char *xml)
++{
++    struct svg_scene *scene = NULL;
++    char *text;
++
++    /* The parser writes into the text. */
++    if (svg_pictures_enabled && (text = strdup(xml)))
++    {
++        scene = svg_scene_parse(text);
++        free(text);
++    }
++    if (!scene && (text = strdup(xml)))
++    {
++        if ((scene = calloc(1, sizeof(*scene))) && !(scene->image = nsvgParse(text, "px", 96.0f)))
++        {
++            free(scene);
++            scene = NULL;
++        }
++        free(text);
++    }
++    return scene;
++}
++
+ static void svg_hash_xml(const char *s, size_t len, ULONGLONG *h1_out, ULONGLONG *h2_out)
+ {
+     ULONGLONG h1 = 14695981039346656037ULL;
+@@ -188,7 +280,7 @@
+     ULONGLONG hash1;
+     ULONGLONG hash2;
+     BOOL parse_failed;
+-    NSVGimage *image;
++    struct svg_scene *scene;
+ };
+ 
+ static HRESULT STDMETHODCALLTYPE svg_doc_QueryInterface(struct svg_doc *doc, REFIID iid, void **out)
+@@ -216,8 +308,7 @@
+ 
+     if (!refcount)
+     {
+-        if (doc->image)
+-            nsvgDelete(doc->image);
++        svg_scene_delete(doc->scene);
+         free(doc->xml);
+         if (doc->factory)
+             ID2D1Factory_Release(doc->factory);
+@@ -396,11 +487,10 @@
+     D2D1_BITMAP_PROPERTIES props;
+     D2D1_MATRIX_3X2_F transform;
+     float sx, sy, scale, img_w, img_h, tx, ty;
+-    unsigned int w, h, i;
++    unsigned int w, h;
+     ID2D1Bitmap *bitmap;
+-    NSVGrasterizer *rast;
+     D2D1_RECT_F dst;
+-    unsigned char *pixels;
++    BOOL drawn;
+     D2D1_SIZE_U size;
+     HRESULT hr;
+ 
+@@ -438,24 +528,15 @@
+     else
+     {
+         LONG misses;
+-        if (!doc->image)
++        if (!doc->scene && !(doc->scene = svg_parse_document(doc->xml)))
+         {
+-            char *tmp = strdup(doc->xml);
+-            if (tmp)
+-            {
+-                doc->image = nsvgParse(tmp, "px", 96.0f);
+-                free(tmp);
+-            }
+-            if (!doc->image)
+-            {
+-                doc->parse_failed = TRUE;
+-                WARN("Failed to parse SVG document.\n");
+-                return;
+-            }
++            doc->parse_failed = TRUE;
++            WARN("Failed to parse SVG document.\n");
++            return;
+         }
+ 
+-        img_w = doc->image->width;
+-        img_h = doc->image->height;
++        img_w = doc->scene->image->width;
++        img_h = doc->scene->image->height;
+         if (img_w <= 0.0f || img_h <= 0.0f)
+         {
+             img_w = doc->viewport.width;
+@@ -474,31 +555,16 @@
+         pix->refcount = 1;
+         pix->w = w;
+         pix->h = h;
+-        pixels = pix->data;
+         EnterCriticalSection(&svg_rast_cs);
+         if (!svg_shared_rast)
+             svg_shared_rast = nsvgCreateRasterizer();
+-        rast = svg_shared_rast;
+-        if (rast)
+-            nsvgRasterize(rast, doc->image, tx, ty, scale, pixels, w, h, w * 4);
++        drawn = svg_shared_rast && svg_scene_render(doc->scene, svg_shared_rast, tx, ty, scale, pix->data, w, h);
+         LeaveCriticalSection(&svg_rast_cs);
+-        if (!rast)
++        if (!drawn)
+         {
+             d2d_svg_pixels_release(pix);
+             return;
+         }
+-
+-        /* RGBA straight -> BGRA premultiplied. */
+-        for (i = 0; i < w * h; ++i)
+-        {
+-            unsigned char *p = pixels + i * 4;
+-            unsigned int r = p[0], g = p[1], b = p[2], a = p[3];
+-
+-            p[0] = (b * a + 127) / 255;
+-            p[1] = (g * a + 127) / 255;
+-            p[2] = (r * a + 127) / 255;
+-            p[3] = a;
+-        }
+         if (svg_cache_enabled)
+             svg_cache_insert(doc->hash1, doc->hash2, doc->xml_len, w, h, 0.0f, 0.0f, doc->viewport, pix);
+     }
+diff -ruN a/dlls/d2d1/svg_scene.h b/dlls/d2d1/svg_scene.h
+--- /dev/null
++++ b/dlls/d2d1/svg_scene.h
+@@ -0,0 +1,811 @@
++/*
++ * What Solid Edge's icon strips need on top of nanosvg, which only draws shapes:
++ *   <image>    an embedded PNG, also through <use xlink:href="#id">. The KeyShot group, for example, is a picture.
++ *   clip-path  on groups and single elements. Pictures are usually larger than their icon and rely on it.
++ *   gradients  that take over what they leave out from another one (nanosvg only takes over the colours), and
++ *              fill-opacity and stroke-opacity on a gradient.
++ * All of it is part of what Direct2D itself supports. <mask>, <filter> and <text> are not, and stay ignored here.
++ *
++ * nanosvg parses the file as before. Pictures and clip paths are added to its shape list as ordinary paths, so that
++ * they get the same transforms, and are taken out again afterwards. The rest is cut into layers in drawing order.
++ */
++
++#define SVG_CLIP_DEPTH NSVG_MAX_ATTR
++
++/* premultiplied BGRA */
++struct svg_picture
++{
++    unsigned int w, h;
++    unsigned char *data;
++};
++
++/* Supplied by the including file: decodes an image file in memory. */
++static BOOL svg_decode_picture(const unsigned char *data, size_t size, struct svg_picture *picture);
++
++struct svg_clip_def
++{
++    char id[64];
++    NSVGimage shapes;
++};
++
++/* One clip-path reference and the one around it (index into clips, -1 for none) */
++struct svg_clip
++{
++    char id[64];
++    int parent;
++};
++
++struct svg_layer
++{
++    NSVGimage shapes;            /* shapes, or the outline of the picture */
++    struct svg_picture picture;
++    int clip;
++};
++
++struct svg_scene
++{
++    NSVGimage *image;            /* size of the document; owns nothing else once there are layers */
++    struct svg_layer *layers;    /* NULL if nanosvg can draw the whole document at once */
++    int layer_count;
++    struct svg_clip *clips;
++    int clip_count;
++    struct svg_clip_def *defs;
++    int def_count;
++};
++
++enum svg_tag_kind { SVG_TAG_SHAPE, SVG_TAG_PICTURE, SVG_TAG_CLIP };
++
++/* What the shape at the same place in nanosvg's list is for */
++struct svg_tag
++{
++    enum svg_tag_kind kind;
++    int clip;                    /* SVG_TAG_CLIP: index into defs */
++    int picture;
++    float fill_opacity, stroke_opacity;
++};
++
++/* Which attributes a gradient has itself, bits in the order of svg_gradient_attrs */
++struct svg_gradient
++{
++    NSVGgradientData *data;
++    unsigned int given;
++};
++
++static const char * const svg_gradient_attrs[] =
++{
++    "gradientUnits", "gradientTransform", "spreadMethod", "x1", "y1", "x2", "y2", "cx", "cy", "r", "fx", "fy"
++};
++
++/* An <image> with an id */
++struct svg_named_picture
++{
++    char id[64];
++    int picture;
++    float x, y, w, h;
++};
++
++struct svg_parse
++{
++    NSVGparser *p;
++    struct svg_scene *scene;
++    struct svg_tag *tags;
++    int tag_count;
++    struct svg_picture *pictures;
++    int picture_count;
++    struct svg_named_picture *named;
++    int named_count;
++    struct svg_gradient *gradients;
++    int gradient_count;
++    int clip_stack[SVG_CLIP_DEPTH];
++    int depth;
++    int def;                     /* the <clipPath> being read, or -1 */
++    char saved_defs_flag;
++    BOOL failed;
++};
++
++static void *svg_array_add(struct svg_parse *ctx, void *array, int *count, size_t size)
++{
++    void **items = array, *grown;
++
++    /* the capacity is the next power of two */
++    if (!(*count & (*count - 1)))
++    {
++        if (!(grown = realloc(*items, (*count ? *count * 2 : 1) * size)))
++        {
++            ctx->failed = TRUE;
++            return NULL;
++        }
++        *items = grown;
++    }
++    memset((char *)*items + *count * size, 0, size);
++    return (char *)*items + (*count)++ * size;
++}
++
++static void svg_copy_id(char *dst, const char *src)
++{
++    strncpy(dst, src, 63);
++    dst[63] = 0;
++}
++
++static const char *svg_attr(const char **attr, const char *name)
++{
++    for (; attr[0]; attr += 2)
++        if (!strcmp(attr[0], name)) return attr[1];
++    return NULL;
++}
++
++/* A presentation property, given as an attribute or in style="..." */
++static const char *svg_property(const char **attr, const char *name)
++{
++    const char *s;
++    size_t len = strlen(name);
++
++    if ((s = svg_attr(attr, name))) return s;
++    if (!(s = svg_attr(attr, "style"))) return NULL;
++    while (*s)
++    {
++        while (nsvg__isspace(*s) || *s == ';') s++;
++        if (!strncmp(s, name, len))
++        {
++            const char *v = s + len;
++            while (nsvg__isspace(*v)) v++;
++            if (*v == ':')
++            {
++                v++;
++                while (nsvg__isspace(*v)) v++;
++                return v;
++            }
++        }
++        while (*s && *s != ';') s++;
++    }
++    return NULL;
++}
++
++/* The clip in effect inside an element */
++static int svg_push_clip(struct svg_parse *ctx, const char **attr, int parent)
++{
++    const char *value = svg_property(attr, "clip-path");
++    struct svg_clip *clip;
++
++    if (!value || strncmp(value, "url(#", 5)) return parent;
++    if (!(clip = svg_array_add(ctx, &ctx->scene->clips, &ctx->scene->clip_count, sizeof(*clip)))) return parent;
++    nsvg__parseUrl(clip->id, value);
++    clip->parent = parent;
++    return ctx->scene->clip_count - 1;
++}
++
++static int svg_base64_digit(char c)
++{
++    if (c >= 'A' && c <= 'Z') return c - 'A';
++    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
++    if (c >= '0' && c <= '9') return c - '0' + 52;
++    if (c == '+') return 62;
++    if (c == '/') return 63;
++    return -1;
++}
++
++/* Returns the index of the decoded picture, or -1. Only embedded files are read, never other ones. */
++static int svg_load_picture(struct svg_parse *ctx, const char *href)
++{
++    struct svg_picture picture = {0}, *entry;
++    unsigned char *data;
++    unsigned int bits = 0;
++    int digits = 0, d, ret = -1;
++    size_t size = 0;
++
++    if (!href || strncmp(href, "data:image/", 11) || !(href = strstr(href, ";base64,"))) return -1;
++    href += 8;
++    if (!(data = malloc(strlen(href) / 4 * 3 + 3))) return -1;
++    for (; *href && *href != '='; href++)
++    {
++        if ((d = svg_base64_digit(*href)) < 0) continue;
++        bits = bits << 6 | d;
++        if (++digits == 4)
++        {
++            data[size++] = bits >> 16;
++            data[size++] = bits >> 8;
++            data[size++] = bits;
++            digits = 0;
++        }
++    }
++    if (digits == 3) data[size++] = bits >> 10;
++    if (digits == 3) data[size++] = bits >> 2;
++    if (digits == 2) data[size++] = bits >> 4;
++
++    if (svg_decode_picture(data, size, &picture))
++    {
++        if ((entry = svg_array_add(ctx, &ctx->pictures, &ctx->picture_count, sizeof(*entry))))
++        {
++            *entry = picture;
++            ret = ctx->picture_count - 1;
++        }
++        else
++            free(picture.data);
++    }
++    free(data);
++    return ret;
++}
++
++/* The caller has pushed the attributes of the element that places the picture. */
++static void svg_add_picture(struct svg_parse *ctx, const struct svg_named_picture *named, int clip)
++{
++    NSVGparser *p = ctx->p;
++    NSVGshape *tail = p->shapesTail;
++    const struct svg_picture *picture = &ctx->pictures[named->picture];
++    float w = named->w, h = named->h, scale;
++    struct svg_tag *tag;
++
++    if (w <= 0.0f || h <= 0.0f) return;
++    /* preserveAspectRatio="xMidYMid meet", the default */
++    scale = nsvg__minf(w / picture->w, h / picture->h);
++    w = picture->w * scale;
++    h = picture->h * scale;
++
++    nsvg__resetPath(p);
++    nsvg__moveTo(p, named->x + (named->w - w) / 2.0f, named->y + (named->h - h) / 2.0f);
++    nsvg__lineTo(p, p->pts[0] + w, p->pts[1]);
++    nsvg__lineTo(p, p->pts[0] + w, p->pts[1] + h);
++    nsvg__lineTo(p, p->pts[0], p->pts[1] + h);
++    nsvg__addPath(p, 1);
++    nsvg__addShape(p);
++    if (p->shapesTail == tail) return;
++    if (!(tag = svg_array_add(ctx, &ctx->tags, &ctx->tag_count, sizeof(*tag)))) return;
++    tag->kind = SVG_TAG_PICTURE;
++    tag->picture = named->picture;
++    tag->clip = clip;
++}
++
++static void svg_start_image(struct svg_parse *ctx, const char **attr, int clip)
++{
++    struct svg_named_picture named = {{0}}, *entry;
++    NSVGparser *p = ctx->p;
++    const char *id = svg_attr(attr, "id"), *href, *value;
++
++    if (ctx->def >= 0 || (p->defsFlag && !id)) return;
++    if (!(href = svg_attr(attr, "xlink:href"))) href = svg_attr(attr, "href");
++    if ((named.picture = svg_load_picture(ctx, href)) < 0) return;
++
++    nsvg__pushAttr(p);
++    nsvg__parseAttribs(p, attr);
++    if ((value = svg_attr(attr, "x"))) named.x = nsvg__parseCoordinate(p, value, 0.0f, nsvg__actualWidth(p));
++    if ((value = svg_attr(attr, "y"))) named.y = nsvg__parseCoordinate(p, value, 0.0f, nsvg__actualHeight(p));
++    if ((value = svg_attr(attr, "width"))) named.w = nsvg__parseCoordinate(p, value, 0.0f, nsvg__actualWidth(p));
++    else named.w = ctx->pictures[named.picture].w;
++    if ((value = svg_attr(attr, "height"))) named.h = nsvg__parseCoordinate(p, value, 0.0f, nsvg__actualHeight(p));
++    else named.h = ctx->pictures[named.picture].h;
++    if (id && (entry = svg_array_add(ctx, &ctx->named, &ctx->named_count, sizeof(*entry))))
++    {
++        svg_copy_id(named.id, id);
++        *entry = named;
++    }
++    if (!p->defsFlag) svg_add_picture(ctx, &named, clip);
++    nsvg__popAttr(p);
++}
++
++/* <use> of an <image>. Other targets stay ignored. */
++static void svg_start_use(struct svg_parse *ctx, const char **attr, int clip)
++{
++    struct svg_named_picture named;
++    NSVGparser *p = ctx->p;
++    const char *href, *value;
++    int i;
++
++    if (p->defsFlag || ctx->def >= 0) return;
++    if (!(href = svg_attr(attr, "xlink:href"))) href = svg_attr(attr, "href");
++    if (!href || *href != '#') return;
++    for (i = 0; i < ctx->named_count; i++)
++        if (!strcmp(ctx->named[i].id, href + 1)) break;
++    if (i == ctx->named_count) return;
++
++    named = ctx->named[i];
++    nsvg__pushAttr(p);
++    nsvg__parseAttribs(p, attr);
++    if ((value = svg_attr(attr, "x"))) named.x += nsvg__parseCoordinate(p, value, 0.0f, nsvg__actualWidth(p));
++    if ((value = svg_attr(attr, "y"))) named.y += nsvg__parseCoordinate(p, value, 0.0f, nsvg__actualHeight(p));
++    svg_add_picture(ctx, &named, clip);
++    nsvg__popAttr(p);
++}
++
++static void svg_start_clip_path(struct svg_parse *ctx, const char **attr)
++{
++    NSVGparser *p = ctx->p;
++    const char *id = svg_attr(attr, "id");
++    struct svg_clip_def *def;
++
++    if (ctx->def >= 0 || !(def = svg_array_add(ctx, &ctx->scene->defs, &ctx->scene->def_count, sizeof(*def)))) return;
++    if (id) svg_copy_id(def->id, id);
++    ctx->def = ctx->scene->def_count - 1;
++    /* nanosvg skips shapes in <defs>. */
++    ctx->saved_defs_flag = p->defsFlag;
++    p->defsFlag = 0;
++    nsvg__pushAttr(p);
++    if (p->attrHead) p->attr[p->attrHead] = p->attr[0];
++    nsvg__parseAttribs(p, attr);
++}
++
++/* nanosvg has read a new gradient. */
++static void svg_add_gradient(struct svg_parse *ctx, const char **attr)
++{
++    struct svg_gradient *gradient;
++    unsigned int i;
++
++    if (!(gradient = svg_array_add(ctx, &ctx->gradients, &ctx->gradient_count, sizeof(*gradient)))) return;
++    gradient->data = ctx->p->gradients;
++    for (i = 0; i < sizeof(svg_gradient_attrs) / sizeof(*svg_gradient_attrs); i++)
++        if (svg_attr(attr, svg_gradient_attrs[i])) gradient->given |= 1u << i;
++}
++
++/* Fill in what a gradient takes over from the ones it refers to. */
++static void svg_resolve_gradients(struct svg_parse *ctx)
++{
++    int i, j, steps;
++
++    for (i = 0; i < ctx->gradient_count; i++)
++    {
++        NSVGgradientData *data = ctx->gradients[i].data;
++        const char *ref = data->ref;
++
++        for (steps = 0; *ref && steps < 32; steps++)
++        {
++            const NSVGgradientData *from;
++            unsigned int take;
++
++            for (j = 0; j < ctx->gradient_count; j++)
++                if (!strcmp(ctx->gradients[j].data->id, ref)) break;
++            if (j == ctx->gradient_count || j == i) break;
++            from = ctx->gradients[j].data;
++            take = ctx->gradients[j].given & ~ctx->gradients[i].given;
++            /* linear and radial gradients share only the first three */
++            if (from->type != data->type) take &= 7;
++            if (take & 0x001) data->units = from->units;
++            if (take & 0x002) memcpy(data->xform, from->xform, sizeof(data->xform));
++            if (take & 0x004) data->spread = from->spread;
++            if (take & 0x008) data->linear.x1 = from->linear.x1;
++            if (take & 0x010) data->linear.y1 = from->linear.y1;
++            if (take & 0x020) data->linear.x2 = from->linear.x2;
++            if (take & 0x040) data->linear.y2 = from->linear.y2;
++            if (take & 0x080) data->radial.cx = from->radial.cx;
++            if (take & 0x100) data->radial.cy = from->radial.cy;
++            if (take & 0x200) data->radial.r = from->radial.r;
++            if (take & 0x400) data->radial.fx = from->radial.fx;
++            if (take & 0x800) data->radial.fy = from->radial.fy;
++            ctx->gradients[i].given |= take;
++            ref = from->ref;
++        }
++    }
++}
++
++static void svg_fade_gradient(NSVGpaint *paint, float opacity)
++{
++    int i;
++
++    if (paint->type != NSVG_PAINT_LINEAR_GRADIENT && paint->type != NSVG_PAINT_RADIAL_GRADIENT) return;
++    for (i = 0; opacity < 1.0f && i < paint->gradient->nstops; i++)
++    {
++        unsigned int color = paint->gradient->stops[i].color;
++        paint->gradient->stops[i].color = (color & 0xffffff) | (unsigned int)((color >> 24) * opacity + 0.5f) << 24;
++    }
++}
++
++static void svg_start_element(void *user, const char *el, const char **attr)
++{
++    struct svg_parse *ctx = user;
++    NSVGparser *p = ctx->p;
++    NSVGshape *tail = p->shapesTail;
++    NSVGgradientData *gradients = p->gradients;
++    int clip = ctx->clip_stack[ctx->depth];
++    struct svg_tag *tag;
++
++    if (!strcmp(el, "clipPath"))
++    {
++        svg_start_clip_path(ctx, attr);
++        return;
++    }
++    if (ctx->def < 0 && !p->defsFlag)
++    {
++        clip = svg_push_clip(ctx, attr, clip);
++        /* like nsvg__pushAttr(), which <g> uses */
++        if (!strcmp(el, "g") && ctx->depth < SVG_CLIP_DEPTH - 1) ctx->clip_stack[++ctx->depth] = clip;
++    }
++    if (!strcmp(el, "image"))
++    {
++        svg_start_image(ctx, attr, clip);
++        return;
++    }
++    if (!strcmp(el, "use"))
++    {
++        svg_start_use(ctx, attr, clip);
++        return;
++    }
++
++    nsvg__startElement(p, el, attr);
++    if (p->gradients != gradients) svg_add_gradient(ctx, attr);
++    if (p->shapesTail == tail) return;
++    if (!(tag = svg_array_add(ctx, &ctx->tags, &ctx->tag_count, sizeof(*tag)))) return;
++    if (ctx->def >= 0)
++    {
++        const char *rule = svg_property(attr, "clip-rule");
++        tag->kind = SVG_TAG_CLIP;
++        tag->clip = ctx->def;
++        p->shapesTail->fillRule = rule && !strncmp(rule, "evenodd", 7) ? NSVG_FILLRULE_EVENODD : NSVG_FILLRULE_NONZERO;
++    }
++    else
++    {
++        tag->kind = SVG_TAG_SHAPE;
++        tag->clip = clip;
++        nsvg__pushAttr(p);
++        nsvg__parseAttribs(p, attr);
++        tag->fill_opacity = nsvg__getAttr(p)->fillOpacity;
++        tag->stroke_opacity = nsvg__getAttr(p)->strokeOpacity;
++        nsvg__popAttr(p);
++    }
++}
++
++static void svg_end_element(void *user, const char *el)
++{
++    struct svg_parse *ctx = user;
++    NSVGparser *p = ctx->p;
++
++    if (!strcmp(el, "clipPath"))
++    {
++        if (ctx->def < 0) return;
++        nsvg__popAttr(p);
++        p->defsFlag = ctx->saved_defs_flag;
++        ctx->def = -1;
++        return;
++    }
++    if (!strcmp(el, "g") && ctx->def < 0 && !p->defsFlag && ctx->depth) ctx->depth--;
++    nsvg__endElement(p, el);
++}
++
++static void svg_content(void *user, const char *s)
++{
++    struct svg_parse *ctx = user;
++    nsvg__content(ctx->p, s);
++}
++
++static void svg_delete_shapes(NSVGimage *image)
++{
++    NSVGimage *copy;
++
++    /* nsvgDelete() also frees the image itself. */
++    if (!image->shapes || !(copy = malloc(sizeof(*copy)))) return;
++    *copy = *image;
++    image->shapes = NULL;
++    nsvgDelete(copy);
++}
++
++static void svg_scene_delete(struct svg_scene *scene)
++{
++    int i;
++
++    if (!scene) return;
++    for (i = 0; i < scene->layer_count; i++)
++    {
++        svg_delete_shapes(&scene->layers[i].shapes);
++        free(scene->layers[i].picture.data);
++    }
++    for (i = 0; i < scene->def_count; i++) svg_delete_shapes(&scene->defs[i].shapes);
++    free(scene->layers);
++    free(scene->defs);
++    free(scene->clips);
++    if (scene->image) nsvgDelete(scene->image);
++    free(scene);
++}
++
++/* Cut nanosvg's shape list into layers, and move the clip paths to their definitions. */
++static void svg_make_layers(struct svg_parse *ctx)
++{
++    struct svg_scene *scene = ctx->scene;
++    NSVGshape *shape, *next, *tail = NULL, *def_tail = NULL;
++    struct svg_layer *layer = NULL;
++    int i, last_def = -1;
++
++    shape = scene->image->shapes;
++    scene->image->shapes = NULL;
++    for (i = 0; shape; shape = next, i++)
++    {
++        const struct svg_tag *tag = &ctx->tags[i];
++
++        next = shape->next;
++        shape->next = NULL;
++        if (tag->kind == SVG_TAG_SHAPE)
++        {
++            svg_fade_gradient(&shape->fill, tag->fill_opacity);
++            svg_fade_gradient(&shape->stroke, tag->stroke_opacity);
++        }
++        if (tag->kind == SVG_TAG_CLIP)
++        {
++            NSVGimage *def = &scene->defs[tag->clip].shapes;
++            if (tag->clip != last_def) def->shapes = shape;
++            else def_tail->next = shape;
++            def_tail = shape;
++            last_def = tag->clip;
++            continue;
++        }
++        if (tag->kind == SVG_TAG_PICTURE || !layer || layer->picture.data || layer->clip != tag->clip)
++        {
++            if (!(layer = svg_array_add(ctx, &scene->layers, &scene->layer_count, sizeof(*layer))))
++            {
++                /* only possible when out of memory: drop the rest */
++                shape->next = next;
++                scene->image->shapes = shape;
++                svg_delete_shapes(scene->image);
++                return;
++            }
++            layer->clip = tag->clip;
++            if (tag->kind == SVG_TAG_PICTURE) layer->picture = ctx->pictures[tag->picture];
++            layer->shapes.shapes = shape;
++        }
++        else
++            tail->next = shape;
++        tail = shape;
++    }
++
++    /* Several layers can show one picture: give each its own copy. */
++    for (i = 0; i < scene->layer_count; i++)
++    {
++        struct svg_picture *picture = &scene->layers[i].picture;
++        unsigned char *copy;
++        if (!picture->data) continue;
++        if ((copy = malloc((size_t)picture->w * picture->h * 4)))
++            memcpy(copy, picture->data, (size_t)picture->w * picture->h * 4);
++        else
++            svg_delete_shapes(&scene->layers[i].shapes);
++        picture->data = copy;
++    }
++
++    /* The usual icon: nothing for us to do. */
++    if (scene->layer_count == 1 && !scene->layers[0].picture.data && scene->layers[0].clip < 0)
++    {
++        scene->image->shapes = scene->layers[0].shapes.shapes;
++        free(scene->layers);
++        scene->layers = NULL;
++        scene->layer_count = 0;
++    }
++}
++
++/* nsvgParse() with our callbacks. Changes the text. */
++static struct svg_scene *svg_scene_parse(char *input)
++{
++    struct svg_parse ctx = {0};
++    struct svg_scene *scene;
++    int i;
++
++    if (!(scene = calloc(1, sizeof(*scene)))) return NULL;
++    if (!(ctx.p = nsvg__createParser()))
++    {
++        free(scene);
++        return NULL;
++    }
++    ctx.p->dpi = 96.0f;
++    ctx.scene = scene;
++    ctx.def = -1;
++    ctx.clip_stack[0] = -1;
++
++    nsvg__parseXML(input, svg_start_element, svg_end_element, svg_content, &ctx);
++    if (!ctx.failed) svg_resolve_gradients(&ctx);
++    nsvg__createGradients(ctx.p);
++    nsvg__scaleToViewbox(ctx.p, "px");
++    scene->image = ctx.p->image;
++    ctx.p->image = NULL;
++    nsvg__deleteParser(ctx.p);
++
++    if (!ctx.failed) svg_make_layers(&ctx);
++    for (i = 0; i < ctx.picture_count; i++) free(ctx.pictures[i].data);
++    free(ctx.pictures);
++    free(ctx.named);
++    free(ctx.tags);
++    free(ctx.gradients);
++    if (ctx.failed)
++    {
++        svg_scene_delete(scene);
++        return NULL;
++    }
++    return scene;
++}
++
++struct svg_box
++{
++    int x0, y0, x1, y1;
++};
++
++/* The pixels that shapes can touch, at most the given box */
++static struct svg_box svg_shapes_box(const NSVGimage *image, struct svg_box box, BOOL stroke,
++        float tx, float ty, float scale)
++{
++    struct svg_box ret = {box.x1, box.y1, box.x0, box.y0};
++    const NSVGshape *shape;
++
++    for (shape = image->shapes; shape; shape = shape->next)
++    {
++        /* a miter can reach further than half the line width */
++        float extra = 1.0f;
++        if (stroke && shape->stroke.type != NSVG_PAINT_NONE)
++            extra += shape->strokeWidth * scale * nsvg__maxf(1.0f, shape->miterLimit);
++        ret.x0 = min(ret.x0, (int)floorf(shape->bounds[0] * scale + tx - extra));
++        ret.y0 = min(ret.y0, (int)floorf(shape->bounds[1] * scale + ty - extra));
++        ret.x1 = max(ret.x1, (int)ceilf(shape->bounds[2] * scale + tx + extra));
++        ret.y1 = max(ret.y1, (int)ceilf(shape->bounds[3] * scale + ty + extra));
++    }
++    ret.x0 = max(ret.x0, box.x0);
++    ret.y0 = max(ret.y0, box.y0);
++    ret.x1 = min(ret.x1, box.x1);
++    ret.y1 = min(ret.y1, box.y1);
++    return ret;
++}
++
++static const struct svg_clip_def *svg_find_clip_def(const struct svg_scene *scene, const char *id)
++{
++    int i;
++    for (i = 0; i < scene->def_count; i++)
++        if (!strcmp(scene->defs[i].id, id)) return &scene->defs[i];
++    return NULL;
++}
++
++/* Multiply the premultiplied pixels of a layer with the coverage of one clip path. */
++static void svg_apply_clip(NSVGrasterizer *rast, const struct svg_clip_def *def, unsigned char *pixels,
++        unsigned char *mask, const struct svg_box *box, float tx, float ty, float scale)
++{
++    size_t i, count = (size_t)(box->x1 - box->x0) * (box->y1 - box->y0);
++    NSVGimage shapes = def->shapes;
++    NSVGshape *shape;
++
++    /* A clip path is an area: its own colours and lines do not matter. */
++    for (shape = shapes.shapes; shape; shape = shape->next)
++    {
++        nsvg__deletePaint(&shape->fill);
++        nsvg__deletePaint(&shape->stroke);
++        shape->fill.type = NSVG_PAINT_COLOR;
++        shape->fill.color = 0xff000000;
++        shape->stroke.type = NSVG_PAINT_NONE;
++        shape->opacity = 1.0f;
++    }
++    nsvgRasterize(rast, &shapes, tx - box->x0, ty - box->y0, scale, mask, box->x1 - box->x0, box->y1 - box->y0,
++            (box->x1 - box->x0) * 4);
++    for (i = 0; i < count * 4; i++)
++        pixels[i] = (pixels[i] * mask[i | 3] + 127) / 255;
++}
++
++/* Bilinear, edges repeated */
++static void svg_sample_picture(const struct svg_picture *picture, float x, float y, float *sum)
++{
++    int c, x0, y0, x1, y1;
++    float fx, fy;
++
++    x = nsvg__clampf(x - 0.5f, 0.0f, picture->w - 1.0f);
++    y = nsvg__clampf(y - 0.5f, 0.0f, picture->h - 1.0f);
++    x0 = (int)x;
++    y0 = (int)y;
++    x1 = min(x0 + 1, (int)picture->w - 1);
++    y1 = min(y0 + 1, (int)picture->h - 1);
++    fx = x - x0;
++    fy = y - y0;
++    for (c = 0; c < 4; c++)
++    {
++#define PIXEL(px, py) picture->data[((size_t)(py) * picture->w + (px)) * 4 + c]
++        sum[c] += (PIXEL(x0, y0) * (1.0f - fx) + PIXEL(x1, y0) * fx) * (1.0f - fy)
++                + (PIXEL(x0, y1) * (1.0f - fx) + PIXEL(x1, y1) * fx) * fy;
++#undef PIXEL
++    }
++}
++
++static void svg_draw_picture(const struct svg_layer *layer, unsigned char *pixels, const struct svg_box *box,
++        float tx, float ty, float scale)
++{
++    const NSVGshape *shape = layer->shapes.shapes;
++    const struct svg_picture *picture = &layer->picture;
++    const float *pts = shape->paths->pts;
++    float ox, oy, ax, ay, bx, by, det, opacity = nsvg__clampf(shape->opacity, 0.0f, 1.0f);
++    int x, y, i, j, c, n;
++
++    /* The corners after all transforms: origin, end of the top edge, end of the left edge (three points a line) */
++    ox = pts[0] * scale + tx;
++    oy = pts[1] * scale + ty;
++    ax = pts[6] * scale + tx - ox;
++    ay = pts[7] * scale + ty - oy;
++    bx = pts[18] * scale + tx - ox;
++    by = pts[19] * scale + ty - oy;
++    det = ax * by - ay * bx;
++    if (fabsf(det) < 1e-6f) return;
++
++    /* Average several samples where the picture is drawn smaller than it is. */
++    n = (int)ceilf(nsvg__maxf(picture->w / sqrtf(ax * ax + ay * ay), picture->h / sqrtf(bx * bx + by * by)) - 0.05f);
++    n = max(1, min(n, 8));
++
++    for (y = box->y0; y < box->y1; y++)
++    {
++        for (x = box->x0; x < box->x1; x++, pixels += 4)
++        {
++            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++            for (j = 0; j < n; j++)
++            {
++                for (i = 0; i < n; i++)
++                {
++                    float dx = x + (i + 0.5f) / n - ox, dy = y + (j + 0.5f) / n - oy;
++                    float u = (dx * by - dy * bx) / det, v = (dy * ax - dx * ay) / det;
++                    if (u < 0.0f || u >= 1.0f || v < 0.0f || v >= 1.0f) continue;
++                    svg_sample_picture(picture, u * picture->w, v * picture->h, sum);
++                }
++            }
++            for (c = 0; c < 4; c++) pixels[c] = (unsigned char)(sum[c] * opacity / (n * n) + 0.5f);
++        }
++    }
++}
++
++/* nanosvg returns straight RGBA. */
++static void svg_premultiply_bgra(unsigned char *pixels, size_t count)
++{
++    for (; count; count--, pixels += 4)
++    {
++        unsigned int r = pixels[0], g = pixels[1], b = pixels[2], a = pixels[3];
++
++        pixels[0] = (b * a + 127) / 255;
++        pixels[1] = (g * a + 127) / 255;
++        pixels[2] = (r * a + 127) / 255;
++    }
++}
++
++/* Draws the scene into zeroed or old memory as premultiplied BGRA. */
++static BOOL svg_scene_render(const struct svg_scene *scene, NSVGrasterizer *rast, float tx, float ty, float scale,
++        unsigned char *pixels, unsigned int w, unsigned int h)
++{
++    const struct svg_box all = {0, 0, w, h};
++    unsigned char *layer_pixels, *mask, *src, *dst;
++    int i, x, y, c, clip;
++
++    if (!scene->layer_count)
++    {
++        nsvgRasterize(rast, scene->image, tx, ty, scale, pixels, w, h, w * 4);
++        svg_premultiply_bgra(pixels, (size_t)w * h);
++        return TRUE;
++    }
++
++    memset(pixels, 0, (size_t)w * h * 4);
++    if (!(layer_pixels = malloc((size_t)w * h * 8))) return FALSE;
++    mask = layer_pixels + (size_t)w * h * 4;
++
++    for (i = 0; i < scene->layer_count; i++)
++    {
++        struct svg_layer *layer = &scene->layers[i];
++        struct svg_box box = svg_shapes_box(&layer->shapes, all, !layer->picture.data, tx, ty, scale);
++
++        if (!layer->shapes.shapes) continue;
++        for (clip = layer->clip; clip >= 0; clip = scene->clips[clip].parent)
++        {
++            const struct svg_clip_def *def = svg_find_clip_def(scene, scene->clips[clip].id);
++            if (def) box = svg_shapes_box(&def->shapes, box, FALSE, tx, ty, scale);
++        }
++        if (box.x0 >= box.x1 || box.y0 >= box.y1) continue;
++
++        if (layer->picture.data)
++        {
++            if (!(layer->shapes.shapes->flags & NSVG_FLAGS_VISIBLE)) continue;
++            svg_draw_picture(layer, layer_pixels, &box, tx, ty, scale);
++        }
++        else
++        {
++            nsvgRasterize(rast, &layer->shapes, tx - box.x0, ty - box.y0, scale, layer_pixels,
++                    box.x1 - box.x0, box.y1 - box.y0, (box.x1 - box.x0) * 4);
++            svg_premultiply_bgra(layer_pixels, (size_t)(box.x1 - box.x0) * (box.y1 - box.y0));
++        }
++        for (clip = layer->clip; clip >= 0; clip = scene->clips[clip].parent)
++        {
++            const struct svg_clip_def *def = svg_find_clip_def(scene, scene->clips[clip].id);
++            if (def) svg_apply_clip(rast, def, layer_pixels, mask, &box, tx, ty, scale);
++        }
++
++        src = layer_pixels;
++        for (y = box.y0; y < box.y1; y++)
++        {
++            dst = pixels + ((size_t)y * w + box.x0) * 4;
++            for (x = box.x0; x < box.x1; x++, src += 4, dst += 4)
++            {
++                unsigned int rest = 255 - src[3];
++                for (c = 0; c < 4; c++) dst[c] = src[c] + (dst[c] * rest + 127) / 255;
++            }
++        }
++    }
++    free(layer_pixels);
++    return TRUE;
++}

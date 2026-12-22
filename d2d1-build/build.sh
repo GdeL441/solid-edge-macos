@@ -10,6 +10,7 @@
 #   0006  32-entry thread-affine WICBitmapRenderTarget GPU pool + lazy nsvgParse skipped on SVG cache hits
 #   0007  128-entry WIC pool, lazy staging readback texture, zero-copy refcounted SVG cache, 16-entry DC BindDC pool
 #   0008  Save/restore drawing state on deferred WIC SVG flush, flush before CB updates, clear reused pooled WIC targets
+#   0009  Embedded pictures (<image>) and clip paths in SVG icons, e.g. the KeyShot group (D2D1_SVG_PICTURES=0 disables)
 #
 #   ./build.sh             builds out/d2d1.dll
 #   ./build.sh --install   builds and copies to prefix/.../system32/d2d1.dll (close Solid Edge first)
@@ -76,7 +77,8 @@ fi
           && patch -p1 -s < "$HERE/patches/0005-d2d1-dc-binddc-reuse.patch" \
           && patch -p1 -s < "$HERE/patches/0006-d2d1-wic-pool-and-lazy-svg.patch" \
           && patch -p1 -s < "$HERE/patches/0007-d2d1-lazy-wic-gpu-and-dc-pool.patch" \
-          && patch -p1 -s < "$HERE/patches/0008-d2d1-wic-deferred-state-and-pool-clear.patch" )
+          && patch -p1 -s < "$HERE/patches/0008-d2d1-wic-deferred-state-and-pool-clear.patch" \
+          && patch -p1 -s < "$HERE/patches/0009-d2d1-svg-pictures-and-clip-paths.patch" )
 cp "$NANOSVG/nanosvg.h" "$NANOSVG/nanosvgrast.h" "$W/dlls/d2d1/"
 
 # 3. Headers from IDL files (some IDL fragments cannot be compiled standalone - harmless)

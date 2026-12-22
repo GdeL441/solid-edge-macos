@@ -66,6 +66,7 @@ Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D vi
 
 | Issue | Root cause | Fix | Docs |
 |---|---|---|---|
+| KeyShot button and about 40 other icons blank or wrong | nanosvg ignores embedded pictures, clip paths and inherited gradient coordinates | `d2d1.dll` patch 0009 | `d2d1-build/tests/` |
 | Ribbon SVG icons missing | Wine's `d2d1.dll` lacks `DrawSvgDocument` | Custom `d2d1.dll` (Wine 11.21 + nanosvg + caches/pools) | `d2d1-build/` |
 | Massive thread/memory leak on UI icons | One D3D device per icon factory | Shared per-thread D3D10 device + shader cache + refcount fix | [docs/threads-and-hangs.md](docs/threads-and-hangs.md) |
 | Missing ViewCube / selection rectangle | `view.dvx` checks Windows `CRITICAL_SECTION.LockCount` semantics | `MEMDC_GL_HUD_VIEW=fix` in `opengl-wrapper` | [docs/selection-rect-and-viewcube.md](docs/selection-rect-and-viewcube.md) |
@@ -89,7 +90,7 @@ All of the following optimizations are enabled automatically by default:
 - **Mullion (`DXMT`) + persistent shader cache:** `MULLION_SHADER_CACHE_PATH` points to `drive_c/windows/temp/metal-cache`. (Mullion does not read `MTL_SHADER_CACHE_PATH` or `DXMT_METAL_CACHE_PATH`. Its message "Failed to set Metal cache path, fallback to system default" is about a separate path that it builds itself, and is harmless.)
 - **WineMetalGL 4.9.1:** Direct OpenGL → Apple Metal rendering with `WINEMETALGL_EMULATE_MODES=0` and `WINEMETALGL_EXTENSIONS_LENGTH=0`.
 - **`opengl-wrapper` fast paths:** Window-DC `glFinish()` → `glFlush()` (`SE_FAST_FINISH=1`), `lazy_memdc`, `readpix_cache`, `fast_bgr`, `wmgl_coalesce`, `colorkey_fix`, shadow suppression, and zero-overhead active cover reconciliation.
-- **Custom `d2d1.dll` (patches 0001–0008):** nanosvg support, shared per-thread D3D10 device, 256-entry zero-copy SVG raster LRU cache, CPU WIC SVG fast-path, 128-entry WIC GPU pool, lazy staging readback, 16-entry `BindDC` pool, deferred WIC state flush, and pooled target clear.
+- **Custom `d2d1.dll` (patches 0001–0009):** nanosvg support, embedded pictures, clip paths and shared gradients in icons (`D2D1_SVG_PICTURES=1`), shared per-thread D3D10 device, 256-entry zero-copy SVG raster LRU cache, CPU WIC SVG fast-path, 128-entry WIC GPU pool, lazy staging readback, 16-entry `BindDC` pool, deferred WIC state flush, and pooled target clear.
 - **Crisp 2× Retina UI & fonts:** Native macOS `RetinaMode`, `UseNotchArea=y` plus maximized `EngineFrame` border alignment (`MEMDC_GL_MAXFRAME_FIX=1`, so maximized windows fill the exact macOS work area directly below the menu bar on notched MacBooks), Microsoft **Selawik** (plus DirectWrite/WebView2 `Segoe UI` and `Calibri` TTF aliases generated from Selawik), ClearType smoothing, and `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
 - **Snappy Win32 UI:** `MenuShowDelay=0`, `DragFullWindows=0`, disabled menu/combo animations, `SEFadingContextToolbar=0`, `ENABLE_QUICKBAR_TRANSLUCENCY=0`, threaded MRU thumbnails, instant radial menu flash, and `EnableLocatePerformanceFix=1`.
 - **Startup optimizations:** Scoped native Microsoft `concrt140.dll` for `Edge.exe`, serialized `ntdll!NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grown Codejock ribbon icon atlas (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, disabled Product Excellence telemetry, and persistent warm `wineserver` (`SE_WINESERVER_PERSIST=300`).
@@ -118,6 +119,7 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 
 | Variable | Effect |
 |---|---|
+| `D2D1_SVG_PICTURES=0` | Draw SVG icons with nanosvg alone, without pictures (KeyShot icon), clip paths and shared gradients |
 | `MEMDC_GL_SIZEGRIP_FIX=0` | Do not redirect the status bar's corner size grip to the main window |
 | `MEMDC_GL_HIDE_COVERED=0` | Do not hide a fully covered document at once (WineMetalGL then masks it after 250 ms) |
 | `MEMDC_GL_TEX_SEED=0` | Upload bitmaps with `glDrawPixels` instead of a reused texture |
@@ -139,7 +141,7 @@ Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed
 | `install-fonts.sh`, `install-webview2.sh`, `install-keyshot.sh`, `set-standard.sh` | Modular installers for Selawik fonts, WebView2 Runtime, KeyShot Studio 2025.1, and default templates |
 | `build-dmg.sh`, `app/` | App bundle builder, native Cocoa open-document delegate (`SolidEdge2026.m`), `launcher.sh`, `wait-window.js`, `uninstall.sh`, `create-icon.sh`, `anonymize-prefix.py` |
 | `opengl-wrapper/` | `opengl32.dll` wrapper in front of `wmgl_opengl32.dll` (WineMetalGL 4.9.1) + `bufregion.c`, `font_outlines.c`, tests |
-| `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0008 |
+| `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0009, test |
 | `bench/run.sh` | Automated 3D orbit & command responsiveness benchmark (logs to `docs/performance-log.md`) |
 | `mcp/` | MCP server (`solidedge_mcp.py`), persistent C# COM bridge (`bridge/sebridge.cs`), and capture/input helper (`capture/`) |
 | `tools/` | `init-se-printer.c` (1200 DPI PDF printer setup), `setrace.c`, `stackscan.c`, `seauto.cs`, `tlbdump.cs` |
