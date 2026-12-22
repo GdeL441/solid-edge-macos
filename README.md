@@ -86,7 +86,7 @@ Benchmark on Apple M4 Pro (full 2× Retina UI at `192` DPI + full 2× Retina 3D 
 
 All of the following optimizations are enabled automatically by default:
 - **MSync (`WINEMSYNC=1`):** Mach-semaphore thread synchronization built into MetalSharp Wine 17.0.
-- **Mullion (`DXMT`) + persistent shader cache:** `MTL_SHADER_CACHE_PATH`, `DXMT_METAL_CACHE_PATH`, and `MULLION_SHADER_CACHE_PATH` point to `drive_c/windows/temp/metal-cache`.
+- **Mullion (`DXMT`) + persistent shader cache:** `MULLION_SHADER_CACHE_PATH` points to `drive_c/windows/temp/metal-cache`. (Mullion does not read `MTL_SHADER_CACHE_PATH` or `DXMT_METAL_CACHE_PATH`. Its message "Failed to set Metal cache path, fallback to system default" is about a separate path that it builds itself, and is harmless.)
 - **WineMetalGL 4.9.1:** Direct OpenGL → Apple Metal rendering with `WINEMETALGL_EMULATE_MODES=0` and `WINEMETALGL_EXTENSIONS_LENGTH=0`.
 - **`opengl-wrapper` fast paths:** Window-DC `glFinish()` → `glFlush()` (`SE_FAST_FINISH=1`), `lazy_memdc`, `readpix_cache`, `fast_bgr`, `wmgl_coalesce`, `colorkey_fix`, shadow suppression, and zero-overhead active cover reconciliation.
 - **Custom `d2d1.dll` (patches 0001–0008):** nanosvg support, shared per-thread D3D10 device, 256-entry zero-copy SVG raster LRU cache, CPU WIC SVG fast-path, 128-entry WIC GPU pool, lazy staging readback, 16-entry `BindDC` pool, deferred WIC state flush, and pooled target clear.
@@ -113,6 +113,18 @@ Edit `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdg
 | `SE_ORGANIZATION` | `""` | Organization/university stored in Solid Edge metadata (`Company`, `RegisteredOrganization`); optional, prompted during setup if blank |
 | `SE_WINESERVER_PERSIST` | `300` | Seconds to keep `wineserver` warm after closing Solid Edge for faster relaunches (`0` = disabled) |
 | `SE_DEBUG` | `0` | Set to `1` to enable `MEMDC_GL_DEBUG=1` and Wine error logging (`WINEDEBUG=-all,err+all`) in `start.log` |
+
+Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by default, `0` turns one off):
+
+| Variable | Effect |
+|---|---|
+| `MEMDC_GL_SIZEGRIP_FIX=0` | Do not redirect the status bar's corner size grip to the main window |
+| `MEMDC_GL_HIDE_COVERED=0` | Do not hide a fully covered document at once (WineMetalGL then masks it after 250 ms) |
+| `MEMDC_GL_TEX_SEED=0` | Upload bitmaps with `glDrawPixels` instead of a reused texture |
+| `MEMDC_GL_PBO_READ=0` | Read bitmaps back without a pixel buffer |
+| `MEMDC_GL_HANGLOG=500` | Write to `start.log` where the UI thread is (`module+offset`) whenever it is busy for more than 500 ms |
+
+`./opengl-wrapper/tests/run-memdc-speed.sh` compares the bitmap transfers without starting Solid Edge.
 
 Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed). Re-running `./apply-config.sh` is an instant no-op when already up to date.
 

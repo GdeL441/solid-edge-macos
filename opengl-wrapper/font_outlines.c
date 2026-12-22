@@ -143,6 +143,10 @@ static void fo_log_state(GLuint id, const char *how)
     if (++total <= 200) TRACE("Font list %s\n", z);
 }
 
+static BOOL lists_set_draw_buffer;
+static BOOL compiling_list(void);
+static void resync_draw_buffer(void);
+
 void APIENTRY glCallList(GLuint id)
 {
     struct memdc *md = current_md();
@@ -151,6 +155,7 @@ void APIENTRY glCallList(GLuint id)
     if (debug && fo_diag_load()) fo_log_state(id, "glCallList");
     if (!fo_CallList) fo_diag_load();
     fo_CallList(id);
+    if (lists_set_draw_buffer && !compiling_list()) resync_draw_buffer();
 }
 
 void APIENTRY glCallLists(GLsizei n, GLenum type, const GLvoid *lists)
@@ -177,6 +182,7 @@ void APIENTRY glCallLists(GLsizei n, GLenum type, const GLvoid *lists)
     }
     if (!fo_CallLists) fo_diag_load();
     fo_CallLists(n, type, lists);
+    if (lists_set_draw_buffer && !compiling_list()) resync_draw_buffer();
 }
 
 static const MAT2 fo_identity = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };

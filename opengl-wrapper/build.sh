@@ -22,5 +22,8 @@ cp -f "$WMGL_OPENGL" "$OUT/wmgl_opengl32.dll"
 # Test program (tests/run-memdc-test.sh)
 "$CC" -O2 -Wall -Wno-missing-field-initializers -o "$OUT/memdc_test.exe" "$HERE/tests/memdc_test.c" \
   -lopengl32 -lgdi32 -static-libgcc
+# Speed test (tests/run-memdc-speed.sh); linked against the wrapper, whose wgl*PixelFormat exports it uses
+"$CC" -O2 -Wall -Wno-missing-field-initializers -o "$OUT/memdc_speed.exe" "$HERE/tests/memdc_speed.c" \
+  -lopengl32 -lgdi32 -static-libgcc
 
 echo "Done: $OUT/opengl32.dll + $OUT/wmgl_opengl32.dll"
