@@ -14,8 +14,11 @@ NOTES="${2:-}"
 
 source "$SE_ROOT/env.sh"
 
-TEST_PART="${SE_TEST_FILE:-C:\\Program Files\\Siemens\\Solid Edge 2026\\Training\\block.par}"
-if [ ! -f "$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Training/block.par" ]; then
+if [ -n "${SE_TEST_FILE:-}" ]; then
+  TEST_PART="$SE_TEST_FILE"
+elif [ -f "$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Training/block.par" ]; then
+  TEST_PART='C:\Program Files\Siemens\Solid Edge 2026\Training\block.par'
+else
   TEST_PART="C:\\Program Files\\Siemens\\Solid Edge 2026\\Template\\$SE_STANDARD\\$(echo "$SE_STANDARD" | tr '[:upper:]' '[:lower:]') part.par"
 fi
 
@@ -23,6 +26,10 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG="$SE_LOGS/bench-$STAMP.log"
 OUT_JSON="$SE_LOGS/bench-$STAMP.json"
 
+if pgrep -qf 'Program[/\\]Edge\.exe'; then
+  echo "Solid Edge is running - save your work and close it first." >&2
+  exit 1
+fi
 "$WINESERVER" -k >/dev/null 2>&1 || true
 sleep 1
 

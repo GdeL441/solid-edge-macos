@@ -79,9 +79,10 @@ done
 
 step "Microsoft Edge WebView2 Runtime (required by Solid Edge on startup)"
 WV2="$SE_ROOT/downloads/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
-if [ ! -f "$WV2" ]; then
+if [ ! -s "$WV2" ]; then
   mkdir -p "$SE_ROOT/downloads"
-  curl -fL -o "$WV2" "https://go.microsoft.com/fwlink/?linkid=2124701"
+  curl -fL --retry 3 -o "$WV2.part" "https://go.microsoft.com/fwlink/?linkid=2124701"
+  mv "$WV2.part" "$WV2"
 fi
 "$SE_ROOT/install-webview2.sh"
 
@@ -122,7 +123,9 @@ if [ -f "$SE_EXE" ]; then
   "$SE_ROOT/install-fonts.sh"
   if [ "${SE_INSTALL_KEYSHOT:-1}" = "1" ] && [ -x "$SE_ROOT/install-keyshot.sh" ] && [ -f "$SE_INSTALLER/ISSetupPrerequisites/Keyshot/keyshot_w64.exe" ]; then
     step "Install KeyShot Studio 2025.1 for Solid Edge"
-    "$SE_ROOT/install-keyshot.sh"
+    if ! "$SE_ROOT/install-keyshot.sh"; then
+      echo "Warning: KeyShot Studio installation failed (see $SE_LOGS/keyshot-install.log) - continuing without KeyShot. Retry later with ./install-keyshot.sh." >&2
+    fi
   fi
   "$SE_ROOT/apply-config.sh"
   step "Done. Launch with: ./start.sh"

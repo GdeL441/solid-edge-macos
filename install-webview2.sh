@@ -7,6 +7,10 @@ source "$(dirname "$0")/env.sh"
 
 WV2="$SE_ROOT/downloads/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 [ -f "$WV2" ] || { echo "Installer missing: $WV2" >&2; exit 1; }
+if pgrep -qf 'Program[/\\]Edge\.exe'; then
+  echo "Solid Edge is running - save your work and close it first." >&2
+  exit 1
+fi
 
 # WebView2 (Chromium) only runs stably under Wine with a Windows 7 version setting and without the sandbox.
 "$WINE" reg add "HKCU\\Software\\Wine\\AppDefaults\\msedgewebview2.exe" /v Version /t REG_SZ /d win7 /f >/dev/null

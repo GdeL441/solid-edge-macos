@@ -9,6 +9,7 @@
 #   0005  Reuse existing GDI-compatible DXGI surface in ID2D1DCRenderTarget::BindDC when dimensions match
 #   0006  32-entry thread-affine WICBitmapRenderTarget GPU pool + lazy nsvgParse skipped on SVG cache hits
 #   0007  128-entry WIC pool, lazy staging readback texture, zero-copy refcounted SVG cache, 16-entry DC BindDC pool
+#   0008  Save/restore drawing state on deferred WIC SVG flush, flush before CB updates, clear reused pooled WIC targets
 #
 #   ./build.sh             builds out/d2d1.dll
 #   ./build.sh --install   builds and copies to prefix/.../system32/d2d1.dll (close Solid Edge first)
@@ -22,6 +23,7 @@ SE_ROOT="$(cd "$HERE/.." && pwd)"
 WINE_VER=11.21
 TARBALL="$SE_ROOT/downloads/wine-$WINE_VER.tar.xz"
 TARBALL_SHA256=5a40f593432d81fd3a1646db503f21ce42b8894d6d80c34c3a48b886edc54e3d
+SE_WINE_FIXES_REF=d3fd326
 FIXES="$SE_ROOT/downloads/se-wine-fixes"
 WORK="$HERE/work"
 OUT="$HERE/out"
@@ -38,13 +40,18 @@ if [ ! -f "$TARBALL" ]; then
   curl -fL -o "$TARBALL.part" "https://dl.winehq.org/wine/source/11.x/wine-$WINE_VER.tar.xz"
   mv "$TARBALL.part" "$TARBALL"
 fi
-echo "$TARBALL_SHA256  $TARBALL" | shasum -a 256 -c - >/dev/null || { echo "Checksum mismatch for $TARBALL" >&2; exit 1; }
+if ! echo "$TARBALL_SHA256  $TARBALL" | shasum -a 256 -c - >/dev/null; then
+  mv -f "$TARBALL" "$TARBALL.bad"
+  echo "Checksum mismatch for $TARBALL (moved to $TARBALL.bad - re-run to re-download)" >&2
+  exit 1
+fi
 
 NANOSVG="$FIXES/third_party/nanosvg"
 if [ ! -f "$NANOSVG/nanosvg.h" ] || [ ! -f "$NANOSVG/nanosvgrast.h" ]; then
   mkdir -p "$NANOSVG"
   for f in nanosvg.h nanosvgrast.h LICENSE.txt; do
-    curl -fsSL -o "$NANOSVG/$f" "https://raw.githubusercontent.com/JustNotesa/solid-edge-wine-fixes/HEAD/third_party/nanosvg/$f"
+    curl -fsSL -o "$NANOSVG/$f.part" "https://raw.githubusercontent.com/JustNotesa/solid-edge-wine-fixes/${SE_WINE_FIXES_REF}/third_party/nanosvg/$f"
+    mv "$NANOSVG/$f.part" "$NANOSVG/$f"
   done
 fi
 
@@ -57,8 +64,10 @@ W="$WORK/wine-$WINE_VER"
 # 2. Patches (0001 from JustNotesa/solid-edge-wine-fixes, downloaded on demand)
 if [ ! -f "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch" ]; then
   mkdir -p "$FIXES"
-  curl -fsSL -o "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch" \
-    "https://raw.githubusercontent.com/JustNotesa/solid-edge-wine-fixes/HEAD/patches/0001-d2d1-implement-svg-documents-with-nanosvg.patch"
+  curl -fsSL -o "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch.part" \
+    "https://raw.githubusercontent.com/JustNotesa/solid-edge-wine-fixes/${SE_WINE_FIXES_REF}/patches/0001-d2d1-implement-svg-documents-with-nanosvg.patch"
+  mv "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch.part" \
+    "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch"
 fi
 ( cd "$W" && patch -p1 -s < "$FIXES/0001-d2d1-implement-svg-documents-with-nanosvg.patch" \
           && patch -p1 -s < "$HERE/patches/0002-d2d1-shared-d3d-device.patch" \
@@ -66,7 +75,8 @@ fi
           && patch -p1 -s < "$HERE/patches/0004-d2d1-wic-cpu-svg-fastpath.patch" \
           && patch -p1 -s < "$HERE/patches/0005-d2d1-dc-binddc-reuse.patch" \
           && patch -p1 -s < "$HERE/patches/0006-d2d1-wic-pool-and-lazy-svg.patch" \
-          && patch -p1 -s < "$HERE/patches/0007-d2d1-lazy-wic-gpu-and-dc-pool.patch" )
+          && patch -p1 -s < "$HERE/patches/0007-d2d1-lazy-wic-gpu-and-dc-pool.patch" \
+          && patch -p1 -s < "$HERE/patches/0008-d2d1-wic-deferred-state-and-pool-clear.patch" )
 cp "$NANOSVG/nanosvg.h" "$NANOSVG/nanosvgrast.h" "$W/dlls/d2d1/"
 
 # 3. Headers from IDL files (some IDL fragments cannot be compiled standalone - harmless)

@@ -25,6 +25,7 @@ METALSHARP_URL="https://github.com/metalsharp/MetalSharp-Wine/releases/download/
 METALSHARP_SHA256="90d4d326346b6c9e8c1d094860b0e2b20d32c6ca48a918bf9761c71550833801"
 GECKO_MSI="wine-gecko-2.47.4-x86_64.msi"
 GECKO_URL="https://dl.winehq.org/wine/wine-gecko/2.47.4/${GECKO_MSI}"
+GECKO_SHA256="e590b7d988a32d6aa4cf1d8aa3aa3d33766fdd4cf4c89c2dcc2095ecb28d066f"
 SIEMENS_URL="https://resources.sw.siemens.com/en-US/download-solid-edge-community-edition"
 
 APP=0; DMG=0; REBUILD=0; CLEAN=0; LAUNCH=0; MODE=""
@@ -87,19 +88,25 @@ fi
 # ---------------------------------------------------------------- User profile (name & organization)
 CFG_USER_NAME=""
 CFG_ORG=""
+CFG_INSTALL_KEYSHOT=""
 if [ -f config.conf ]; then
-  read -r CFG_USER_NAME CFG_ORG < <(python3 -I - config.conf <<'PY'
+  { IFS= read -r CFG_USER_NAME; IFS= read -r CFG_ORG; IFS= read -r CFG_INSTALL_KEYSHOT; } < <(python3 -I - config.conf <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 def get(key):
     m = re.search(rf'^{key}="((?:\\.|[^"\\])*)"', text, re.M)
-    if not m:
-        return ""
-    return re.sub(r'\\(.)', r'\1', m.group(1))
-print(get("SE_USER_NAME").replace("\t", " "), end="\t")
+    if m:
+        return re.sub(r'\\(.)', r'\1', m.group(1))
+    m = re.search(rf'^{key}=([^\s#]+)', text, re.M)
+    return m.group(1) if m else ""
+print(get("SE_USER_NAME").replace("\t", " "))
 print(get("SE_ORGANIZATION").replace("\t", " "))
+print(get("SE_INSTALL_KEYSHOT"))
 PY
 ) || true
+fi
+if [ -z "${SE_INSTALL_KEYSHOT+x}" ] && [ -n "$CFG_INSTALL_KEYSHOT" ]; then
+  SE_INSTALL_KEYSHOT="$CFG_INSTALL_KEYSHOT"
 fi
 if [ "$CLI_NAME_SET" = 1 ]; then
   SE_USER_NAME="$CLI_NAME"
@@ -220,7 +227,10 @@ step "MetalSharp Wine ${METALSHARP_VER} (x86_64, MSync + Mullion + WineMetalGL 4
 if [ ! -x "runtime/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ]; then
   download "$METALSHARP_URL" "downloads/$METALSHARP_ZIP"
   ACTUAL_SHA="$(shasum -a 256 "downloads/$METALSHARP_ZIP" | awk '{print $1}')"
-  [ "$ACTUAL_SHA" = "$METALSHARP_SHA256" ] || fail "Checksum mismatch for $METALSHARP_ZIP (got $ACTUAL_SHA, expected $METALSHARP_SHA256)"
+  if [ "$ACTUAL_SHA" != "$METALSHARP_SHA256" ]; then
+    mv -f "downloads/$METALSHARP_ZIP" "downloads/$METALSHARP_ZIP.bad"
+    fail "Checksum mismatch for $METALSHARP_ZIP (got $ACTUAL_SHA, expected $METALSHARP_SHA256; moved to downloads/$METALSHARP_ZIP.bad - re-run ./setup.sh)"
+  fi
   TMP_DIR="$(mktemp -d "$ROOT/runtime/.ms.XXXX")"
   ditto -x -k "downloads/$METALSHARP_ZIP" "$TMP_DIR"
   MS_SRC="$(find "$TMP_DIR" -maxdepth 2 -name 'MetalSharp-Wine-x86_64.app' -type d | head -1)"
@@ -236,17 +246,32 @@ step "Wine Gecko 2.47.4 (for Enhanced Tooltips)"
 if [ ! -s "runtime/gecko/$GECKO_MSI" ]; then
   download "$GECKO_URL" "runtime/gecko/$GECKO_MSI"
 fi
+GECKO_ACTUAL_SHA="$(shasum -a 256 "runtime/gecko/$GECKO_MSI" | awk '{print $1}')"
+if [ "$GECKO_ACTUAL_SHA" != "$GECKO_SHA256" ]; then
+  mv -f "runtime/gecko/$GECKO_MSI" "runtime/gecko/$GECKO_MSI.bad"
+  fail "Checksum mismatch for $GECKO_MSI (got $GECKO_ACTUAL_SHA, expected $GECKO_SHA256; moved to runtime/gecko/$GECKO_MSI.bad - re-run ./setup.sh)"
+fi
 ok "Wine Gecko ready"
 
 # ---------------------------------------------------------------- 5. Custom DLLs & helper tools (built from source)
 step "Build custom DLLs (d2d1.dll, opengl32.dll) and init-se-printer.exe"
-if [ "$REBUILD" = 1 ] || [ ! -f d2d1-build/out/d2d1.dll ]; then
+needs_build() { # needs_build <target> <source...>
+  local target="$1"; shift
+  [ "$REBUILD" = 1 ] || [ ! -f "$target" ] && return 0
+  local src
+  for src in "$@"; do
+    [ -e "$src" ] && [ "$src" -nt "$target" ] && return 0
+  done
+  return 1
+}
+if needs_build d2d1-build/out/d2d1.dll d2d1-build/build.sh d2d1-build/patches/*.patch; then
   ./d2d1-build/build.sh
 fi
-if [ "$REBUILD" = 1 ] || [ ! -f opengl-wrapper/out/opengl32.dll ] || [ ! -f opengl-wrapper/out/wmgl_opengl32.dll ]; then
+if [ ! -f opengl-wrapper/out/wmgl_opengl32.dll ] || \
+   needs_build opengl-wrapper/out/opengl32.dll opengl-wrapper/build.sh opengl-wrapper/gen-def.py opengl-wrapper/*.c; then
   ./opengl-wrapper/build.sh
 fi
-if [ "$REBUILD" = 1 ] || [ ! -f tools/init-se-printer.exe ]; then
+if needs_build tools/init-se-printer.exe tools/init-se-printer.c; then
   x86_64-w64-mingw32-gcc -O2 -s -Wall -municode -o tools/init-se-printer.exe tools/init-se-printer.c -lwinspool -lgdi32
 fi
 ok "Custom binaries ready"
@@ -255,6 +280,13 @@ ok "Custom binaries ready"
 step "Install Solid Edge"
 source ./env.sh
 if [ -f "$SE_EXE" ]; then
+  if [ "${SE_INSTALL_KEYSHOT:-1}" = "1" ] && \
+     [ ! -f "$WINEPREFIX/drive_c/Program Files/KeyShot Studio/bin/keyshot.exe" ] && \
+     [ -x ./install-keyshot.sh ] && \
+     [ -f "$SE_INSTALLER/ISSetupPrerequisites/Keyshot/keyshot_w64.exe" ]; then
+    step "Retry KeyShot Studio 2025.1 installation"
+    ./install-keyshot.sh || echo "    Warning: KeyShot Studio installation failed (see logs/keyshot-install.log) - continuing without KeyShot." >&2
+  fi
   ok "Already installed ($WINEPREFIX) - refreshing config"
   ./apply-config.sh
 else

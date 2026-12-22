@@ -95,6 +95,26 @@ HOSTS, DOMAINS = host_names()
 SHORT = short_names(old_user) if old_user != new_user else []
 
 
+def replace_user(text, is_reg=False):
+    if old_user == new_user:
+        return text
+    u = re.escape(old_user)
+    text = re.sub(
+        rf'(?i)((?:\\+|/)users(?:\\+|/)){u}(?=$|[/\\"\s;,:<>])',
+        lambda m: m.group(1) + new_user,
+        text,
+    )
+    if len(old_user) >= 5:
+        text = re.sub(rf'(?i)(?<![A-Za-z0-9_]){u}(?![A-Za-z0-9_])', new_user, text)
+    elif is_reg:
+        text = re.sub(
+            rf'(?im)^("(?:user|username|logname|defaultusername|owner|registeredowner|author)"="){u}(")\s*$',
+            lambda m: m.group(1) + new_user + m.group(2),
+            text,
+        )
+    return text
+
+
 def neutralize(text):
     for s in SHORT:
         text = re.sub(re.escape(s) + r"[~A-Z0-9_]*", new_user, text, flags=re.I)
@@ -155,7 +175,7 @@ for name in ("system.reg", "user.reg", "userdef.reg"):
             continue
         out.append(line)
     text = "\n".join(out)
-    text = re.sub(re.escape(old_user), new_user, text, flags=re.I)
+    text = replace_user(text, is_reg=True)
     text = re.sub(
         r'(?i)(C:\\\\users\\\\)(?!Public(?:\\\\|"|$)|Default(?:\\\\|"|$)|All Users(?:\\\\|"|$))[^"\\\\]+',
         lambda m: m.group(1) + new_user,
@@ -207,20 +227,37 @@ for ks_root in (os.path.join(users, "Public", "Documents"), os.path.join(profile
         ks_xml = os.path.join(ks_root, ks_sub, "KSSettings.xml")
         if os.path.isfile(ks_xml):
             xml_text = open(ks_xml, encoding="utf-8", errors="surrogateescape").read()
-            xml_text = re.sub(re.escape(old_user), new_user, xml_text, flags=re.I)
+            xml_text = replace_user(xml_text, is_reg=False)
             xml_text = neutralize(xml_text)
             open(ks_xml, "w", encoding="utf-8", errors="surrogateescape").write(xml_text)
 
-terms = ([old_user] if old_user != new_user else []) + HOSTS + DOMAINS + SHORT + full_name() + extra_identity_terms
-if not terms:
+short_user_scan = old_user != new_user and len(old_user) < 5
+terms = ([old_user] if old_user != new_user and len(old_user) >= 5 else []) + HOSTS + DOMAINS + SHORT + full_name() + extra_identity_terms
+if not terms and not short_user_scan:
     sys.exit("No search terms determined for the residual scan.")
 terms = [t for t in dict.fromkeys(terms) if not any(a != t and a.lower() in t.lower() for a in terms)]
 PATTERNS = []
 for t in terms:
     PATTERNS.append((t.encode("utf-8").lower(), t))
     PATTERNS.append((t.encode("utf-16-le")[:-1].lower(), t + " (UTF-16)"))
-TEXT_RE = re.compile("|".join(re.escape(t) for t in terms), re.I)
-OVERLAP = max(len(m) for m, _ in PATTERNS)
+TEXT_RE = re.compile("|".join(re.escape(t) for t in terms), re.I) if terms else None
+SHORT_USER_NAME_RE = None
+SHORT_USER_UTF8_RE = None
+SHORT_USER_UTF16_RE = None
+SHORT_USER_UTF8_NEEDLE = None
+SHORT_USER_UTF16_NEEDLE = None
+OVERLAP = max((len(m) for m, _ in PATTERNS), default=0)
+if short_user_scan:
+    u_utf8 = old_user.encode("utf-8").lower()
+    u_utf16 = old_user.lower().encode("utf-16-le")
+    SHORT_USER_NAME_RE = re.compile(rf'(?i)(?:^|[/\\])users[/\\]{re.escape(old_user)}(?:$|[/\\])')
+    SHORT_USER_UTF8_NEEDLE = b"users"
+    SHORT_USER_UTF16_NEEDLE = b"u\x00s\x00e\x00r\x00s\x00"
+    SHORT_USER_UTF8_RE = re.compile(br'(?:\\+|/)users(?:\\+|/)' + re.escape(u_utf8) + br'(?![a-z0-9_])')
+    SHORT_USER_UTF16_RE = re.compile(
+        br'(?:(?:\\\x00)+|/\x00)u\x00s\x00e\x00r\x00s\x00(?:(?:\\\x00)+|/\x00)' + re.escape(u_utf16) + br'(?![a-z0-9_]\x00)'
+    )
+    OVERLAP = max(OVERLAP, 32 + len(u_utf16))
 
 
 def file_hits(path):
@@ -230,21 +267,38 @@ def file_hits(path):
         while block := f.read(1 << 24):
             data = (tail + block).lower()
             found.update(name for pat, name in PATTERNS if pat in data)
-            tail = data[-OVERLAP:]
+            if short_user_scan:
+                if SHORT_USER_UTF8_NEEDLE in data and SHORT_USER_UTF8_RE.search(data):
+                    found.add(f"users/{old_user}")
+                if SHORT_USER_UTF16_NEEDLE in data and SHORT_USER_UTF16_RE.search(data):
+                    found.add(f"users/{old_user} (UTF-16)")
+            tail = data[-OVERLAP:] if OVERLAP else b""
     return found
 
 
-print("Searching for:", ", ".join(repr(t) for t in terms), flush=True)
+search_desc = [repr(t) for t in terms] + ([repr(f"users/{old_user}")] if short_user_scan else [])
+print("Searching for:", ", ".join(search_desc), flush=True)
 residuals = []
 for root_dir, dirs, files in os.walk(prefix):
     for n in dirs + files:
         p = os.path.join(root_dir, n)
         rel = os.path.relpath(p, prefix)
-        if m := TEXT_RE.search(rel):
-            residuals.append((rel, "name", {m.group()}))
+        name_hits = set()
+        if TEXT_RE and (m := TEXT_RE.search(rel)):
+            name_hits.add(m.group())
+        if SHORT_USER_NAME_RE and SHORT_USER_NAME_RE.search(rel):
+            name_hits.add(f"users/{old_user}")
+        if name_hits:
+            residuals.append((rel, "name", name_hits))
         if os.path.islink(p):
-            if m := TEXT_RE.search(os.readlink(p)):
-                residuals.append((rel, "symlink target", {m.group()}))
+            target = os.readlink(p)
+            link_hits = set()
+            if TEXT_RE and (m := TEXT_RE.search(target)):
+                link_hits.add(m.group())
+            if SHORT_USER_NAME_RE and SHORT_USER_NAME_RE.search(target):
+                link_hits.add(f"users/{old_user}")
+            if link_hits:
+                residuals.append((rel, "symlink target", link_hits))
             continue
         if n in files and os.path.isfile(p):
             if (rel.startswith("drive_c/Program Files/Siemens/") or

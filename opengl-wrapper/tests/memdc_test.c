@@ -84,6 +84,99 @@ int main(void)
         DeleteObject(dst_bmp);
     }
 
+    /* Finding 1: GDI 1 px vertical lines at all x mod 4 columns must survive lazy memdc strip hashing.
+     * Put each column in its own 16-row strip so changing x mod 4 = 0/1 cannot mask a missed hash at 2/3. */
+    {
+        int col, y;
+        for (col = 0; col < 4; col++)
+        {
+            int x = 16 + col;
+            int y0 = col * 16;
+            unsigned char *p;
+            wglMakeCurrent(NULL, NULL);
+            for (y = y0 + 2; y < y0 + 14; y++)
+            {
+                unsigned char *q = bits + (y * 64 + x) * 4;
+                q[0] = q[1] = q[2] = q[3] = 255;
+            }
+            CHECK(wglMakeCurrent(hdc, rc), "wglMakeCurrent after GDI 1px line at x=%d (mod 4=%d)", x, col);
+            glColor3f(0.0f, 1.0f, 1.0f);
+            glBegin(GL_QUADS);
+            glVertex2f(0, 0); glVertex2f(4, 0); glVertex2f(4, 4); glVertex2f(0, 4);
+            glEnd();
+            glFlush();
+            p = bits + ((y0 + 8) * 64 + x) * 4;
+            CHECK(p[0] > 200 && p[1] > 200 && p[2] > 200,
+                  "1px line at x=%d (mod 4=%d) survives GL pass (B=%d G=%d R=%d)", x, col, p[0], p[1], p[2]);
+        }
+        /* Clear those 4 white line pixels back to the red/green background so buffer-region tests see clean state. */
+        glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glColor3f(0.0f, 1.0f, 0.0f);
+        glBegin(GL_QUADS);
+        glVertex2f(32, 32); glVertex2f(64, 32); glVertex2f(64, 64); glVertex2f(32, 64);
+        glEnd();
+        glFlush();
+    }
+
+    /* Finding 1: odd-width (65x64) DIB last column must survive lazy memdc strip hashing. */
+    {
+        BITMAPINFO obmi = { { sizeof(BITMAPINFOHEADER), 65, 64, 1, 32, BI_RGB } };
+        PIXELFORMATDESCRIPTOR opfd = { sizeof(opfd), 1 };
+        unsigned char *obits = NULL;
+        HDC ohdc = CreateCompatibleDC(NULL);
+        HBITMAP obmp = CreateDIBSection(ohdc, &obmi, DIB_RGB_COLORS, (void **)&obits, NULL, 0);
+        HGLRC orc = NULL;
+        int ofmt;
+        wglMakeCurrent(NULL, NULL);
+        if (ohdc && obmp && obits)
+        {
+            SelectObject(ohdc, obmp);
+            opfd.dwFlags = PFD_DRAW_TO_BITMAP | PFD_SUPPORT_OPENGL | PFD_GENERIC_FORMAT;
+            opfd.iPixelType = PFD_TYPE_RGBA;
+            opfd.cColorBits = 32;
+            opfd.cDepthBits = 24;
+            opfd.cStencilBits = 8;
+            ofmt = ChoosePixelFormat(ohdc, &opfd);
+            if (ofmt > 0 && SetPixelFormat(ohdc, ofmt, &opfd) && (orc = wglCreateContext(ohdc)) && wglMakeCurrent(ohdc, orc))
+            {
+                unsigned char *lastp = obits + (32 * 65 + 64) * 4;
+                glViewport(0, 0, 65, 64);
+                glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glMatrixMode(GL_PROJECTION);
+                glLoadIdentity();
+                glOrtho(0, 65, 0, 64, -1, 1);
+                glFlush();
+                wglMakeCurrent(NULL, NULL);
+                lastp[0] = lastp[1] = lastp[2] = lastp[3] = 255;
+                wglMakeCurrent(ohdc, orc);
+                glColor3f(1.0f, 0.0f, 0.0f);
+                glBegin(GL_QUADS);
+                glVertex2f(0, 0); glVertex2f(4, 0); glVertex2f(4, 4); glVertex2f(0, 4);
+                glEnd();
+                glFlush();
+                CHECK(lastp[0] > 200 && lastp[1] > 200 && lastp[2] > 200,
+                      "odd-width 65x64 last column (64,32) survives GL pass (B=%d G=%d R=%d)", lastp[0], lastp[1], lastp[2]);
+                wglMakeCurrent(NULL, NULL);
+            }
+            else
+                CHECK(0, "odd-width 65x64 context setup");
+        }
+        else
+            CHECK(0, "odd-width 65x64 DIB setup");
+        if (orc) wglDeleteContext(orc);
+        if (obmp) DeleteObject(obmp);
+        if (ohdc) DeleteDC(ohdc);
+        CHECK(wglMakeCurrent(hdc, rc), "wglMakeCurrent restored to main 64x64 DIB");
+        glViewport(0, 0, 64, 64);
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        glOrtho(0, 64, 0, 64, -1, 1);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+    }
+
     /* ---- Buffer Regions (GL_KTX_buffer_region and WGL_ARB_buffer_region) ---- */
     {
         typedef GLuint (APIENTRY *NEW)(GLenum);
@@ -119,6 +212,19 @@ int main(void)
             glFlush();
             CHECK(u[2] > 200 && u[0] < 50, "KTX: bottom-left red again (B=%d G=%d R=%d)", u[0], u[1], u[2]);
             CHECK(o[0] > 200 && o[1] < 50, "KTX: top-right still blue, not restored (B=%d G=%d R=%d)", o[0], o[1], o[2]);
+            /* Finding 3: buffer region restore followed by a scissored GL draw must not lose the restored region. */
+            glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            pDraw(id, 0, 0, 32, 32, 0, 0);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(48, 48, 16, 16);
+            glColor3f(1.0f, 1.0f, 0.0f);
+            glBegin(GL_QUADS);
+            glVertex2f(48, 48); glVertex2f(64, 48); glVertex2f(64, 64); glVertex2f(48, 64);
+            glEnd();
+            glDisable(GL_SCISSOR_TEST);
+            glFlush();
+            CHECK(u[2] > 200 && u[0] < 50, "KTX+scissor: bottom-left red preserved (B=%d G=%d R=%d)", u[0], u[1], u[2]);
             pDraw(id, 32, 32, 32, 32, 32, 32);          /* restore top-right */
             glFlush();
             CHECK(o[1] > 200 && o[2] < 50, "KTX: top-right green again (B=%d G=%d R=%d)", o[0], o[1], o[2]);

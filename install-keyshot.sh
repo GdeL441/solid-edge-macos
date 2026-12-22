@@ -36,6 +36,10 @@ if [ ! -f "$KS_EXE" ] || [ "$FORCE" = 1 ]; then
   fi
 
   step "Stop running Wine processes before installing KeyShot"
+  if pgrep -qf 'Program[/\\]Edge\.exe'; then
+    echo "Solid Edge is running - save your work and close it first." >&2
+    exit 1
+  fi
   "$WINESERVER" -k 2>/dev/null || true
   "$WINESERVER" -w 2>/dev/null || true
 

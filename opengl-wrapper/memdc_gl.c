@@ -258,6 +258,7 @@ static BOOL opaque_layered_fast = TRUE;
 static BOOL instant_popup = TRUE;
 static BOOL readpix_cache = TRUE;
 static BOOL mshtml_adj_fix = TRUE;
+static BOOL maxframe_fix = TRUE;
 static BOOL debug_layered;
 static BOOL lazy_memdc = TRUE;
 static BOOL fast_bgr = TRUE;
@@ -321,9 +322,25 @@ static void rpix_invalidate_tex(GLuint tex);
 static void rpix_invalidate_fbo(GLuint fbo);
 static void rpix_invalidate_default_fb(void);
 
-static void detect_wmgl(void)
+static void check_wmgl_vp(void)
 {
     if (!is_wmgl && GetModuleHandleW(L"winemetalgl.dll")) is_wmgl = TRUE;
+    if (is_wmgl && vp_scale_half)
+    {
+        static BOOL warned_vp;
+        vp_scale_half = FALSE;
+        if (!warned_vp)
+        {
+            warned_vp = TRUE;
+            fprintf(stderr, "memdc_gl: MEMDC_GL_RETINA_VIEWPORT=0 is unsupported on WineMetalGL; using full viewport\n");
+            fflush(stderr);
+        }
+    }
+}
+
+static void detect_wmgl(void)
+{
+    check_wmgl_vp();
     if (is_wmgl && !r_SwapIntervalEXT && r_GetProcAddress)
         r_SwapIntervalEXT = (void *)r_GetProcAddress("wglSwapIntervalEXT");
 }
@@ -2244,15 +2261,19 @@ static void rpix_invalidate_default_fb(void)
 
 static GLenum current_draw_buffer;
 
+static BOOL front_dirty;
 static void rpix_mark_draw_dirty(void)
 {
-    struct gl_scale_state *st;
-    if (!readpix_cache || tls_glstate == TLS_OUT_OF_INDEXES) return;
-    st = TlsGetValue(tls_glstate);
-    if (!st) return;
-    if (st->draw_fbo)
-        rpix_invalidate_fbo(st->draw_fbo);
-    else if (current_draw_buffer != 0x0404 /* GL_FRONT */)
+    struct gl_scale_state *st = (tls_glstate != TLS_OUT_OF_INDEXES) ? TlsGetValue(tls_glstate) : NULL;
+    if (st && st->draw_fbo)
+    {
+        if (readpix_cache) rpix_invalidate_fbo(st->draw_fbo);
+        return;
+    }
+    /* Every draw into GL_FRONT needs a present at the next glFlush/glFinish, not only glBegin. */
+    if (is_wmgl && (current_draw_buffer == 0x0404 || current_draw_buffer == 0x0408)) front_dirty = TRUE;
+    if (!readpix_cache || !st) return;
+    if (current_draw_buffer != 0x0404 /* GL_FRONT */)
     {
         st->default_fb_gen = rpix_next_gen();
         st->back_lineage_gen = 0;
@@ -2693,8 +2714,7 @@ static void install_flush_wb_fix(void)
           fn[12] == 0x03 && fn[13] == 0xFE && fn[14] == 0x7F && fn[15] == 0x01 &&
           fn[18] == 0x0F && fn[19] == 0x05 && fn[20] == 0xC3 && fn[31] == 0xC3))
     {
-        if (debug)
-            fprintf(stderr, "memdc_gl: NtFlushProcessWriteBuffers signature mismatch (%p), skipping fix\n", fn);
+        fprintf(stderr, "memdc_gl: NtFlushProcessWriteBuffers signature mismatch (%p), skipping fix\n", fn);
         return;
     }
     tramp = (unsigned char *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -2898,8 +2918,7 @@ static void install_xtp_atlas_fix(void)
 
     if (!alloc_fn || !remove_all_fn || !xtp_create_dib || !xtp_set_bitmap)
     {
-        if (debug)
-            fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap exports missing, skipping atlas fix\n");
+        fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap exports missing, skipping atlas fix\n");
         return;
     }
 
@@ -2911,16 +2930,14 @@ static void install_xtp_atlas_fix(void)
         !(remove_all_fn[0x39] == 0xBA && remove_all_fn[0x3A] == 0x20 && remove_all_fn[0x3B] == 0x00 &&
           remove_all_fn[0x3C] == 0x00 && remove_all_fn[0x3D] == 0x00 && remove_all_fn[0x42] == 0xE8))
     {
-        if (debug)
-            fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap signature mismatch, skipping atlas fix\n");
+        fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap signature mismatch, skipping atlas fix\n");
         return;
     }
 
     if (xtp_decode_rel32(alloc_fn + 0xA2) != (unsigned char *)xtp_create_dib ||
         xtp_decode_rel32(alloc_fn + 0x20D) != (unsigned char *)xtp_set_bitmap)
     {
-        if (debug)
-            fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap helper cross-check failed, skipping atlas fix\n");
+        fprintf(stderr, "memdc_gl: ToolkitPro AllocBitmap helper cross-check failed, skipping atlas fix\n");
         return;
     }
 
@@ -3061,14 +3078,15 @@ static uint64_t hash_memdc_strip(const BYTE *base, int stride, int y0, int rows,
         const BYTE *p = base + (size_t)(y0 + r) * (size_t)stride;
         const uint64_t *p64 = (const uint64_t *)p;
         int i;
-        for (i = 0; i < n64; i += 2)
+        /* Hash every pixel: skipping words hides thin GDI lines, which copy_back then erases. */
+        for (i = 0; i < n64; i++)
         {
             h ^= p64[i];
             h *= 1099511628211ULL;
         }
-        if (n64 > 1)
+        if (row_bytes & 4)   /* odd width: last 32-bit pixel */
         {
-            h ^= p64[n64 - 1];
+            h ^= *(const uint32_t *)(p64 + n64);
             h *= 1099511628211ULL;
         }
     }
@@ -4829,7 +4847,7 @@ static BOOL setup_jview_hook(void)
             DWORD alt2;
             if (memcmp(ziel - 4, "\x83\x78\x10\x00", 4) || memcmp(ziel, erwartet[k], 6))
             {
-                if (debug) fprintf(stderr, "memdc_gl: fix: view.dvx+%#x does not match, left unchanged\n", stellen[k]);
+                fprintf(stderr, "memdc_gl: fix: view.dvx+%#x does not match, left unchanged\n", stellen[k]);
                 continue;
             }
             if (!VirtualProtect(ziel, 6, PAGE_EXECUTE_READWRITE, &alt2)) continue;
@@ -4842,7 +4860,7 @@ static BOOL setup_jview_hook(void)
     slot = (void **)((char *)view + 0x5ee18 + 0x80);
     if ((char *)*slot != (char *)view + 0x19740)
     {
-        if (debug) fprintf(stderr, "memdc_gl: JView vtable does not match (%p), no hook installed\n", *slot);
+        fprintf(stderr, "memdc_gl: JView vtable does not match (%p), no hook installed\n", *slot);
         return TRUE;
     }
     jview_orig_80 = *slot;
@@ -4911,7 +4929,7 @@ static BOOL setup_olemenu_fix(void)
             return TRUE;
         }
     }
-    if (debug) fprintf(stderr, "memdc_gl: jengine.dll does not import OleSetMenuDescriptor, no hook installed\n");
+    fprintf(stderr, "memdc_gl: jengine.dll does not import OleSetMenuDescriptor, no hook installed\n");
     return TRUE;
 }
 
@@ -5539,10 +5557,116 @@ static void patch_mshtml_adjacent_text(void)
     IHTMLDocument2_Release(doc);
 }
 
+static HWND maxframe_hwnd;
+static WNDPROC maxframe_orig_proc;
+static BOOL maxframe_in_sync;
+
+static void maxframe_snap_to_work_area(HWND hwnd)
+{
+    MONITORINFO mi;
+    RECT wr, cr, rb;
+    POINT c0 = { 0, 0 };
+    int work_w, work_h;
+
+    if (maxframe_in_sync || !hwnd || !IsWindow(hwnd) || !IsZoomed(hwnd)) return;
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    if (GetWindowRgnBox(hwnd, &rb) != ERROR)
+        SetWindowRgn(hwnd, NULL, TRUE);
+    if (!GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return;
+    ClientToScreen(hwnd, &c0);
+    work_w = mi.rcWork.right - mi.rcWork.left;
+    work_h = mi.rcWork.bottom - mi.rcWork.top;
+    if (wr.left != mi.rcWork.left || wr.top != mi.rcWork.top ||
+        wr.right != mi.rcWork.right || wr.bottom != mi.rcWork.bottom ||
+        c0.x != mi.rcWork.left || c0.y != mi.rcWork.top ||
+        cr.right != work_w || cr.bottom != work_h)
+    {
+        maxframe_in_sync = TRUE;
+        SetWindowPos(hwnd, NULL, mi.rcWork.left, mi.rcWork.top, work_w, work_h,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        maxframe_in_sync = FALSE;
+    }
+}
+
+static LRESULT CALLBACK maxframe_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    WNDPROC orig = maxframe_orig_proc ? maxframe_orig_proc : DefWindowProcW;
+
+    if (msg == WM_NCDESTROY)
+    {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+        maxframe_hwnd = NULL;
+        maxframe_orig_proc = NULL;
+        return CallWindowProcW(orig, hwnd, msg, wp, lp);
+    }
+    if (msg == WM_GETMINMAXINFO && lp)
+    {
+        LRESULT ret = CallWindowProcW(orig, hwnd, msg, wp, lp);
+        MONITORINFO mi;
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi))
+        {
+            MINMAXINFO *mmi = (MINMAXINFO *)lp;
+            mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+            mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+            mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+            mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+        }
+        return ret;
+    }
+    if (msg == WM_NCCALCSIZE && wp && lp && IsZoomed(hwnd))
+    {
+        NCCALCSIZE_PARAMS *ncp = (NCCALCSIZE_PARAMS *)lp;
+        RECT orig_rc = ncp->rgrc[0];
+        LRESULT ret = CallWindowProcW(orig, hwnd, msg, wp, lp);
+        ncp->rgrc[0] = orig_rc;
+        return ret;
+    }
+    if (msg == WM_SIZE || msg == WM_WINDOWPOSCHANGED)
+    {
+        LRESULT ret = CallWindowProcW(orig, hwnd, msg, wp, lp);
+        if (IsZoomed(hwnd))
+        {
+            RECT rb;
+            if (GetWindowRgnBox(hwnd, &rb) != ERROR)
+                SetWindowRgn(hwnd, NULL, TRUE);
+            if (!maxframe_in_sync && msg == WM_SIZE && wp == SIZE_MAXIMIZED)
+                maxframe_snap_to_work_area(hwnd);
+        }
+        return ret;
+    }
+    return CallWindowProcW(orig, hwnd, msg, wp, lp);
+}
+
+static void ensure_maxframe_hook(HWND hint)
+{
+    HWND root;
+    wchar_t cls[32] = { 0 };
+    WNDPROC prev;
+
+    if (!maxframe_fix || maxframe_hwnd || process_exiting()) return;
+    root = find_main_root_hwnd(hint);
+    if (!root || !IsWindow(root)) return;
+    if (GetWindowThreadProcessId(root, NULL) != GetCurrentThreadId()) return;
+    if (!GetClassNameW(root, cls, 31) || wcscmp(cls, L"EngineFrame") != 0) return;
+    prev = (WNDPROC)SetWindowLongPtrW(root, GWLP_WNDPROC, (LONG_PTR)maxframe_wndproc);
+    if (prev)
+    {
+        maxframe_orig_proc = prev;
+        maxframe_hwnd = root;
+        TRACE("maxframe hooked EngineFrame %p\n", root);
+        if (IsZoomed(root))
+            maxframe_snap_to_work_area(root);
+    }
+}
+
 static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
 {
     if (!wmgl_win_hook && wmgl_backstage && !process_exiting())
         ensure_wmgl_win_hook(lpMsg ? lpMsg->hwnd : NULL);
+    if (!maxframe_hwnd && maxframe_fix && !process_exiting())
+        ensure_maxframe_hook(lpMsg ? lpMsg->hwnd : NULL);
     if (!mshtml_adj_patched && mshtml_adj_fix && GetModuleHandleW(L"mshtml.dll") && !process_exiting())
         patch_mshtml_adjacent_text();
     return (r_DispatchMessageW ? r_DispatchMessageW : DispatchMessageW)(lpMsg);
@@ -5944,6 +6068,13 @@ BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
     else
     {
         ok = r_MakeCurrent(hdc, rc);
+        if (ok && rc)
+        {
+            /* The draw buffer is per-context state. */
+            GLint db = 0x0405;
+            r_glGetIntegerv(GL_DRAW_BUFFER, &db);
+            current_draw_buffer = (GLenum)db;
+        }
         if (!ok && rc) TRACE("wglMakeCurrent(%p, %p) failed\n", hdc, rc);
     }
 
@@ -6809,6 +6940,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *ip = getenv("MEMDC_GL_INSTANT_POPUP");
         const char *rpc = getenv("MEMDC_GL_READPIX_CACHE");
         const char *maf = getenv("MEMDC_GL_MSHTML_ADJ_FIX");
+        const char *mff = getenv("MEMDC_GL_MAXFRAME_FIX");
         const char *dl = getenv("MEMDC_GL_DEBUG_LAYERED");
         const char *lm = getenv("MEMDC_GL_LAZY_MEMDC");
         const char *fbgr = getenv("MEMDC_GL_FAST_BGR");
@@ -6833,6 +6965,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         instant_popup = !(ip && *ip == '0');
         readpix_cache = !(rpc && *rpc == '0');
         mshtml_adj_fix = !(maf && *maf == '0');
+        maxframe_fix = !(mff && *mff == '0');
         debug_layered = dl && *dl && *dl != '0';
         lazy_memdc = !(lm && *lm == '0');
         fast_bgr = !(fbgr && *fbgr == '0');
@@ -6848,6 +6981,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             fprintf(stderr, "memdc_gl: wmgl_opengl32.dll missing or incomplete\n");
             return FALSE;
         }
+        check_wmgl_vp();
         setup_backend_hooks();
         setup_trnsup_hook();
         prepare_process_exit();

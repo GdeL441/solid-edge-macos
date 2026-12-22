@@ -58,6 +58,7 @@ Useful `./setup.sh` flags:
 - **Free Siemens account** to download Solid Edge 2026 Community Edition (~5 GB)
 - **Disk space:** ~45 GB free during setup (~22 GB afterward with KeyShot Studio 2025.1; ~17 GB prefix + ~4.7 GB runtime)
 - **Time:** ~30–40 minutes on first install (mostly .NET Framework 4.8)
+- **Rosetta 2 note:** This stack runs `x86_64` Windows binaries through Rosetta 2. Apple has announced [macOS 27 as the final release to support Rosetta 2](https://developer.apple.com/news/?id=w5ngl9k2) for general apps — do not upgrade a working Mac to macOS 28 before compatibility has been tested.
 
 ## Status & Fixes
 
@@ -88,8 +89,8 @@ All of the following optimizations are enabled automatically by default:
 - **Mullion (`DXMT`) + persistent shader cache:** `MTL_SHADER_CACHE_PATH`, `DXMT_METAL_CACHE_PATH`, and `MULLION_SHADER_CACHE_PATH` point to `drive_c/windows/temp/metal-cache`.
 - **WineMetalGL 4.9.1:** Direct OpenGL → Apple Metal rendering with `WINEMETALGL_EMULATE_MODES=0` and `WINEMETALGL_EXTENSIONS_LENGTH=0`.
 - **`opengl-wrapper` fast paths:** Window-DC `glFinish()` → `glFlush()` (`SE_FAST_FINISH=1`), `lazy_memdc`, `readpix_cache`, `fast_bgr`, `wmgl_coalesce`, `colorkey_fix`, shadow suppression, and zero-overhead active cover reconciliation.
-- **Custom `d2d1.dll` (patches 0001–0007):** nanosvg support, shared per-thread D3D10 device, 256-entry zero-copy SVG raster LRU cache, CPU WIC SVG fast-path, 128-entry WIC GPU pool, lazy staging readback, and 16-entry `BindDC` pool.
-- **Crisp 2× Retina UI & fonts:** Native macOS `RetinaMode`, Microsoft **Selawik** (metric-compatible with `Segoe UI`), ClearType smoothing, and `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
+- **Custom `d2d1.dll` (patches 0001–0008):** nanosvg support, shared per-thread D3D10 device, 256-entry zero-copy SVG raster LRU cache, CPU WIC SVG fast-path, 128-entry WIC GPU pool, lazy staging readback, 16-entry `BindDC` pool, deferred WIC state flush, and pooled target clear.
+- **Crisp 2× Retina UI & fonts:** Native macOS `RetinaMode`, `UseNotchArea=y` plus maximized `EngineFrame` border alignment (`MEMDC_GL_MAXFRAME_FIX=1`, so maximized windows fill the exact macOS work area directly below the menu bar on notched MacBooks), Microsoft **Selawik** (plus DirectWrite/WebView2 `Segoe UI` and `Calibri` TTF aliases generated from Selawik), ClearType smoothing, and `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
 - **Snappy Win32 UI:** `MenuShowDelay=0`, `DragFullWindows=0`, disabled menu/combo animations, `SEFadingContextToolbar=0`, `ENABLE_QUICKBAR_TRANSLUCENCY=0`, threaded MRU thumbnails, instant radial menu flash, and `EnableLocatePerformanceFix=1`.
 - **Startup optimizations:** Scoped native Microsoft `concrt140.dll` for `Edge.exe`, serialized `ntdll!NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grown Codejock ribbon icon atlas (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, disabled Product Excellence telemetry, and persistent warm `wineserver` (`SE_WINESERVER_PERSIST=300`).
 - **KeyShot Studio 2025.1:** Direct WineMetalGL 4.9.1 (no CAD wrapper), Qt `fontengine=directwrite`, HiDPI scaling (`SE_KEYSHOT_SCALE=2.5`), disabled CUDA/OptiX probe delays, and disabled auto-update checks.
@@ -100,10 +101,10 @@ Edit `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdg
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SE_PERF_PROFILE` | `quality` | `quality` = full 2× Retina UI + 2× Retina 3D viewport (`192` DPI); `balanced` = 1× viewport, 2× UI; `fast` = 1× viewport, `144` DPI, faster Solid Edge View options |
+| `SE_PERF_PROFILE` | `quality` | `quality` = full 2× Retina UI (`192` DPI) + 2× Retina 3D viewport; `balanced` = compatibility alias for `quality`; `fast` = `144` DPI + faster Solid Edge View options (keeps 2× Retina viewport) |
 | `SE_RETINA_UI` | `1` | Native macOS `RetinaMode`, Selawik fonts, and HiDPI scaling |
-| `SE_DPI` | `192` | UI DPI when `SE_RETINA_UI=1` (`192` = 200%, `144` = 150%) |
-| `SE_RETINA_VIEWPORT` | `1` | Render the 3D CAD viewport and ViewCube at full 2× Retina resolution |
+| `SE_DPI` | `192` | UI DPI when `SE_RETINA_UI=1` (`192` = 200%, or `144` = 150% under `SE_PERF_PROFILE=fast`) |
+| `SE_RETINA_VIEWPORT` | `1` | Render the 3D CAD viewport and ViewCube at full 2× Retina resolution (`0` is ignored on WineMetalGL) |
 | `SE_FAST_FINISH` | `1` | Convert window-DC `glFinish()` stalls to `glFlush()` |
 | `SE_STANDARD` | `"ISO Metric"` | Default drafting/drawing template standard (`ISO Metric`, `DIN Metric`, `ANSI Inch`, etc.) |
 | `SE_INSTALL_KEYSHOT` | `1` | Install bundled KeyShot Studio 2025.1 during setup |
@@ -111,6 +112,7 @@ Edit `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdg
 | `SE_USER_NAME` | `""` | Full name stored in Solid Edge document properties (`Owner`, `RegisteredOwner`, `Options-UserInfo`); prompted during setup if blank |
 | `SE_ORGANIZATION` | `""` | Organization/university stored in Solid Edge metadata (`Company`, `RegisteredOrganization`); optional, prompted during setup if blank |
 | `SE_WINESERVER_PERSIST` | `300` | Seconds to keep `wineserver` warm after closing Solid Edge for faster relaunches (`0` = disabled) |
+| `SE_DEBUG` | `0` | Set to `1` to enable `MEMDC_GL_DEBUG=1` and Wine error logging (`WINEDEBUG=-all,err+all`) in `start.log` |
 
 Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed). Re-running `./apply-config.sh` is an instant no-op when already up to date.
 
@@ -125,7 +127,7 @@ Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed
 | `install-fonts.sh`, `install-webview2.sh`, `install-keyshot.sh`, `set-standard.sh` | Modular installers for Selawik fonts, WebView2 Runtime, KeyShot Studio 2025.1, and default templates |
 | `build-dmg.sh`, `app/` | App bundle builder, native Cocoa open-document delegate (`SolidEdge2026.m`), `launcher.sh`, `wait-window.js`, `uninstall.sh`, `create-icon.sh`, `anonymize-prefix.py` |
 | `opengl-wrapper/` | `opengl32.dll` wrapper in front of `wmgl_opengl32.dll` (WineMetalGL 4.9.1) + `bufregion.c`, `font_outlines.c`, tests |
-| `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0007 |
+| `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0008 |
 | `bench/run.sh` | Automated 3D orbit & command responsiveness benchmark (logs to `docs/performance-log.md`) |
 | `mcp/` | MCP server (`solidedge_mcp.py`), persistent C# COM bridge (`bridge/sebridge.cs`), and capture/input helper (`capture/`) |
 | `tools/` | `init-se-printer.c` (1200 DPI PDF printer setup), `setrace.c`, `stackscan.c`, `seauto.cs`, `tlbdump.cs` |

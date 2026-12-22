@@ -9,6 +9,7 @@ if [ -z "${WINEPREFIX:-}" ] || [ -z "${WINE:-}" ]; then
 fi
 
 SELAWIK_URL="https://github.com/microsoft/Selawik/releases/download/1.01/Selawik_Release.zip"
+SELAWIK_SHA256="3f62c51e05e3b5a1e6241cf92a371f0be2ea1183aa87b30718bbd40832a8d423"
 ZIP="$SE_ROOT/downloads/Selawik_Release.zip"
 TTF_CACHE="$SE_ROOT/downloads/selawik-ttf"
 FONTS_DIR="$WINEPREFIX/drive_c/windows/Fonts"
@@ -19,6 +20,12 @@ if ! ls "$TTF_CACHE"/*.ttf >/dev/null 2>&1; then
   if [ ! -s "$ZIP" ]; then
     echo "Downloading Microsoft Selawik 1.01 ..."
     curl -fL --retry 3 --progress-bar -o "$ZIP.part" "$SELAWIK_URL" && mv "$ZIP.part" "$ZIP"
+  fi
+  ACTUAL_SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
+  if [ "$ACTUAL_SHA" != "$SELAWIK_SHA256" ]; then
+    mv -f "$ZIP" "$ZIP.bad"
+    echo "Checksum mismatch for $ZIP (got $ACTUAL_SHA, expected $SELAWIK_SHA256; moved to $ZIP.bad - re-run to re-download)" >&2
+    exit 1
   fi
   rm -rf "$TTF_CACHE.tmp" && mkdir -p "$TTF_CACHE.tmp"
   unzip -q -o -j "$ZIP" '*.ttf' -d "$TTF_CACHE.tmp"

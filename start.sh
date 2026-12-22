@@ -3,6 +3,14 @@
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "Error: Solid Edge failed to start (exit $rc) - see output above and $SE_LOGS/start.log" >&2
+  fi
+}
+trap on_exit EXIT
+
 [ -f "$SE_EXE" ] || { echo "Solid Edge is not installed yet - run ./setup.sh or ./install.sh first." >&2; exit 1; }
 
 sanitize_win_user() {
@@ -61,5 +69,10 @@ if [ "${SE_WINESERVER_PERSIST:-0}" -gt 0 ] 2>/dev/null; then
 fi
 
 cd "$(dirname "$SE_EXE")"
+if [ -f "$SE_LOGS/start.log" ]; then
+  _LOG_SZ="$(stat -f %z "$SE_LOGS/start.log" 2>/dev/null || echo 0)"
+  [ "$_LOG_SZ" -gt 5242880 ] && mv -f "$SE_LOGS/start.log" "$SE_LOGS/start.log.1" || true
+  unset _LOG_SZ
+fi
 echo "msync: ${SE_MSYNC_STATUS:-active} ($WINE_BIN)" >>"$SE_LOGS/start.log"
 exec "$WINE" "$SE_EXE" "$@" >>"$SE_LOGS/start.log" 2>&1

@@ -31,10 +31,31 @@ ME="${USER:-$(id -un)}"
 UNINSTALL_APP="Uninstall Solid Edge.app"
 LEGACY_UNINSTALL_APP="Solid Edge deinstallieren.app"
 
+ALERTED=0
 show_alert() {
+  ALERTED=1
   osascript -e 'on run argv' -e 'display alert "Solid Edge 2026" message (item 1 of argv)' -e 'end run' "$1" \
     </dev/null >/dev/null 2>&1 || true
 }
+rotate_log() {
+  local f="$1" sz
+  [ -f "$f" ] || return 0
+  sz="$(stat -f %z "$f" 2>/dev/null || echo 0)"
+  [ "$sz" -gt 5242880 ] && mv -f "$f" "$f.1" || true
+}
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ] && [ "${ALERTED:-0}" = 0 ]; then
+    [ -n "${WAIT_PID:-}" ] && kill "$WAIT_PID" 2>/dev/null || true
+    echo "ERROR: launcher exited unexpectedly (exit $rc)" >&2
+    if [ -z "${SE_SETUP_ONLY:-}" ]; then
+      show_alert "Solid Edge failed to start (exit $rc).${LOG:+
+
+See log: $LOG}"
+    fi
+  fi
+}
+trap on_exit EXIT
 wrong_location() {
   show_alert "Solid Edge cannot be launched from here ($1).
 
@@ -114,6 +135,7 @@ if [ -n "$MODE" ]; then
   [ -d "$WORK_DIR" ] || mkdir -p "$WORK_DIR"
   LOG="$WORK_DIR/start.log"
   STATUS="$WORK_DIR/status.txt"
+  [ "$OPEN_EXISTING" = 0 ] && rotate_log "$LOG"
 else
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/solidedge-start.XXXXXX")"
   LOG="$TMP_DIR/start.log"
@@ -147,7 +169,7 @@ if [ -z "$MODE" ]; then
   else
     echo "Prompting for mode (installed/portable) and user profile ..."
     while [ ! -s "$CHOICE_FILE" ]; do
-      kill -0 "$WAIT_PID" 2>/dev/null || { echo "Wait window closed, no choice made - aborting."; exit 1; }
+      kill -0 "$WAIT_PID" 2>/dev/null || { ALERTED=1; echo "Wait window closed, no choice made - aborting."; exit 1; }
       sleep 0.2
     done
     {
@@ -160,6 +182,7 @@ if [ -z "$MODE" ]; then
   echo "Selected: $MODE"
   set_work_dir
   mkdir -p "$WORK_DIR"
+  rotate_log "$WORK_DIR/start.log"
   cat "$LOG" >> "$WORK_DIR/start.log"; cat "$STATUS" > "$WORK_DIR/status.txt"
   rm -f "$LOG" "$STATUS"
   ln -s "$WORK_DIR/start.log" "$LOG"; ln -s "$WORK_DIR/status.txt" "$STATUS"
@@ -382,6 +405,7 @@ _OVR_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE-}"
 _OVR_USER_NAME="${SE_USER_NAME-}"
 _OVR_ORGANIZATION="${SE_ORGANIZATION-}"
 _OVR_WINESERVER_PERSIST="${SE_WINESERVER_PERSIST-}"
+_OVR_DEBUG="${SE_DEBUG-}"
 CONF_FILE="$WORK_DIR/config.conf"
 if [ ! -f "$CONF_FILE" ] && [ -f "$RES/config.conf.default" ]; then
   cp "$RES/config.conf.default" "$CONF_FILE"
@@ -397,6 +421,7 @@ fi
 [ -n "$_OVR_USER_NAME" ] && SE_USER_NAME="$_OVR_USER_NAME"
 [ -n "$_OVR_ORGANIZATION" ] && SE_ORGANIZATION="$_OVR_ORGANIZATION"
 [ -n "$_OVR_WINESERVER_PERSIST" ] && SE_WINESERVER_PERSIST="$_OVR_WINESERVER_PERSIST"
+[ -n "$_OVR_DEBUG" ] && SE_DEBUG="$_OVR_DEBUG"
 [ -n "$PROMPT_USER_NAME" ] && SE_USER_NAME="$PROMPT_USER_NAME"
 [ -n "$PROMPT_USER_ORG" ] && SE_ORGANIZATION="$PROMPT_USER_ORG"
 
@@ -430,14 +455,13 @@ export SE_WINESERVER_PERSIST="${SE_WINESERVER_PERSIST:-300}"
 export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
 case "$SE_PERF_PROFILE" in
   balanced)
-    [ -z "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT=0
+    # Kept as a compatibility alias: 1x viewport scaling is unsupported on WineMetalGL.
     ;;
   fast)
-    [ -z "$_OVR_RETINA_VP" ] && SE_RETINA_VIEWPORT=0
-    [ -z "$_OVR_DPI" ] && SE_DPI=144
+    [ -z "${SE_DPI:-}" ] && SE_DPI=144
     ;;
 esac
-unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_STANDARD _OVR_KEYSHOT_SCALE _OVR_USER_NAME _OVR_ORGANIZATION _OVR_WINESERVER_PERSIST PROMPT_USER_NAME PROMPT_USER_ORG
+unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_STANDARD _OVR_KEYSHOT_SCALE _OVR_USER_NAME _OVR_ORGANIZATION _OVR_WINESERVER_PERSIST _OVR_DEBUG PROMPT_USER_NAME PROMPT_USER_ORG
 
 export SE_RETINA_UI="${SE_RETINA_UI:-1}"
 export SE_DPI="${SE_DPI:-192}"
@@ -459,7 +483,13 @@ unset _KS_SCALE
 
 # MetalSharp Wine 17.0 environment (synchronized with env.sh).
 MS_CONTENTS="$MS_APP/Contents"
-export WINEDEBUG="${WINEDEBUG:--all}"
+export SE_DEBUG="${SE_DEBUG:-0}"
+if [ "$SE_DEBUG" = "1" ]; then
+  export MEMDC_GL_DEBUG="${MEMDC_GL_DEBUG:-1}"
+  export WINEDEBUG="${WINEDEBUG:--all,err+all}"
+else
+  export WINEDEBUG="${WINEDEBUG:--all}"
+fi
 export WINEMSYNC=1
 export SE_MSYNC_STATUS=active
 export GRAPHICS_BACKEND="dxmt"

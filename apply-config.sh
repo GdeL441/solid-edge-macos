@@ -28,7 +28,7 @@ USER_NAME="${SE_USER_NAME:-}"
 USER_ORG="${SE_ORGANIZATION:-}"
 SAFE_USER="${USER_NAME//[;$'\r\n']/}"
 SAFE_ORG="${USER_ORG//[;$'\r\n']/}"
-STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v2;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
+STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v3;notch=y;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
 [ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -75,6 +75,10 @@ NEED_APPLY=0
 if [ "$OLD_STATE" != "$STATE" ] || ! ls "$FONTS_DIR"/selawk*.ttf >/dev/null 2>&1; then
   NEED_APPLY=1
 fi
+for _alias in segoeui.ttf segoeuib.ttf segoeuil.ttf seguisb.ttf segoeuisl.ttf calibri.ttf calibrib.ttf; do
+  [ -f "$FONTS_DIR/$_alias" ] || NEED_APPLY=1
+done
+unset _alias
 if [ -d "$PD" ]; then
   [ -f "$PD/mesaogl32.dll" ] || [ -f "$PD/libgallium_wgl.dll" ] || [ -f "$PD/libglapi.dll" ] && NEED_APPLY=1
   [ -n "$WRAPPER_GL_SRC" ] && ! cmp -s "$WRAPPER_GL_SRC" "$PD/opengl32.dll" && NEED_APPLY=1
@@ -289,8 +293,113 @@ def logfont_hex(pt_size, face="Selawik"):
     raw = hdr + face_b
     return ",".join(f"{b:02x}" for b in raw)
 
+def ttf_checksum(blob):
+    pad = (-len(blob)) % 4
+    if pad:
+        blob = blob + b"\x00" * pad
+    words = struct.unpack(f">{len(blob) // 4}I", blob)
+    return sum(words) & 0xFFFFFFFF
+
+def make_ttf_alias(src_path, dst_path, family_name, ps_prefix, weight_override=None):
+    data = open(src_path, "rb").read()
+    sfnt_ver = data[:4]
+    num_tables = struct.unpack_from(">H", data, 4)[0]
+    tables = {}
+    for i in range(num_tables):
+        tag, _, off, length = struct.unpack_from(">4sIII", data, 12 + i * 16)
+        tables[tag] = data[off : off + length]
+
+    name_data = tables[b"name"]
+    fmt, count, str_off = struct.unpack_from(">HHH", name_data, 0)
+    if fmt != 0:
+        raise ValueError(f"Unsupported name table format {fmt} in {src_path}")
+    records = []
+    pool = bytearray()
+    pool_offsets = {}
+    for i in range(count):
+        pid, eid, lid, nid, length, off = struct.unpack_from(">HHHHHH", name_data, 6 + i * 12)
+        raw = name_data[str_off + off : str_off + off + length]
+        if nid in (1, 3, 4, 6, 16) and pid in (1, 3):
+            enc = "utf-16be" if pid == 3 else "mac_roman"
+            text = raw.decode(enc, "strict")
+            repl = ps_prefix if nid == 6 else family_name
+            raw = text.replace("Selawik", repl).encode(enc)
+        if raw not in pool_offsets:
+            pool_offsets[raw] = len(pool)
+            pool.extend(raw)
+        records.append((pid, eid, lid, nid, len(raw), pool_offsets[raw]))
+    records.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+    new_str_off = 6 + len(records) * 12
+    new_name = bytearray(struct.pack(">HHH", 0, len(records), new_str_off))
+    for rec in records:
+        new_name.extend(struct.pack(">HHHHHH", *rec))
+    new_name.extend(pool)
+    tables[b"name"] = bytes(new_name)
+
+    if weight_override is not None and b"OS/2" in tables:
+        os2 = bytearray(tables[b"OS/2"])
+        struct.pack_into(">H", os2, 4, weight_override)
+        tables[b"OS/2"] = bytes(os2)
+
+    head = bytearray(tables[b"head"])
+    head[8:12] = b"\x00\x00\x00\x00"
+    tables[b"head"] = bytes(head)
+
+    tags = sorted(tables.keys())
+    nt = len(tags)
+    max_pow2 = 1 << (nt.bit_length() - 1)
+    search_range = max_pow2 * 16
+    entry_selector = max_pow2.bit_length() - 1
+    range_shift = nt * 16 - search_range
+
+    out = bytearray(struct.pack(">4sHHHH", sfnt_ver, nt, search_range, entry_selector, range_shift))
+    dir_start = len(out)
+    out.extend(b"\x00" * (nt * 16))
+    head_offset = None
+    for i, tag in enumerate(tags):
+        raw_tbl = tables[tag]
+        tbl_len = len(raw_tbl)
+        tbl_off = len(out)
+        if tag == b"head":
+            head_offset = tbl_off
+        tbl_csum = ttf_checksum(raw_tbl)
+        struct.pack_into(">4sIII", out, dir_start + i * 16, tag, tbl_csum, tbl_off, tbl_len)
+        out.extend(raw_tbl)
+        pad = (-tbl_len) % 4
+        if pad:
+            out.extend(b"\x00" * pad)
+
+    if head_offset is not None:
+        adj = (0xB1B0AFBA - ttf_checksum(bytes(out))) & 0xFFFFFFFF
+        struct.pack_into(">I", out, head_offset + 8, adj)
+
+    payload = bytes(out)
+    if os.path.isfile(dst_path) and open(dst_path, "rb").read() == payload:
+        return
+    tmp_path = dst_path + ".tmp"
+    with open(tmp_path, "wb") as tf:
+        tf.write(payload)
+    os.replace(tmp_path, dst_path)
+
+font_aliases = [
+    ("selawk.ttf",   "segoeui.ttf",   "Segoe UI", "SegoeUI", None),
+    ("selawkb.ttf",  "segoeuib.ttf",  "Segoe UI", "SegoeUI", None),
+    ("selawkl.ttf",  "segoeuil.ttf",  "Segoe UI", "SegoeUI", None),
+    ("selawksb.ttf", "seguisb.ttf",   "Segoe UI", "SegoeUI", None),
+    ("selawksl.ttf", "segoeuisl.ttf", "Segoe UI", "SegoeUI", 350),
+    ("selawk.ttf",   "calibri.ttf",   "Calibri",  "Calibri", None),
+    ("selawkb.ttf",  "calibrib.ttf",  "Calibri",  "Calibri", None),
+]
+generated_aliases = []
+for src_name, dst_name, family_name, ps_prefix, weight_override in font_aliases:
+    src_path = os.path.join(fonts_dir, src_name)
+    dst_path = os.path.join(fonts_dir, dst_name)
+    if os.path.isfile(src_path):
+        make_ttf_alias(src_path, dst_path, family_name, ps_prefix, weight_override)
+        generated_aliases.append(dst_path)
+
 font_entries = []
-for p in sorted(glob.glob(os.path.join(fonts_dir, "selawk*.ttf"))):
+for p in sorted(glob.glob(os.path.join(fonts_dir, "selawk*.ttf"))) + generated_aliases:
     fn = os.path.basename(p)
     full = read_ttf_full_name(p) or os.path.splitext(fn)[0]
     font_entries.append((f"{full} (TrueType)", fn))
@@ -332,7 +441,8 @@ with open(out_reg, "w", encoding="utf-16") as f:
             f.write('"Add user profile information to Solid Edge Documents"=dword:00000001\r\n\r\n')
 
     f.write("[HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]\r\n")
-    f.write(f'"RetinaMode"="{mac_retina}"\r\n\r\n')
+    f.write(f'"RetinaMode"="{mac_retina}"\r\n')
+    f.write('"UseNotchArea"="y"\r\n\r\n')
 
     f.write("[HKEY_CURRENT_USER\\Control Panel\\Desktop]\r\n")
     f.write(f'"LogPixels"=dword:{dpi:08x}\r\n')

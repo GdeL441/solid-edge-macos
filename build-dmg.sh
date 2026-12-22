@@ -26,6 +26,10 @@ FORMAT="${DMG_FORMAT:-ULFO}"
 
 [ -f "$SE_EXE" ] || { echo "Edge.exe missing - run ./setup.sh or ./install.sh first." >&2; exit 1; }
 [ -d "$MS_APP" ] || { echo "MetalSharp Wine 17.0 missing: $MS_APP" >&2; exit 1; }
+if pgrep -qf 'Program[/\\]Edge\.exe' || pgrep -qf 'KeyShot Studio[/\\]bin[/\\]keyshot\.exe'; then
+  echo "Solid Edge or KeyShot is running - save your work and close it first." >&2
+  exit 1
+fi
 
 step "Ensure latest patches, custom DLLs, fonts, and Retina config are applied to prefix"
 "$WINESERVER" -k 2>/dev/null || true
@@ -117,7 +121,13 @@ echo "$BUILD_ID" > "$CONTENT/build-id.txt"
 if [ "$APP_ONLY" = 1 ]; then
   TARGET="${SE_APP_DIR:-/Applications}"; [ -w "$TARGET" ] || { TARGET="$HOME/Applications"; mkdir -p "$TARGET"; }
   step "Move app to $TARGET"
-  rm -rf "$TARGET/$APP_NAME.app"
+  if [ -f "$TARGET/$APP_NAME.app/Contents/Resources/content/prefix/.se-ready" ]; then
+    BACKUP="$TARGET/$APP_NAME.backup-$(date +%Y%m%d-%H%M%S).app"
+    mv "$TARGET/$APP_NAME.app" "$BACKUP"
+    echo "    Note: preserved previous Portable app (and its Windows drive) at: $BACKUP"
+  else
+    rm -rf "$TARGET/$APP_NAME.app"
+  fi
   mv "$APP" "$TARGET/"
   rm -rf "$SE_ROOT/build"
   step "Done: $TARGET/$APP_NAME.app (content in $CONTENT - first launch will adopt it)"

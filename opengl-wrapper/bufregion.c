@@ -76,6 +76,7 @@ static BOOL br_ready(void)
 {
     static int status; /* 0 = unchecked, 1 = ok, -1 = unavailable */
     if (status) return status > 0;
+    if (!r_GetCurrentContext || !r_GetCurrentContext()) return FALSE;
 #define GLX(var, name) (var = (void *)r_GetProcAddress(name))
 #define EXP(var, name) (var = (void *)GetProcAddress(real, name))
     if (GLX(p_GenFramebuffers, "glGenFramebuffers") && GLX(p_DeleteFramebuffers, "glDeleteFramebuffers") &&
@@ -229,6 +230,8 @@ static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int 
     r_glGetIntegerv(GL_STENCIL_BACK_WRITEMASK_, &stencil_mask_back);
     r_glGetError();
 
+    /* GL_DOUBLEBUFFER describes the bound framebuffer: query it before region_storage() binds the FBO. */
+    buf = default_buffer(r->bits);
     if (!region_storage(r, bw, bh)) { p_BindFramebuffer(GL_READ_FRAMEBUFFER_, read_fb); p_BindFramebuffer(GL_DRAW_FRAMEBUFFER_, draw_fb); return FALSE; }
 
     if (scissor) p_Disable(GL_SCISSOR_TEST);
@@ -241,7 +244,6 @@ static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int 
     if (r->bits & (WGL_FRONT_COLOR_BUFFER_BIT_ARB | WGL_BACK_COLOR_BUFFER_BIT_ARB)) mask |= GL_COLOR_BUFFER_BIT;
     if (r->bits & WGL_DEPTH_BUFFER_BIT_ARB) mask |= GL_DEPTH_BUFFER_BIT;
     if (r->bits & WGL_STENCIL_BUFFER_BIT_ARB) mask |= GL_STENCIL_BUFFER_BIT;
-    buf = default_buffer(r->bits);
 
     if (save)
     {
@@ -259,7 +261,17 @@ static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int 
     if (!save)
     {
         struct memdc *md = current_md();
-        if (md) md->gl_dirty = TRUE;
+        if (md)
+        {
+            /* The restored rectangle ignores the scissor, so a partial copy_back would lose it. */
+            md->gl_dirty = TRUE;
+            md->dirty_full = TRUE;
+        }
+        else if (mask & GL_COLOR_BUFFER_BIT)
+        {
+            rpix_invalidate_default_fb();
+            if (is_wmgl && buf == GL_FRONT) front_dirty = TRUE;
+        }
     }
     err = r_glGetError();
 
