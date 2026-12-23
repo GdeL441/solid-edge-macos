@@ -431,35 +431,69 @@ done:
     free(p);
 }
 
+#define MAX_REQ_BYTES (4u * 1024u * 1024u)
+
 static DWORD WINAPI watcher(LPVOID unused)
 {
-    static char buf[16384];
+    HANDLE notify;
+    DWORD last_req_tick = GetTickCount();
     wchar_t dest[MAX_PATH];
     (void)unused;
     CreateDirectoryW(DIR_PATH, NULL);
+    notify = FindFirstChangeNotificationW(DIR_PATH, FALSE,
+                                          FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
     for (;;) {
         HANDLE f;
-        DWORD n = 0;
+        LARGE_INTEGER fsz;
+        char *buf = NULL;
+        DWORD total = 0, chunk = 0;
         char *kind, *line2, *line3;
-        Sleep(100);
-        if (GetFileAttributesW(REQ_PATH) == INVALID_FILE_ATTRIBUTES) continue;
+        if (GetFileAttributesW(REQ_PATH) == INVALID_FILE_ATTRIBUTES) {
+            DWORD wait_ms = ((GetTickCount() - last_req_tick) < 2000) ? 25 : 200;
+            if (notify != INVALID_HANDLE_VALUE) {
+                if (WaitForSingleObject(notify, wait_ms) == WAIT_OBJECT_0)
+                    FindNextChangeNotification(notify);
+            } else {
+                Sleep(wait_ms);
+            }
+            continue;
+        }
         f = CreateFileW(REQ_PATH, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-        if (f == INVALID_HANDLE_VALUE) continue;
-        ReadFile(f, buf, sizeof(buf) - 1, &n, NULL);
+        if (f == INVALID_HANDLE_VALUE) {
+            Sleep(10);
+            continue;
+        }
+        if (!GetFileSizeEx(f, &fsz) || fsz.QuadPart <= 0 || fsz.QuadPart > (LONGLONG)MAX_REQ_BYTES) {
+            CloseHandle(f);
+            DeleteFileW(REQ_PATH);
+            continue;
+        }
+        buf = (char *)malloc((size_t)fsz.QuadPart + 1);
+        if (!buf) {
+            CloseHandle(f);
+            Sleep(25);
+            continue;
+        }
+        while (total < (DWORD)fsz.QuadPart) {
+            if (!ReadFile(f, buf + total, (DWORD)fsz.QuadPart - total, &chunk, NULL) || chunk == 0)
+                break;
+            total += chunk;
+        }
         CloseHandle(f);
         DeleteFileW(REQ_PATH);
-        buf[n] = 0;
+        last_req_tick = GetTickCount();
+        buf[total] = 0;
         kind = buf;
-        if (!(line2 = strchr(kind, '\n'))) continue;
+        if (!(line2 = strchr(kind, '\n'))) { free(buf); continue; }
         *line2++ = 0;
         kind[strcspn(kind, "\r")] = 0;
-        if (!(line3 = strchr(line2, '\n'))) continue;
+        if (!(line3 = strchr(line2, '\n'))) { free(buf); continue; }
         *line3++ = 0;
         {
             char *rest = strchr(line3, '\n');
             if (rest) *rest++ = 0; else rest = line3 + strlen(line3);
             line3[strcspn(line3, "\r")] = 0;
-            if (!MultiByteToWideChar(CP_UTF8, 0, line3, -1, dest, MAX_PATH)) continue;
+            if (!MultiByteToWideChar(CP_UTF8, 0, line3, -1, dest, MAX_PATH)) { free(buf); continue; }
             if (!strcmp(kind, "image")) {
                 capture(dest, strncmp(line2, "print", 5) == 0);
             } else if (!strcmp(kind, "input")) {
@@ -469,7 +503,9 @@ static DWORD WINAPI watcher(LPVOID unused)
                 handle_input(rest - lm - 1, dest);
             }
         }
+        free(buf);
     }
+    if (notify != INVALID_HANDLE_VALUE) FindCloseChangeNotification(notify);
     return 0;
 }
 

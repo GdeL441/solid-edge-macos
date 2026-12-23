@@ -66,15 +66,13 @@ Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D vi
 
 | Issue | Root cause | Fix | Docs |
 |---|---|---|---|
-| KeyShot button and about 100 other icons blank or wrongly coloured | nanosvg ignores embedded pictures, clip paths and inherited gradient coordinates | `d2d1.dll` patch 0009 | `d2d1-build/tests/` |
 | Ribbon SVG icons missing | Wine's `d2d1.dll` lacks `DrawSvgDocument` | Custom `d2d1.dll` (Wine 11.21 + nanosvg + caches/pools) | `d2d1-build/` |
+| KeyShot button and other icons blank or wrongly coloured | nanosvg ignores embedded pictures, clip paths and inherited gradient coordinates | `d2d1.dll` patch 0010 | `d2d1-build/tests/` |
 | Massive thread/memory leak on UI icons | One D3D device per icon factory | Shared per-thread D3D10 device + shader cache + refcount fix | [docs/threads-and-hangs.md](docs/threads-and-hangs.md) |
 | Missing ViewCube / selection rectangle | `view.dvx` checks Windows `CRITICAL_SECTION.LockCount` semantics | `MEMDC_GL_HUD_VIEW=fix` in `opengl-wrapper` | [docs/selection-rect-and-viewcube.md](docs/selection-rect-and-viewcube.md) |
 | ViewCube text missing / garbled | WineMetalGL/Wine `wglUseFontOutlines` / `glu32` issues | Custom trapezoid tessellator in `opengl-wrapper/font_outlines.c` | `opengl-wrapper/` |
 | Image export / thumbnails blank | WGL backends omit `PFD_DRAW_TO_BITMAP` | Hidden helper window + `glReadPixels` copy-back in `opengl-wrapper` | `opengl-wrapper/` |
 | "Close Sketch" does nothing | Wine's `OleSetMenuDescriptor` returns `E_FAIL` on redundant unhook | `MEMDC_GL_OLEMENU=fix` in `opengl-wrapper` | [docs/close-sketch.md](docs/close-sketch.md) |
-| Enhanced Tooltips freeze the window for seconds | Wine Gecko compares short file names; Wine's `GetShortPathNameW` lists every folder of the path each time | Answer with the path itself, for `xul.dll` only | `opengl-wrapper/memdc_gl.c` |
-| Stalls when the window title changes | Codejock sets a window region that the maximized-window fix removes again, and asks `explorer.exe` about the taskbar | Keep the region away from the maximized main window, answer the taskbar question directly | `opengl-wrapper/memdc_gl.c` |
 | Exit hang (`Edge.exe` stays alive) | Static destructors call GL after `ExitProcess` stops worker threads | FLS + `RtlDllShutdownInProgress` guard (`MEMDC_GL_EXIT=1`) | [docs/exit-hang.md](docs/exit-hang.md) |
 | Slow startup (~50 s) / ConcRT spin-wait | Wine builtin `concrt140.dll` livelocks Codejock `parallel_for`; native `concrt140.dll` deadlocks `NtFlushProcessWriteBuffers` under Rosetta 2; Codejock `AllocBitmap` grows icon atlas by +1 slot | Native `concrt140=native,builtin` for `Edge.exe`, serialized `NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grow `AllocBitmap` hook (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, warm `wineserver` (`SE_WINESERVER_PERSIST=300`) | `opengl-wrapper/memdc_gl.c`, `apply-config.sh` |
 | 3D viewport bleeding over 2D Draft / stale gray box on active 3D tab | `CAMetalLayer` ignores Win32 sibling Z-order; Wine skips `EVENT_OBJECT_REORDER` on `HWND_TOP` | Disjoint `HRGN` `MemDcGLCover` holes + 3-stage settle timer + focus & active-render reconciliation + empty `WM_PAINT` | `opengl-wrapper/memdc_gl.c` |
@@ -92,7 +90,7 @@ All of the following optimizations are enabled automatically by default:
 - **Mullion (`DXMT`) + persistent shader cache:** `MULLION_SHADER_CACHE_PATH` points to `drive_c/windows/temp/metal-cache`. (Mullion does not read `MTL_SHADER_CACHE_PATH` or `DXMT_METAL_CACHE_PATH`. Its message "Failed to set Metal cache path, fallback to system default" is about a separate path that it builds itself, and is harmless.)
 - **WineMetalGL 4.9.1:** Direct OpenGL → Apple Metal rendering with `WINEMETALGL_EMULATE_MODES=0` and `WINEMETALGL_EXTENSIONS_LENGTH=0`.
 - **`opengl-wrapper` fast paths:** Window-DC `glFinish()` → `glFlush()` (`SE_FAST_FINISH=1`), `lazy_memdc`, `readpix_cache`, `fast_bgr`, `wmgl_coalesce`, `colorkey_fix`, shadow suppression, and zero-overhead active cover reconciliation.
-- **Custom `d2d1.dll` (patches 0001–0009):** nanosvg support, embedded pictures, clip paths and shared gradients in icons (`D2D1_SVG_PICTURES=1`), shared per-thread D3D10 device, 256-entry zero-copy SVG raster LRU cache, CPU WIC SVG fast-path, 128-entry WIC GPU pool, lazy staging readback, 16-entry `BindDC` pool, deferred WIC state flush, and pooled target clear.
+- **Custom `d2d1.dll` (patches 0001–0010):** nanosvg support, shared per-thread D3D10 device, 2048-entry / 128 MB hash-indexed zero-copy SVG raster LRU cache (4 MB max entry), CPU WIC SVG fast-path, 128-entry / 64 MB WIC GPU pool with idle staging reclamation, lazy staging readback, 16-entry / 64 MB `BindDC` pool, deferred WIC state flush, and pooled target clear.
 - **Crisp 2× Retina UI & fonts:** Native macOS `RetinaMode`, `UseNotchArea=y` plus maximized `EngineFrame` border alignment (`MEMDC_GL_MAXFRAME_FIX=1`, so maximized windows fill the exact macOS work area directly below the menu bar on notched MacBooks), Microsoft **Selawik** (plus DirectWrite/WebView2 `Segoe UI` and `Calibri` TTF aliases generated from Selawik), ClearType smoothing, and `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
 - **Snappy Win32 UI:** `MenuShowDelay=0`, `DragFullWindows=0`, disabled menu/combo animations, `SEFadingContextToolbar=0`, `ENABLE_QUICKBAR_TRANSLUCENCY=0`, threaded MRU thumbnails, instant radial menu flash, and `EnableLocatePerformanceFix=1`.
 - **Startup optimizations:** Scoped native Microsoft `concrt140.dll` for `Edge.exe`, serialized `ntdll!NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grown Codejock ribbon icon atlas (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, disabled Product Excellence telemetry, and persistent warm `wineserver` (`SE_WINESERVER_PERSIST=300`).
@@ -121,18 +119,25 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 
 | Variable | Effect |
 |---|---|
-| `D2D1_SVG_PICTURES=0` | Draw SVG icons with nanosvg alone, without pictures (KeyShot icon), clip paths and shared gradients |
 | `MEMDC_GL_SIZEGRIP_FIX=0` | Do not redirect the status bar's corner size grip to the main window |
-| `MEMDC_GL_XUL_SHORTPATH=0` | Let the Enhanced Tooltips (Wine Gecko) look up short 8.3 file names on the disk again |
-| `MEMDC_GL_FRAMERGN_FIX=0` | Let the toolkit cut the maximized main window to a region and ask Wine about the taskbar on each title change |
-| `MEMDC_GL_EARLY_PRESENT=0` | Show a second front-buffer flush within 8 ms (hover highlight) from a timer only, not right after the message |
 | `MEMDC_GL_HIDE_COVERED=0` | Do not hide a fully covered document at once (WineMetalGL then masks it after 250 ms) |
 | `MEMDC_GL_TEX_SEED=0` | Upload bitmaps with `glDrawPixels` instead of a reused texture |
 | `MEMDC_GL_PBO_READ=0` | Read bitmaps back without a pixel buffer |
 | `MEMDC_GL_HANGLOG=500` | Write to `start.log` where the UI thread is (`module+offset`) whenever it is busy for more than 500 ms |
-| `MEMDC_GL_PERF=1` | Write timings to `start.log`; `perf2` shows the presents, `perf4` how long highlights waited |
+| `D2D1_SVG_IMAGES=0` | Draw SVG icons with nanosvg alone, without embedded pictures, clip paths and shared gradients |
+| `MEMDC_GL_GECKO_SHORTPATH=0` | Disable the `xul.dll` `GetShortPathNameW` 2-level LRU cache (Enhanced Tooltips freeze fix) |
+| `MEMDC_GL_FAST_APPBAR=0` | Disable fast-returning `SHAppBarMessage(ABM_GETSTATE/ABM_GETAUTOHIDEBAR)` in `ToolkitPro` |
+| `MEMDC_GL_FAST_HILITE=0` | Disable GPU stencil→`GL_TEXTURE_RECTANGLE` transfer and same-size `glCopyTexImage2D` reuse for 3D hover highlights (`2` forces it for any caller) |
+| `MEMDC_GL_FAST_BUFREGION=0` | Query GL state from the backend on every buffer-region blit instead of using tracked per-context state |
+| `MEMDC_GL_EARLY_PRESENT=0` | Show a front-buffer flush that was put off by that window (hover highlight) from a timer only, not right after the message |
+| `MEMDC_GL_WMGL_COALESCE_MS=4` | Coalescing window (1–33 ms) for front-buffer swaps when `MEMDC_GL_WMGL_COALESCE` is enabled |
+| `MEMDC_GL_XTP_FAST_PANEL=0` | Disable ToolkitPro task-panel animation / `WM_PRINT` preview elimination (first-tool hang fix) |
+| `MEMDC_GL_FAST_RENDER_KEYS=0` | Disable 25 ms `GetAsyncKeyState` caching in `render.dll` |
+| `MEMDC_GL_FAST_DRAWPIX=0` | Disable reusable-texture fast path for `glDrawPixels` (Dimension label / overlay lag fix) |
+| `MEMDC_GL_DEPTH_CACHE=0` | Disable full-viewport depth readback caching for `glReadPixels(GL_DEPTH_COMPONENT, GL_FLOAT)` |
 
 `./opengl-wrapper/tests/run-memdc-speed.sh` compares the bitmap transfers without starting Solid Edge.
+`./opengl-wrapper/tests/run-cache-test.sh` checks the depth cache and the fast `glDrawPixels`, `./d2d1-build/tests/run-svg-test.sh` the SVG icons.
 
 Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed). Re-running `./apply-config.sh` is an instant no-op when already up to date.
 
@@ -147,7 +152,7 @@ Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed
 | `install-fonts.sh`, `install-webview2.sh`, `install-keyshot.sh`, `set-standard.sh` | Modular installers for Selawik fonts, WebView2 Runtime, KeyShot Studio 2025.1, and default templates |
 | `build-dmg.sh`, `app/` | App bundle builder, native Cocoa open-document delegate (`SolidEdge2026.m`), `launcher.sh`, `wait-window.js`, `uninstall.sh`, `create-icon.sh`, `anonymize-prefix.py` |
 | `opengl-wrapper/` | `opengl32.dll` wrapper in front of `wmgl_opengl32.dll` (WineMetalGL 4.9.1) + `bufregion.c`, `font_outlines.c`, tests |
-| `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0009, test |
+| `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0010, icon test |
 | `bench/run.sh` | Automated 3D orbit & command responsiveness benchmark (logs to `docs/performance-log.md`) |
 | `mcp/` | MCP server (`solidedge_mcp.py`), persistent C# COM bridge (`bridge/sebridge.cs`), and capture/input helper (`capture/`) |
 | `tools/` | `init-se-printer.c` (1200 DPI PDF printer setup), `setrace.c`, `stackscan.c`, `seauto.cs`, `tlbdump.cs` |

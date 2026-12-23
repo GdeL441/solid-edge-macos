@@ -146,16 +146,22 @@ static void fo_log_state(GLuint id, const char *how)
 static BOOL lists_set_draw_buffer;
 static BOOL compiling_list(void);
 static void resync_draw_buffer(void);
+static void invalidate_tracked_gl_state(void);
 
 void APIENTRY glCallList(GLuint id)
 {
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_list_dirty();
     if (debug && fo_diag_load()) fo_log_state(id, "glCallList");
     if (!fo_CallList) fo_diag_load();
     fo_CallList(id);
-    if (lists_set_draw_buffer && !compiling_list()) resync_draw_buffer();
+    if (!compiling_list())
+    {
+        invalidate_tracked_gl_state();
+        if (lists_set_draw_buffer) resync_draw_buffer();
+    }
 }
 
 void APIENTRY glCallLists(GLsizei n, GLenum type, const GLvoid *lists)
@@ -163,6 +169,7 @@ void APIENTRY glCallLists(GLsizei n, GLenum type, const GLvoid *lists)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_list_dirty();
     if (debug && fo_diag_load() && n > 0 && lists)
     {
         GLint base = 0;
@@ -182,7 +189,11 @@ void APIENTRY glCallLists(GLsizei n, GLenum type, const GLvoid *lists)
     }
     if (!fo_CallLists) fo_diag_load();
     fo_CallLists(n, type, lists);
-    if (lists_set_draw_buffer && !compiling_list()) resync_draw_buffer();
+    if (!compiling_list())
+    {
+        invalidate_tracked_gl_state();
+        if (lists_set_draw_buffer) resync_draw_buffer();
+    }
 }
 
 static const MAT2 fo_identity = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };

@@ -82,6 +82,11 @@ static void  (APIENTRY *r_glTexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei,
 static void  (APIENTRY *r_glCopyTexImage2D)(GLenum, GLint, GLenum, GLint, GLint, GLsizei, GLsizei, GLint);
 static void  (APIENTRY *r_glCopyTexSubImage2D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
 static void  (APIENTRY *r_glBindTexture)(GLenum, GLuint);
+static void  (APIENTRY *r_glDeleteTextures)(GLsizei, const GLuint *);
+static void  (APIENTRY *r_glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
+static void  (APIENTRY *r_glDepthMask)(GLboolean);
+static void  (APIENTRY *r_glStencilMask)(GLuint);
+static void  (APIENTRY *r_StencilMaskSeparate)(GLenum, GLuint);
 static void  (APIENTRY *r_glNewList)(GLuint, GLenum);
 static void  (APIENTRY *r_glEndList)(void);
 static void  (APIENTRY *r_glPushAttrib)(GLbitfield);
@@ -122,8 +127,6 @@ static volatile LONGLONG perf_reg_qpc;
 static volatile LONG perf_blit_calls;
 static volatile LONGLONG perf_blit_qpc;
 static volatile LONGLONG perf_wmgl_fswap_qpc;
-static volatile LONG perf_front_msg, perf_front_timer;   /* delayed front presents: shown after the message, by the timer */
-static volatile LONGLONG perf_front_wait_qpc, perf_front_wait_max;
 static volatile LONGLONG perf_finish_qpc;
 static volatile LONG perf_seed_calls;
 static volatile LONG perf_seed_skipped;
@@ -171,9 +174,10 @@ struct memdc
     RECT scissor_rect;
     BOOL dirty_full;
     RECT dirty_rect;
-    BOOL seeded_once;   /* strip_hashes populated for (hash_w, hash_h) */
-    uint64_t *strip_hashes;
-    int n_strips;
+    BOOL seeded_once;   /* tile_hashes populated for (hash_w, hash_h) */
+    uint64_t *tile_hashes;
+    int n_tiles;
+    int tile_nx, tile_ny;
     int hash_w, hash_h;
     struct memdc *next;
 };
@@ -266,23 +270,47 @@ static BOOL readpix_cache = TRUE;
 static BOOL mshtml_adj_fix = TRUE;
 static BOOL maxframe_fix = TRUE;
 static BOOL sizegrip_fix = TRUE;
-static BOOL framergn_fix = TRUE;
-static BOOL xul_shortpath_fix = TRUE;
-static BOOL early_present = TRUE;
 static BOOL hide_covered = TRUE;
 static BOOL tex_seed = TRUE;
 static BOOL pbo_read = TRUE;
+static BOOL early_present = TRUE;
+static BOOL gecko_shortpath = TRUE;
+static BOOL fast_appbar = TRUE;
+static int fast_hilite = 1;
+static BOOL fast_bufregion = TRUE;
+static BOOL xtp_fast_panel = TRUE;
+static BOOL fast_render_keys = TRUE;
+static BOOL fast_drawpix = TRUE;
+static BOOL depth_cache = TRUE;
+static int wmgl_coalesce_ms = 4;
+static volatile LONG perf_front_msg, perf_front_timer;   /* delayed front presents: after the message, by the timer */
+static volatile LONGLONG perf_front_wait_qpc, perf_front_wait_max;
+static volatile LONG perf_gsp_hits;
+static volatile LONG perf_gsp_misses;
+static volatile LONG perf_hilite_fast;
+static volatile LONG perf_hilite_reuse;
+static volatile LONG perf_drawpix_fast;
+static volatile LONG perf_depth_hit;
+static volatile LONG perf_depth_miss;
+static volatile LONG perf_xtp_prev;
+static volatile LONG perf_rkey_hit;
+static volatile LONG perf_rkey_real;
 static int hanglog_ms;
 static BOOL debug_layered;
 static BOOL lazy_memdc = TRUE;
 static BOOL fast_bgr = TRUE;
 static BOOL vp_scale_half;
 static CRITICAL_SECTION bgr_lock;
+static CRITICAL_SECTION gsp_cs;
+static CRITICAL_SECTION ulw_lock;
 static BYTE *bgr_scratch;
 static size_t bgr_scratch_cap;
 static BOOL is_wmgl;
 static HINSTANCE self_inst;
 static int (WINAPI *r_SwapIntervalEXT)(int);
+static int (WINAPI *r_GetSwapIntervalEXT)(void);
+static BYTE *visual_mod_base;
+static BYTE *visual_mod_end;
 
 #ifndef OBJID_WINDOW
 #define OBJID_WINDOW 0
@@ -333,7 +361,10 @@ static GLenum current_draw_buffer;
 
 static void rpix_mark_draw_dirty(void);
 static void rpix_invalidate_tex(GLuint tex);
-static void rpix_invalidate_fbo(GLuint fbo);
+static void rpix_invalidate_fbo(HGLRC rc, GLuint fbo);
+static void rpix_delete_fbo(HGLRC rc, GLuint fbo);
+static void rpix_record_fbo_tex(HGLRC rc, GLuint fbo, GLuint tex);
+static void rpix_delete_context(HGLRC rc);
 static void rpix_invalidate_default_fb(void);
 
 static void check_wmgl_vp(void)
@@ -360,6 +391,8 @@ static void detect_wmgl(void)
     if (is_wmgl) hook_wmgl_visibility();
     if (is_wmgl && !r_SwapIntervalEXT && r_GetProcAddress)
         r_SwapIntervalEXT = (void *)r_GetProcAddress("wglSwapIntervalEXT");
+    if (is_wmgl && !r_GetSwapIntervalEXT && r_GetProcAddress)
+        r_GetSwapIntervalEXT = (void *)r_GetProcAddress("wglGetSwapIntervalEXT");
 }
 
 static BOOL process_exiting(void);
@@ -392,6 +425,7 @@ struct wmgl_view
     int last_vis;   /* -1 = unknown, 0 = hidden, 1 = visible */
     BOOL has_last_rect;
     BOOL needs_placement_sync;
+    BOOL vsync_disabled;
     volatile LONG covered;   /* other windows cover all of it: WineMetalGL is told that it is hidden */
 };
 
@@ -479,6 +513,7 @@ static void ensure_wmgl_win_hook(HWND hint)
     HWND root;
     DWORD cur_tid, root_tid;
     BOOL need_sync = FALSE;
+    HWINEVENTHOOK created = NULL;
     if (!wmgl_backstage || process_exiting()) return;
     cur_tid = GetCurrentThreadId();
     root = find_main_root_hwnd(hint);
@@ -486,18 +521,29 @@ static void ensure_wmgl_win_hook(HWND hint)
     root_tid = GetWindowThreadProcessId(root, NULL);
     if (!root_tid || root_tid != cur_tid) return;
     EnterCriticalSection(&lock);
+    if (wmgl_win_hook)
+    {
+        LeaveCriticalSection(&lock);
+        return;
+    }
+    LeaveCriticalSection(&lock);
+    created = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE,
+                              self_inst ? self_inst : GetModuleHandleW(NULL),
+                              wmgl_cover_winevent, GetCurrentProcessId(), 0,
+                              WINEVENT_INCONTEXT);
+    if (!created) return;
+    EnterCriticalSection(&lock);
     if (!wmgl_win_hook)
     {
-        wmgl_win_hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE,
-                                        self_inst ? self_inst : GetModuleHandleW(NULL),
-                                        wmgl_cover_winevent, GetCurrentProcessId(), 0,
-                                        WINEVENT_INCONTEXT);
+        wmgl_win_hook = created;
         wmgl_hook_tid = cur_tid;
-        need_sync = (wmgl_win_hook != NULL);
+        created = NULL;
+        need_sync = TRUE;
         TRACE("wmgl SetWinEventHook -> %p (tid=%lu, root=%p)\n",
               (void *)wmgl_win_hook, (unsigned long)cur_tid, root);
     }
     LeaveCriticalSection(&lock);
+    if (created) UnhookWinEvent(created);
     if (need_sync)
     {
         wmgl_sync_remote_children(root, TRUE);
@@ -635,6 +681,13 @@ static void wmgl_sync_remote_children(HWND any_hwnd, BOOL force_scan)
 
     SetRectEmpty(&dirty_union);
     if (!wmgl_backstage || process_exiting()) return;
+    if (in_cover_update)
+    {
+        InterlockedExchange(&wmgl_covers_dirty, 1);
+        wmgl_schedule_remote_settle();
+        return;
+    }
+    in_cover_update++;
     if (root && (force_scan || (now - last_remote_scan_tick) >= 250))
     {
         last_remote_scan_tick = now;
@@ -711,6 +764,7 @@ static void wmgl_sync_remote_children(HWND any_hwnd, BOOL force_scan)
         RedrawWindow(root, have_dirty_rect ? &dirty_union : NULL, NULL,
                      RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
+    in_cover_update--;
 }
 
 static void CALLBACK wmgl_remote_settle_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
@@ -1394,12 +1448,17 @@ struct se_ck_wnd
     int dib_w;
     int dib_h;
     uint64_t last_rgn_hash;
+    ULONGLONG last_scan_tick;
     BOOL has_rgn;
     BOOL has_pixel_rgn;
     BOOL in_paint;
     BOOL in_print;
 };
 static struct se_ck_wnd se_ck_wnds[MAX_CK_WNDS];
+static HDC ulw_dc;
+static HBITMAP ulw_bm, ulw_old;
+static void *ulw_bits;
+static int ulw_w, ulw_h;
 static BOOL (WINAPI *r_SetLayeredWindowAttributes)(HWND, COLORREF, BYTE, DWORD);
 static BOOL (WINAPI *r_UpdateLayeredWindow)(HWND, HDC, POINT *, SIZE *, HDC, POINT *, COLORREF, BLENDFUNCTION *, DWORD);
 static BOOL (WINAPI *r_NtUserSetLayeredWindowAttributes)(HWND, COLORREF, BYTE, DWORD);
@@ -1659,6 +1718,7 @@ static void apply_colorkey_pixel_rgn(struct se_ck_wnd *s)
             }
         }
     }
+    s->last_scan_tick = GetTickCount64();
     free(rd);
 }
 
@@ -1707,7 +1767,19 @@ static LRESULT CALLBACK colorkey_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 
         ret = CallWindowProcW(orig, hwnd, msg, wp, lp);
 
-        apply_colorkey_pixel_rgn(s);
+        {
+            RECT rc = { 0 };
+            ULONGLONG now = GetTickCount64();
+            BOOL skip_scan = FALSE;
+            if (s->has_pixel_rgn && GetWindowRect(hwnd, &rc))
+            {
+                int w = rc.right - rc.left, h = rc.bottom - rc.top;
+                if (w == s->dib_w && h == s->dib_h && (now - s->last_scan_tick) < 150)
+                    skip_scan = TRUE;
+            }
+            if (!skip_scan)
+                apply_colorkey_pixel_rgn(s);
+        }
         if (!s->has_rgn)
             wmgl_fix_colorkey_radial(hwnd);
 
@@ -1753,6 +1825,7 @@ static BOOL WINAPI se_SetLayeredWindowAttributes(HWND hwnd, COLORREF crKey, BYTE
 
     if (colorkey_fix)
     {
+        BOOL need_subclass = FALSE;
         EnterCriticalSection(&lock);
         slot = find_ck_wnd_locked(hwnd);
         if (dwFlags & LWA_COLORKEY)
@@ -1776,14 +1849,7 @@ static BOOL WINAPI se_SetLayeredWindowAttributes(HWND hwnd, COLORREF crKey, BYTE
             {
                 slot->crKey = crKey;
                 if (!slot->orig_proc && GetWindowThreadProcessId(hwnd, NULL) == GetCurrentThreadId())
-                {
-                    WNDPROC cur = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-                    if (cur && cur != colorkey_wndproc)
-                    {
-                        WNDPROC prev = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)colorkey_wndproc);
-                        if (prev) slot->orig_proc = prev;
-                    }
-                }
+                    need_subclass = TRUE;
             }
         }
         else if (slot)
@@ -1794,6 +1860,21 @@ static BOOL WINAPI se_SetLayeredWindowAttributes(HWND hwnd, COLORREF crKey, BYTE
         if (slot && !slot->in_paint && !slot->in_print && !slot->has_pixel_rgn)
             do_pixel_rgn = TRUE;
         LeaveCriticalSection(&lock);
+        if (need_subclass)
+        {
+            WNDPROC cur = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            if (cur && cur != colorkey_wndproc)
+            {
+                WNDPROC prev = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)colorkey_wndproc);
+                if (prev)
+                {
+                    EnterCriticalSection(&lock);
+                    slot = find_ck_wnd_locked(hwnd);
+                    if (slot && !slot->orig_proc) slot->orig_proc = prev;
+                    LeaveCriticalSection(&lock);
+                }
+            }
+        }
     }
 
     if (wmgl_backstage && !wmgl_win_hook && hwnd)
@@ -1868,67 +1949,98 @@ static BOOL WINAPI se_NtUserUpdateLayeredWindow(HWND hwnd, HDC hdcDst, const POI
     if (colorkey_fix && (dwFlags & ULW_COLORKEY) && hdcSrc && psize &&
         psize->cx > 0 && psize->cy > 0 && psize->cx <= 2400 && psize->cy <= 2400)
     {
-        BITMAPINFO bmi;
-        HDC dib_dc = CreateCompatibleDC(NULL);
-        void *bits = NULL;
-        HBITMAP dib_bm = NULL;
-        if (dib_dc)
-        {
-            memset(&bmi, 0, sizeof(bmi));
-            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = psize->cx;
-            bmi.bmiHeader.biHeight = -psize->cy;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            dib_bm = CreateDIBSection(dib_dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-            if (dib_bm && bits)
-            {
-                HBITMAP old_bm = (HBITMAP)SelectObject(dib_dc, dib_bm);
-                uint32_t key_rgb = ((crKey & 0xFFu) << 16) | (crKey & 0xFF00u) | ((crKey >> 16) & 0xFFu);
-                BYTE ca = ((dwFlags & ULW_ALPHA) && pblend) ? pblend->SourceConstantAlpha : 255;
-                size_t k, n = (size_t)psize->cx * (size_t)psize->cy;
-                uint32_t *px = (uint32_t *)bits;
-                POINT zero_pt = { 0, 0 };
-                BLENDFUNCTION bf;
-                DWORD new_flags = (dwFlags & ~ULW_COLORKEY) | ULW_ALPHA;
-                BOOL ok;
+        int w = psize->cx, h = psize->cy;
+        BOOL ok = FALSE;
+        BOOL ready = FALSE;
 
-                BitBlt(dib_dc, 0, 0, psize->cx, psize->cy, hdcSrc,
-                       pptSrc ? pptSrc->x : 0, pptSrc ? pptSrc->y : 0, SRCCOPY);
-                for (k = 0; k < n; k++)
+        EnterCriticalSection(&ulw_lock);
+        if (!ulw_dc || !ulw_bm || !ulw_bits || ulw_w < w || ulw_h < h)
+        {
+            int nw = (w > ulw_w) ? w : ulw_w;
+            int nh = (h > ulw_h) ? h : ulw_h;
+            BITMAPINFO bmi;
+            if (ulw_dc)
+            {
+                if (ulw_old) SelectObject(ulw_dc, ulw_old);
+                if (ulw_bm) DeleteObject(ulw_bm);
+                DeleteDC(ulw_dc);
+                ulw_dc = NULL; ulw_bm = NULL; ulw_old = NULL; ulw_bits = NULL;
+                ulw_w = 0; ulw_h = 0;
+            }
+            ulw_dc = CreateCompatibleDC(NULL);
+            if (ulw_dc)
+            {
+                memset(&bmi, 0, sizeof(bmi));
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = nw;
+                bmi.bmiHeader.biHeight = -nh;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                ulw_bm = CreateDIBSection(ulw_dc, &bmi, DIB_RGB_COLORS, &ulw_bits, NULL, 0);
+                if (ulw_bm && ulw_bits)
                 {
-                    uint32_t rgb = px[k] & 0x00FFFFFFu;
+                    ulw_old = (HBITMAP)SelectObject(ulw_dc, ulw_bm);
+                    ulw_w = nw;
+                    ulw_h = nh;
+                    ready = TRUE;
+                }
+                else
+                {
+                    if (ulw_bm) DeleteObject(ulw_bm);
+                    DeleteDC(ulw_dc);
+                    ulw_dc = NULL; ulw_bm = NULL; ulw_old = NULL; ulw_bits = NULL;
+                }
+            }
+        }
+        else
+        {
+            ready = TRUE;
+        }
+        if (ready)
+        {
+            uint32_t key_rgb = ((crKey & 0xFFu) << 16) | (crKey & 0xFF00u) | ((crKey >> 16) & 0xFFu);
+            BYTE ca = ((dwFlags & ULW_ALPHA) && pblend) ? pblend->SourceConstantAlpha : 255;
+            int y, x;
+            POINT zero_pt = { 0, 0 };
+            BLENDFUNCTION bf;
+            DWORD new_flags = (dwFlags & ~ULW_COLORKEY) | ULW_ALPHA;
+
+            BitBlt(ulw_dc, 0, 0, w, h, hdcSrc,
+                   pptSrc ? pptSrc->x : 0, pptSrc ? pptSrc->y : 0, SRCCOPY);
+            for (y = 0; y < h; y++)
+            {
+                uint32_t *px = (uint32_t *)ulw_bits + (size_t)y * (size_t)ulw_w;
+                for (x = 0; x < w; x++)
+                {
+                    uint32_t rgb = px[x] & 0x00FFFFFFu;
                     if (rgb == key_rgb)
                     {
-                        px[k] = 0;
+                        px[x] = 0;
                     }
                     else if (ca == 255)
                     {
-                        px[k] = rgb | 0xFF000000u;
+                        px[x] = rgb | 0xFF000000u;
                     }
                     else
                     {
                         uint32_t b = ((rgb & 0xFFu) * ca + 127u) / 255u;
                         uint32_t g = (((rgb >> 8) & 0xFFu) * ca + 127u) / 255u;
                         uint32_t r = (((rgb >> 16) & 0xFFu) * ca + 127u) / 255u;
-                        px[k] = ((uint32_t)ca << 24) | (r << 16) | (g << 8) | b;
+                        px[x] = ((uint32_t)ca << 24) | (r << 16) | (g << 8) | b;
                     }
                 }
-                bf.BlendOp = AC_SRC_OVER;
-                bf.BlendFlags = 0;
-                bf.SourceConstantAlpha = 255;
-                bf.AlphaFormat = AC_SRC_ALPHA;
-                ok = r_NtUserUpdateLayeredWindow(hwnd, hdcDst, pptDst, psize, dib_dc, &zero_pt,
-                                                 0, &bf, new_flags, dirty);
-                SelectObject(dib_dc, old_bm);
-                DeleteObject(dib_bm);
-                DeleteDC(dib_dc);
-                return ok;
             }
-            if (dib_bm) DeleteObject(dib_bm);
-            DeleteDC(dib_dc);
+            bf.BlendOp = AC_SRC_OVER;
+            bf.BlendFlags = 0;
+            bf.SourceConstantAlpha = 255;
+            bf.AlphaFormat = AC_SRC_ALPHA;
+            ok = r_NtUserUpdateLayeredWindow(hwnd, hdcDst, pptDst, psize, ulw_dc, &zero_pt,
+                                             0, &bf, new_flags, dirty);
+            LeaveCriticalSection(&ulw_lock);
+            return ok;
         }
+        LeaveCriticalSection(&ulw_lock);
     }
     return r_NtUserUpdateLayeredWindow(hwnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags, dirty);
 }
@@ -2056,6 +2168,24 @@ static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND h
         LARGE_INTEGER ct0, ct1;
         BOOL track_perf = (perf || perf_ui);
         BOOL any_tid_view = FALSE;
+        BOOL is_view_or_anc = FALSE;
+        RECT ev_rc = { 0 };
+        BOOL have_ev_rc = FALSE;
+        if (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_REORDER)
+        {
+            for (i = 0; i < MAX_WMGL_VIEWS; i++)
+            {
+                HWND gv = wmgl_views[i].gl_hwnd;
+                if (gv && (gv == hwnd || IsChild(hwnd, gv))) { is_view_or_anc = TRUE; break; }
+            }
+            if (!(style & WS_VISIBLE) && !is_view_or_anc)
+            {
+                if (track_perf) InterlockedIncrement(&perf_wev_skip);
+                goto after_covers;
+            }
+            if (event == EVENT_OBJECT_LOCATIONCHANGE && !is_view_or_anc)
+                have_ev_rc = GetWindowRect(hwnd, &ev_rc);
+        }
         if (track_perf) QueryPerformanceCounter(&ct0);
         for (i = 0; i < MAX_WMGL_VIEWS; i++)
         {
@@ -2072,6 +2202,14 @@ static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND h
             }
             if (wmgl_views[i].tid == cur_tid)
             {
+                if (have_ev_rc && wmgl_views[i].last_count == 0 && wmgl_views[i].last_vis > 0 &&
+                    wmgl_views[i].has_last_rect)
+                {
+                    const RECT *gr = &wmgl_views[i].last_gl_scr;
+                    if (ev_rc.right <= gr->left || ev_rc.left >= gr->right ||
+                        ev_rc.bottom <= gr->top || ev_rc.top >= gr->bottom)
+                        continue;
+                }
                 any_tid_view = TRUE;
                 wmgl_update_view_covers(&wmgl_views[i], hiding, defer_sync);
             }
@@ -2088,6 +2226,7 @@ static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND h
             InterlockedExchangeAdd64(&perf_cover_qpc, ct1.QuadPart - ct0.QuadPart);
         }
     }
+after_covers:
     if (wmgl_backstage)
     {
         if (event == EVENT_OBJECT_CREATE)
@@ -2192,12 +2331,14 @@ struct gl_scale_state
     BOOL has_vp;
     GLint app_sc[4];
     BOOL has_sc;
-    GLuint draw_fbo, read_fbo, cur_rb, cur_tex2d;
+    GLuint draw_fbo, read_fbo, cur_rb, cur_tex2d, cur_tex_rect;
+    GLuint dirty_draw_fbo;
     GLenum read_buf;
     GLuint back_lineage_fbo;
     uint64_t back_lineage_gen;
     GLint back_lineage_w, back_lineage_h;
     uint64_t default_fb_gen;
+    uint64_t depth_gen;
     HDC last_dc;
     HGLRC last_rc;
     struct rc_state *rcs;   /* state of the context current on this thread */
@@ -2208,19 +2349,46 @@ struct gl_scale_state
  * drawing belongs to one window. current_draw_buffer and front_dirty describe the current context only;
  * switch_context_begin/_end save and restore them here. */
 #define RC_ATTRIB_DEPTH 32
+#define RC_MAX_RECT_TEX 16
+struct rc_rect_tex_entry
+{
+    GLuint tex;
+    GLenum ifmt;
+    GLsizei w, h;
+};
 struct rc_state
 {
     HGLRC rc;
     HDC dc;
     GLenum draw_buffer;
+    GLenum read_buffer;
+    BOOL dbl_known, doublebuffer;
+    BOOL state_valid;
+    GLboolean scissor_en, discard_en, srgb_en, color_mask[4], depth_mask;
+    BOOL depth_mask_known;
+    GLuint stencil_mask_front, stencil_mask_back;
     BOOL front_dirty;
     GLuint draw_fbo, read_fbo;
     int attrib_depth;
-    struct { GLbitfield mask; GLenum draw_buffer; GLuint fbo; } attribs[RC_ATTRIB_DEPTH];
+    struct { GLbitfield mask; GLenum draw_buffer; GLenum read_buffer; GLuint fbo; } attribs[RC_ATTRIB_DEPTH];
     GLuint seed_tex, seed_fbo;   /* seed_memdc upload objects */
     int seed_w, seed_h;
     GLuint read_pbo;             /* copy_back pixel buffer */
     size_t read_pbo_size;
+    /* GPU-only stencil -> GL_TEXTURE_RECTANGLE transfer for Visual.dll!JRenderHiliteA */
+    GLuint hilite_stencil_fbo, hilite_stencil_tex, hilite_dst_fbo, hilite_dst_tex, hilite_vao, hilite_prog;
+    GLenum hilite_stencil_fmt, hilite_stencil_attach;
+    GLsizei hilite_w, hilite_h;
+    BOOL hilite_init_done, hilite_gpu_failed;
+    BOOL pending_stencil_valid;
+    const void *pending_stencil_ptr;
+    GLsizei pending_stencil_w, pending_stencil_h;
+    struct rc_rect_tex_entry rect_tex[RC_MAX_RECT_TEX];
+    /* Reusable texture + quad shader for fast glDrawPixels (MEMDC_GL_FAST_DRAWPIX=1) */
+    GLuint drawpix_tex, drawpix_prog, drawpix_vao;
+    GLint drawpix_u_rect, drawpix_u_uv, drawpix_u_z;
+    GLsizei drawpix_w, drawpix_h;
+    BOOL drawpix_init_done, drawpix_failed;
     struct rc_state *next;
 };
 static struct rc_state *rc_states;
@@ -2230,15 +2398,19 @@ static void release_transfer_objects(HGLRC rc);
 static void forget_rc_state(HGLRC rc);
 
 /* ---- FBO Content-Generation CPU Readback Cache (MEMDC_GL_READPIX_CACHE=1) ---- */
-#define RPIX_MAX_FBOS 256
-#define RPIX_CACHE_SLOTS 2
-#define RPIX_MAX_BYTES (64u * 1024u * 1024u)
+#define RPIX_FBO_BUCKETS 512
+#define RPIX_FBO_MASK (RPIX_FBO_BUCKETS - 1)
+#define RPIX_CACHE_SLOTS 16
+#define RPIX_SLOT_MAX_BYTES (64u * 1024u * 1024u)
+#define RPIX_TOTAL_MAX_BYTES (128u * 1024u * 1024u)
 
 struct rpix_fbo_entry
 {
+    HGLRC rc;
     GLuint fbo;
     uint64_t gen;
     GLuint color_tex;
+    BYTE state;   /* 0 = empty, 1 = used, 2 = tombstone */
 };
 
 struct rpix_cache_slot
@@ -2260,8 +2432,12 @@ struct rpix_cache_slot
 
 static CRITICAL_SECTION rpix_lock;
 static volatile LONGLONG rpix_gen_seq = 1;
-static struct rpix_fbo_entry rpix_fbos[RPIX_MAX_FBOS];
+static struct rpix_fbo_entry rpix_fbos[RPIX_FBO_BUCKETS];
+static volatile LONG rpix_fbo_active;
+static int rpix_fbo_tombstones;
 static struct rpix_cache_slot rpix_slots[RPIX_CACHE_SLOTS];
+static size_t rpix_total_bytes;
+static int rpix_used_slots;
 static uint64_t rpix_lru_clock;
 
 static uint64_t rpix_next_gen(void)
@@ -2269,91 +2445,185 @@ static uint64_t rpix_next_gen(void)
     return (uint64_t)InterlockedIncrement64(&rpix_gen_seq);
 }
 
-static uint64_t rpix_get_or_init_fbo_gen(GLuint fbo)
+static unsigned rpix_fbo_hash(HGLRC rc, GLuint fbo)
 {
-    int i, free_i = -1;
+    uint64_t x = ((uint64_t)(uintptr_t)rc * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)fbo * 0xbf58476d1ce4e5b9ULL);
+    x ^= x >> 32;
+    return (unsigned)x & RPIX_FBO_MASK;
+}
+
+static void rpix_fbo_rehash_locked(void)
+{
+    struct rpix_fbo_entry tmp[RPIX_FBO_BUCKETS];
+    int i;
+    memset(tmp, 0, sizeof(tmp));
+    rpix_fbo_active = 0;
+    rpix_fbo_tombstones = 0;
+    for (i = 0; i < RPIX_FBO_BUCKETS; i++)
+    {
+        if (rpix_fbos[i].state == 1)
+        {
+            unsigned idx = rpix_fbo_hash(rpix_fbos[i].rc, rpix_fbos[i].fbo);
+            while (tmp[idx].state == 1) idx = (idx + 1) & RPIX_FBO_MASK;
+            tmp[idx] = rpix_fbos[i];
+            rpix_fbo_active++;
+        }
+    }
+    memcpy(rpix_fbos, tmp, sizeof(rpix_fbos));
+}
+
+static struct rpix_fbo_entry *rpix_fbo_find_locked(HGLRC rc, GLuint fbo, BOOL create)
+{
+    unsigned idx, step;
+    int first_tomb = -1;
+    if (!fbo) return NULL;
+    if (create && rpix_fbo_active + rpix_fbo_tombstones > (RPIX_FBO_BUCKETS * 3) / 4)
+        rpix_fbo_rehash_locked();
+    idx = rpix_fbo_hash(rc, fbo);
+    for (step = 0; step < RPIX_FBO_BUCKETS; step++)
+    {
+        struct rpix_fbo_entry *e = &rpix_fbos[idx];
+        if (e->state == 0)
+        {
+            if (!create || rpix_fbo_active >= RPIX_FBO_BUCKETS - 16) return NULL;
+            if (first_tomb >= 0)
+            {
+                e = &rpix_fbos[first_tomb];
+                rpix_fbo_tombstones--;
+            }
+            e->rc = rc;
+            e->fbo = fbo;
+            e->gen = 0;
+            e->color_tex = 0;
+            e->state = 1;
+            InterlockedIncrement(&rpix_fbo_active);
+            return e;
+        }
+        if (e->state == 1 && e->rc == rc && e->fbo == fbo)
+            return e;
+        if (e->state == 2 && first_tomb < 0)
+            first_tomb = (int)idx;
+        idx = (idx + 1) & RPIX_FBO_MASK;
+    }
+    return NULL;
+}
+
+static void rpix_slot_free_locked(struct rpix_cache_slot *s)
+{
+    if (s->data)
+    {
+        free(s->data);
+        s->data = NULL;
+    }
+    if (s->cap)
+    {
+        rpix_total_bytes -= s->cap;
+        s->cap = 0;
+    }
+    if (s->eff_gen)
+    {
+        s->eff_gen = 0;
+        if (rpix_used_slots > 0) rpix_used_slots--;
+    }
+    s->data_bytes = 0;
+    s->lru = 0;
+}
+
+static uint64_t rpix_get_or_init_fbo_gen(HGLRC rc, GLuint fbo)
+{
+    struct rpix_fbo_entry *e;
+    struct gl_scale_state *st;
     uint64_t g;
     if (!fbo) return 0;
+    st = (tls_glstate != TLS_OUT_OF_INDEXES) ? TlsGetValue(tls_glstate) : NULL;
+    if (st && st->dirty_draw_fbo == fbo) st->dirty_draw_fbo = 0;
     EnterCriticalSection(&rpix_lock);
-    for (i = 0; i < RPIX_MAX_FBOS; i++)
+    e = rpix_fbo_find_locked(rc, fbo, TRUE);
+    if (e)
     {
-        if (rpix_fbos[i].fbo == fbo)
-        {
-            if (!rpix_fbos[i].gen) rpix_fbos[i].gen = rpix_next_gen();
-            g = rpix_fbos[i].gen;
-            LeaveCriticalSection(&rpix_lock);
-            return g;
-        }
-        if (free_i < 0 && rpix_fbos[i].fbo == 0) free_i = i;
+        if (!e->gen) e->gen = rpix_next_gen();
+        g = e->gen;
     }
-    g = rpix_next_gen();
-    if (free_i >= 0)
+    else
     {
-        rpix_fbos[free_i].fbo = fbo;
-        rpix_fbos[free_i].gen = g;
-        rpix_fbos[free_i].color_tex = 0;
+        g = rpix_next_gen();
     }
     LeaveCriticalSection(&rpix_lock);
     return g;
 }
 
-static void rpix_invalidate_fbo(GLuint fbo)
+static void rpix_invalidate_fbo(HGLRC rc, GLuint fbo)
 {
+    struct rpix_fbo_entry *e;
+    if (!fbo) return;
+    if (InterlockedCompareExchange(&rpix_fbo_active, 0, 0) == 0) return;
+    EnterCriticalSection(&rpix_lock);
+    e = rpix_fbo_find_locked(rc, fbo, FALSE);
+    if (e) e->gen = rpix_next_gen();
+    LeaveCriticalSection(&rpix_lock);
+}
+
+static void rpix_delete_fbo(HGLRC rc, GLuint fbo)
+{
+    struct rpix_fbo_entry *e;
     int i;
     if (!fbo) return;
     EnterCriticalSection(&rpix_lock);
-    for (i = 0; i < RPIX_MAX_FBOS; i++)
+    e = rpix_fbo_find_locked(rc, fbo, FALSE);
+    if (e)
     {
-        if (rpix_fbos[i].fbo == fbo)
-        {
-            rpix_fbos[i].gen = rpix_next_gen();
-            break;
-        }
+        e->rc = NULL;
+        e->fbo = 0;
+        e->gen = 0;
+        e->color_tex = 0;
+        e->state = 2;
+        InterlockedDecrement(&rpix_fbo_active);
+        rpix_fbo_tombstones++;
+    }
+    for (i = 0; i < RPIX_CACHE_SLOTS; i++)
+    {
+        if (rpix_slots[i].rc == rc && rpix_slots[i].eff_fbo == fbo && rpix_slots[i].data)
+            rpix_slot_free_locked(&rpix_slots[i]);
     }
     LeaveCriticalSection(&rpix_lock);
 }
 
-static void rpix_delete_fbo(GLuint fbo)
+static void rpix_delete_context(HGLRC rc)
 {
     int i;
-    if (!fbo) return;
+    if (!rc) return;
     EnterCriticalSection(&rpix_lock);
-    for (i = 0; i < RPIX_MAX_FBOS; i++)
+    for (i = 0; i < RPIX_FBO_BUCKETS; i++)
     {
-        if (rpix_fbos[i].fbo == fbo)
+        if (rpix_fbos[i].state == 1 && rpix_fbos[i].rc == rc)
         {
+            rpix_fbos[i].rc = NULL;
             rpix_fbos[i].fbo = 0;
             rpix_fbos[i].gen = 0;
             rpix_fbos[i].color_tex = 0;
-            break;
+            rpix_fbos[i].state = 2;
+            InterlockedDecrement(&rpix_fbo_active);
+            rpix_fbo_tombstones++;
         }
     }
     for (i = 0; i < RPIX_CACHE_SLOTS; i++)
-        if (rpix_slots[i].eff_fbo == fbo) rpix_slots[i].eff_gen = 0;
+    {
+        if (rpix_slots[i].rc == rc && (rpix_slots[i].data || rpix_slots[i].eff_gen))
+            rpix_slot_free_locked(&rpix_slots[i]);
+    }
     LeaveCriticalSection(&rpix_lock);
 }
 
-static void rpix_record_fbo_tex(GLuint fbo, GLuint tex)
+static void rpix_record_fbo_tex(HGLRC rc, GLuint fbo, GLuint tex)
 {
-    int i, free_i = -1;
+    struct rpix_fbo_entry *e;
     if (!fbo) return;
     EnterCriticalSection(&rpix_lock);
-    for (i = 0; i < RPIX_MAX_FBOS; i++)
+    e = rpix_fbo_find_locked(rc, fbo, TRUE);
+    if (e)
     {
-        if (rpix_fbos[i].fbo == fbo)
-        {
-            rpix_fbos[i].color_tex = tex;
-            rpix_fbos[i].gen = rpix_next_gen();
-            LeaveCriticalSection(&rpix_lock);
-            return;
-        }
-        if (free_i < 0 && rpix_fbos[i].fbo == 0) free_i = i;
-    }
-    if (free_i >= 0)
-    {
-        rpix_fbos[free_i].fbo = fbo;
-        rpix_fbos[free_i].color_tex = tex;
-        rpix_fbos[free_i].gen = rpix_next_gen();
+        e->color_tex = tex;
+        e->gen = rpix_next_gen();
     }
     LeaveCriticalSection(&rpix_lock);
 }
@@ -2362,10 +2632,11 @@ static void rpix_invalidate_tex(GLuint tex)
 {
     int i;
     if (!tex) return;
+    if (InterlockedCompareExchange(&rpix_fbo_active, 0, 0) == 0) return;
     EnterCriticalSection(&rpix_lock);
-    for (i = 0; i < RPIX_MAX_FBOS; i++)
+    for (i = 0; i < RPIX_FBO_BUCKETS; i++)
     {
-        if (rpix_fbos[i].fbo && rpix_fbos[i].color_tex == tex)
+        if (rpix_fbos[i].state == 1 && rpix_fbos[i].color_tex == tex)
             rpix_fbos[i].gen = rpix_next_gen();
     }
     LeaveCriticalSection(&rpix_lock);
@@ -2383,6 +2654,68 @@ static void rpix_invalidate_default_fb(void)
     }
 }
 
+/* ---- Depth buffer readback cache for JRC::GetDepth (MEMDC_GL_DEPTH_CACHE=1) ---- */
+#define DEPTH_CACHE_MAX_FLOATS (8u * 1024u * 1024u)
+struct depth_cache_state
+{
+    HGLRC rc;
+    HDC dc;
+    GLuint rfb;
+    uint64_t depth_gen;
+    GLint vp_x, vp_y;
+    GLsizei vp_w, vp_h;
+    int miss_count;
+    BOOL valid;
+    float *data;
+    size_t cap_floats;
+};
+static struct depth_cache_state dcache;
+
+static void depth_mark_dirty(BOOL is_clear_or_blit, GLbitfield mask)
+{
+    struct gl_scale_state *st;
+    if (!depth_cache || tls_glstate == TLS_OUT_OF_INDEXES) return;
+    st = TlsGetValue(tls_glstate);
+    if (!st || st->list_mode == GL_COMPILE) return;
+    if (is_clear_or_blit)
+    {
+        if (!mask || (mask & 0x00000100 /* GL_DEPTH_BUFFER_BIT */))
+            st->depth_gen = rpix_next_gen();
+        return;
+    }
+    if (st->rcs && st->rcs->depth_mask_known && st->rcs->depth_mask == GL_FALSE)
+        return;
+    st->depth_gen = rpix_next_gen();
+}
+
+static BOOL lists_set_depth_mask;   /* a display list contains glDepthMask */
+
+/* A display list has drawn. If lists set the depth mask themselves, its tracked value says nothing. */
+static void depth_mark_list_dirty(void)
+{
+    struct gl_scale_state *st;
+    if (!lists_set_depth_mask) { depth_mark_dirty(FALSE, 0); return; }
+    depth_mark_dirty(TRUE, 0);
+    st = (tls_glstate != TLS_OUT_OF_INDEXES) ? TlsGetValue(tls_glstate) : NULL;
+    if (st && st->rcs && st->list_mode != GL_COMPILE) st->rcs->depth_mask_known = FALSE;
+}
+
+static void depth_cache_delete_context(HGLRC rc)
+{
+    if (!rc) return;
+    EnterCriticalSection(&rpix_lock);
+    if (dcache.rc == rc)
+    {
+        dcache.rc = NULL;
+        dcache.dc = NULL;
+        dcache.rfb = 0;
+        dcache.depth_gen = 0;
+        dcache.miss_count = 0;
+        dcache.valid = FALSE;
+    }
+    LeaveCriticalSection(&rpix_lock);
+}
+
 static GLenum current_draw_buffer;
 
 static BOOL front_dirty;
@@ -2391,7 +2724,12 @@ static void rpix_mark_draw_dirty(void)
     struct gl_scale_state *st = (tls_glstate != TLS_OUT_OF_INDEXES) ? TlsGetValue(tls_glstate) : NULL;
     if (st && st->draw_fbo)
     {
-        if (readpix_cache) rpix_invalidate_fbo(st->draw_fbo);
+        if (readpix_cache && st->dirty_draw_fbo != st->draw_fbo)
+        {
+            HGLRC cur_rc = r_GetCurrentContext ? r_GetCurrentContext() : NULL;
+            rpix_invalidate_fbo(cur_rc, st->draw_fbo);
+            st->dirty_draw_fbo = st->draw_fbo;
+        }
         return;
     }
     if (st && st->list_mode == GL_COMPILE) return;   /* recorded, not drawn */
@@ -2435,24 +2773,60 @@ static void rpix_cache_store(HGLRC rc, HDC dc, GLuint eff_fbo, uint64_t eff_gen,
                              GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLint align,
                              const void *src_pixels, size_t data_bytes)
 {
-    int i, victim = 0;
+    int i, victim = -1, empty_slot = -1, oldest_slot = 0;
     uint64_t oldest = ~0ULL;
+    size_t old_cap;
     struct rpix_cache_slot *s;
-    if (!eff_gen || !src_pixels || data_bytes == 0 || data_bytes > RPIX_MAX_BYTES) return;
+    if (!eff_gen || !src_pixels || data_bytes == 0 || data_bytes > RPIX_SLOT_MAX_BYTES || data_bytes > RPIX_TOTAL_MAX_BYTES)
+        return;
     EnterCriticalSection(&rpix_lock);
     for (i = 0; i < RPIX_CACHE_SLOTS; i++)
     {
-        if (!rpix_slots[i].data || rpix_slots[i].eff_gen == 0) { victim = i; break; }
-        if (rpix_slots[i].lru < oldest) { oldest = rpix_slots[i].lru; victim = i; }
+        struct rpix_cache_slot *cur = &rpix_slots[i];
+        if (cur->eff_gen != 0 && cur->rc == rc && cur->eff_fbo == eff_fbo && cur->eff_gen != eff_gen)
+            rpix_slot_free_locked(cur);
+        if (cur->eff_gen != 0 && cur->rc == rc && cur->dc == dc && cur->eff_fbo == eff_fbo &&
+            cur->read_buf == rb && cur->x == x && cur->y == y && cur->w == w && cur->h == h &&
+            cur->format == fmt && cur->align == align)
+        {
+            victim = i;
+        }
+        else if (!cur->data || cur->eff_gen == 0)
+        {
+            if (empty_slot < 0) empty_slot = i;
+        }
+        else if (cur->lru < oldest)
+        {
+            oldest = cur->lru;
+            oldest_slot = i;
+        }
     }
+    if (victim < 0) victim = (empty_slot >= 0) ? empty_slot : oldest_slot;
     s = &rpix_slots[victim];
+    if (s->cap > data_bytes * 2 && s->cap > (1024u * 1024u))
+        rpix_slot_free_locked(s);
+    while (rpix_total_bytes - s->cap + data_bytes > RPIX_TOTAL_MAX_BYTES)
+    {
+        int ev = -1;
+        uint64_t ev_oldest = ~0ULL;
+        for (i = 0; i < RPIX_CACHE_SLOTS; i++)
+        {
+            if (i == victim || !rpix_slots[i].data) continue;
+            if (rpix_slots[i].lru < ev_oldest) { ev_oldest = rpix_slots[i].lru; ev = i; }
+        }
+        if (ev < 0) break;
+        rpix_slot_free_locked(&rpix_slots[ev]);
+    }
+    old_cap = s->cap;
     if (s->cap < data_bytes)
     {
         BYTE *nb = realloc(s->data, data_bytes);
         if (!nb) { LeaveCriticalSection(&rpix_lock); return; }
         s->data = nb;
         s->cap = data_bytes;
+        rpix_total_bytes += data_bytes - old_cap;
     }
+    if (!s->eff_gen) rpix_used_slots++;
     memcpy(s->data, src_pixels, data_bytes);
     s->rc = rc;
     s->dc = dc;
@@ -2560,42 +2934,136 @@ static BOOL WINAPI mesa_GetClientRect(HWND hwnd, RECT *rc)
     return ok;
 }
 
+/* ---- Full-content SSE2 streaming hash (shared by memdc tile hashing and StretchDIBits dup check) ---- */
+static inline uint64_t fmix64(uint64_t k)
+{
+    k ^= k >> 30;
+    k *= 0xbf58476d1ce4e5b9ULL;
+    k ^= k >> 27;
+    k *= 0x94d049bb133111ebULL;
+    k ^= k >> 31;
+    return k;
+}
+
+struct sse2_hash_acc
+{
+    __m128i v0, v1;
+    uint64_t tail;
+};
+
+static inline void hash_acc_init(struct sse2_hash_acc *a, uint64_t seed0, uint64_t seed1)
+{
+    a->v0 = _mm_set_epi64x((long long)(seed0 ^ 0x9e3779b97f4a7c15ULL), (long long)seed0);
+    a->v1 = _mm_set_epi64x((long long)(seed1 ^ 0xbf58476d1ce4e5b9ULL), (long long)seed1);
+    a->tail = seed0 ^ seed1 ^ 0x94d049bb133111ebULL;
+}
+
+static inline __m128i sse2_mix128(__m128i v, __m128i d)
+{
+    const __m128i k0 = _mm_set1_epi32((int)0x9E3779B1u);
+    const __m128i k1 = _mm_set1_epi32((int)0x85EBCA77u);
+    __m128i x = _mm_xor_si128(v, d);
+    __m128i m0 = _mm_mul_epu32(x, k0);
+    __m128i m1 = _mm_mul_epu32(_mm_shuffle_epi32(x, _MM_SHUFFLE(2, 3, 0, 1)), k1);
+    __m128i y = _mm_xor_si128(m0, _mm_shuffle_epi32(m1, _MM_SHUFFLE(2, 3, 0, 1)));
+    y = _mm_xor_si128(y, _mm_srli_epi64(y, 29));
+    return _mm_add_epi64(y, _mm_shuffle_epi32(d, _MM_SHUFFLE(1, 0, 3, 2)));
+}
+
+static void hash_acc_feed_sse2(struct sse2_hash_acc *a, const BYTE *p, size_t nbytes)
+{
+    const uint64_t prime = 1099511628211ULL;
+    __m128i v0 = a->v0, v1 = a->v1;
+    uint64_t tail = a->tail;
+    while (nbytes >= 32)
+    {
+        __m128i d0 = _mm_loadu_si128((const __m128i *)p);
+        __m128i d1 = _mm_loadu_si128((const __m128i *)(p + 16));
+        v0 = sse2_mix128(v0, d0);
+        v1 = sse2_mix128(v1, d1);
+        p += 32;
+        nbytes -= 32;
+    }
+    if (nbytes >= 16)
+    {
+        __m128i d0 = _mm_loadu_si128((const __m128i *)p);
+        v0 = sse2_mix128(v0, d0);
+        p += 16;
+        nbytes -= 16;
+    }
+    if (nbytes >= 8)
+    {
+        uint64_t q;
+        memcpy(&q, p, 8);
+        tail = (tail ^ q) * prime;
+        p += 8;
+        nbytes -= 8;
+    }
+    if (nbytes >= 4)
+    {
+        uint32_t d;
+        memcpy(&d, p, 4);
+        tail = (tail ^ d) * prime;
+        p += 4;
+        nbytes -= 4;
+    }
+    while (nbytes--)
+    {
+        tail = (tail ^ *p++) * prime;
+    }
+    a->v0 = v0;
+    a->v1 = v1;
+    a->tail = tail;
+}
+
+static inline uint64_t hash_acc_finish(const struct sse2_hash_acc *a)
+{
+    const uint64_t prime = 1099511628211ULL;
+    uint64_t lo0 = (uint64_t)_mm_cvtsi128_si64(a->v0);
+    uint64_t hi0 = (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(a->v0, 8));
+    uint64_t lo1 = (uint64_t)_mm_cvtsi128_si64(a->v1);
+    uint64_t hi1 = (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(a->v1, 8));
+    uint64_t h = a->tail ^ fmix64(lo0 ^ 0x243f6a8885a308d3ULL);
+    h = (h ^ fmix64(hi0 ^ 0x13198a2e03707344ULL)) * prime;
+    h = (h ^ fmix64(lo1 ^ 0xa4093822299f31d0ULL)) * prime;
+    h = (h ^ fmix64(hi1 ^ 0x082efa98ec4e6c89ULL)) * prime;
+    return fmix64(h);
+}
+
 static struct {
     HDC hdc;
-    int xd, yd, dw, dh, xs, ys, sw, sh;
+    int xd, yd, dw, dh, xs, ys, sw, sh, bpp;
+    BOOL top_down;
     uint64_t hash;
     BOOL valid;
 } dup_cache[8];
 static int dup_next;
 
-static uint64_t hash_dib_sparse(const BYTE *bits, int w, int h, int bpp)
+static BOOL hash_dib_rect_full(const BYTE *bits, const BITMAPINFOHEADER *bih,
+                               int xSrc, int ySrc, int SrcWidth, int SrcHeight,
+                               int bpp, BOOL top_down, uint64_t *out_hash)
 {
-    uint64_t hval = 14695981039346656037ULL;
-    size_t n_px = (size_t)w * (size_t)h;
-    size_t i;
-    if (bpp == 32)
+    int dib_w = bih->biWidth;
+    int dib_h = bih->biHeight < 0 ? -bih->biHeight : bih->biHeight;
+    size_t stride, row_bytes, px_bytes;
+    int y, mem_y0;
+    struct sse2_hash_acc acc;
+    if (dib_w <= 0 || dib_h <= 0 || SrcWidth <= 0 || SrcHeight <= 0) return FALSE;
+    if (xSrc < 0 || ySrc < 0 || xSrc > dib_w - SrcWidth || ySrc > dib_h - SrcHeight) return FALSE;
+    px_bytes = (size_t)(bpp >> 3);
+    stride = (((size_t)dib_w * (size_t)bpp + 31u) >> 5) << 2;
+    row_bytes = (size_t)SrcWidth * px_bytes;
+    mem_y0 = top_down ? (dib_h - ySrc - SrcHeight) : ySrc;
+    hash_acc_init(&acc,
+                  ((uint64_t)(unsigned)SrcWidth << 32) ^ (uint64_t)(unsigned)SrcHeight ^ (uint64_t)(top_down ? 1u : 0u),
+                  ((uint64_t)(unsigned)bpp << 32) ^ (uint64_t)row_bytes);
+    for (y = 0; y < SrcHeight; y++)
     {
-        const uint32_t *p = (const uint32_t *)bits;
-        for (i = 0; i < n_px; i += 97)
-        {
-            hval ^= p[i];
-            hval *= 1099511628211ULL;
-        }
+        const BYTE *row = bits + (size_t)(mem_y0 + y) * stride + (size_t)xSrc * px_bytes;
+        hash_acc_feed_sse2(&acc, row, row_bytes);
     }
-    else
-    {
-        size_t stride = ((size_t)w * 3 + 3) & ~(size_t)3;
-        size_t step_px = 97;
-        for (i = 0; i < n_px; i += step_px)
-        {
-            int y = (int)(i / (size_t)w), x = (int)(i % (size_t)w);
-            const BYTE *p = bits + (size_t)y * stride + (size_t)x * 3;
-            uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
-            hval ^= v;
-            hval *= 1099511628211ULL;
-        }
-    }
-    return hval;
+    *out_hash = hash_acc_finish(&acc);
+    return TRUE;
 }
 
 static BOOL check_dup_present(HDC hdc, int xDest, int yDest, int DestWidth, int DestHeight,
@@ -2603,18 +3071,23 @@ static BOOL check_dup_present(HDC hdc, int xDest, int yDest, int DestWidth, int 
                               const VOID *lpBits, const BITMAPINFO *lpbmi)
 {
     int bpp, i, slot = -1;
-    uint64_t h;
+    BOOL top_down;
+    uint64_t h = 0;
     if (!skip_dup || !lpBits || !lpbmi || SrcWidth <= 0 || SrcHeight <= 0) return FALSE;
     if (lpbmi->bmiHeader.biCompression != BI_RGB) return FALSE;
     bpp = lpbmi->bmiHeader.biBitCount;
     if (bpp != 24 && bpp != 32) return FALSE;
-    h = hash_dib_sparse((const BYTE *)lpBits, SrcWidth, SrcHeight, bpp);
+    top_down = (lpbmi->bmiHeader.biHeight < 0);
+    if (!hash_dib_rect_full((const BYTE *)lpBits, &lpbmi->bmiHeader,
+                            xSrc, ySrc, SrcWidth, SrcHeight, bpp, top_down, &h))
+        return FALSE;
     EnterCriticalSection(&lock);
     for (i = 0; i < 8; i++)
     {
         if (dup_cache[i].valid && dup_cache[i].hdc == hdc) { slot = i; break; }
     }
     if (slot >= 0 && dup_cache[slot].hash == h &&
+        dup_cache[slot].bpp == bpp && dup_cache[slot].top_down == top_down &&
         dup_cache[slot].xd == xDest && dup_cache[slot].yd == yDest &&
         dup_cache[slot].dw == DestWidth && dup_cache[slot].dh == DestHeight &&
         dup_cache[slot].xs == xSrc && dup_cache[slot].ys == ySrc &&
@@ -2629,6 +3102,8 @@ static BOOL check_dup_present(HDC hdc, int xDest, int yDest, int DestWidth, int 
     dup_cache[slot].dw = DestWidth; dup_cache[slot].dh = DestHeight;
     dup_cache[slot].xs = xSrc; dup_cache[slot].ys = ySrc;
     dup_cache[slot].sw = SrcWidth; dup_cache[slot].sh = SrcHeight;
+    dup_cache[slot].bpp = bpp;
+    dup_cache[slot].top_down = top_down;
     dup_cache[slot].hash = h;
     dup_cache[slot].valid = TRUE;
     LeaveCriticalSection(&lock);
@@ -3017,6 +3492,7 @@ static void *xtp_alloc_bitmap_chunked(unsigned char *res)
 
 static void install_xtp_atlas_fix(void)
 {
+    static volatile LONG xtp_atlas_done;
     static const unsigned char alloc_sig[20] = {
         0x40, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x68, 0x48,
         0x8B, 0x81, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8B,
@@ -3029,8 +3505,12 @@ static void install_xtp_atlas_fix(void)
 
     if (e && *e == '0')
         return;
+    if (InterlockedCompareExchange(&xtp_atlas_done, 0, 0))
+        return;
     xtp = GetModuleHandleA("ToolkitPro2410vc170x64U.dll");
     if (!xtp)
+        return;
+    if (InterlockedCompareExchange(&xtp_atlas_done, 1, 0) != 0)
         return;
 
     alloc_fn = (unsigned char *)GetProcAddress(xtp,
@@ -3089,6 +3569,122 @@ static void install_xtp_atlas_fix(void)
     if (debug)
         fprintf(stderr, "memdc_gl: installed CXTPImageManagerResource::AllocBitmap chunk-grow hook (%p -> %p)\n",
                 alloc_fn, (void *)xtp_alloc_bitmap_chunked);
+}
+
+/* ---- ToolkitPro task-panel animation / WM_PRINT preview elimination (MEMDC_GL_XTP_FAST_PANEL=0 disables) ---- */
+static int (*xtp_cbitmap_delete_obj)(void *cbitmap);
+static void (*xtp_enable_anim_tail)(void *panel, int a, int b);
+
+static void xtp_get_preview_bitmap_noop(void *self, void *wnd, void *bmp)
+{
+    (void)self; (void)wnd;
+    if (perf || perf_ui) InterlockedIncrement(&perf_xtp_prev);
+    if (bmp && xtp_cbitmap_delete_obj) xtp_cbitmap_delete_obj(bmp);
+}
+
+static void xtp_set_animation_off(unsigned char *panel, int anim)
+{
+    (void)anim;
+    if (!panel) return;
+    *(int *)(panel + 0x234) = 1; /* xtpTaskPanelAnimationNo */
+    *(int *)(panel + 0x230) = 0; /* m_bAnimation = FALSE */
+}
+
+static void xtp_enable_animation_off(unsigned char *panel, int enable)
+{
+    unsigned char *anim_obj;
+    (void)enable;
+    if (!panel) return;
+    anim_obj = *(unsigned char **)(panel + 0x1C8);
+    if (anim_obj) *(int *)(anim_obj + 0x28) = 0;
+    if (xtp_enable_anim_tail) xtp_enable_anim_tail(panel, 0, 0);
+}
+
+static BOOL write_abs_jmp(unsigned char *target, void *detour)
+{
+    unsigned char patch[12];
+    DWORD old_prot;
+    patch[0] = 0x48;
+    patch[1] = 0xB8;
+    *(void **)(patch + 2) = detour;
+    patch[10] = 0xFF;
+    patch[11] = 0xE0;
+    if (!VirtualProtect(target, sizeof(patch), PAGE_EXECUTE_READWRITE, &old_prot))
+        return FALSE;
+    memcpy(target, patch, sizeof(patch));
+    VirtualProtect(target, sizeof(patch), old_prot, &old_prot);
+    FlushInstructionCache(GetCurrentProcess(), target, sizeof(patch));
+    return TRUE;
+}
+
+static void install_xtp_panel_fix(void)
+{
+    static volatile LONG xtp_panel_done;
+    static const unsigned char gpb_sig[23] = {
+        0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,
+        0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xF0,
+        0x48, 0x81, 0xEC, 0x10, 0x01, 0x00, 0x00
+    };
+    static const unsigned char sa_sig[16] = {
+        0x89, 0x91, 0x34, 0x02, 0x00, 0x00, 0x4C, 0x8D,
+        0x81, 0x30, 0x02, 0x00, 0x00, 0x85, 0xD2, 0x75
+    };
+    static const unsigned char ea_sig[16] = {
+        0x48, 0x8B, 0x81, 0xC8, 0x01, 0x00, 0x00, 0x45,
+        0x33, 0xC0, 0x89, 0x50, 0x28, 0x33, 0xD2, 0xE9
+    };
+    HMODULE xtp;
+    unsigned char *gpb_fn, *sa_fn, *ea_fn;
+
+    if (!xtp_fast_panel)
+        return;
+    if (InterlockedCompareExchange(&xtp_panel_done, 0, 0))
+        return;
+    xtp = GetModuleHandleA("ToolkitPro2410vc170x64U.dll");
+    if (!xtp)
+        return;
+    if (InterlockedCompareExchange(&xtp_panel_done, 1, 0) != 0)
+        return;
+
+    gpb_fn = (unsigned char *)GetProcAddress(xtp,
+        "?GetPreviewBitmap@CXTPTaskPanelGroupItem@@AEAAXPEAVCWnd@@AEAVCBitmap@@@Z");
+    sa_fn = (unsigned char *)GetProcAddress(xtp,
+        "?SetAnimation@CXTPTaskPanel@@QEAAXW4XTPTaskPanelAnimation@@@Z");
+    ea_fn = (unsigned char *)GetProcAddress(xtp,
+        "?EnableAnimation@CXTPTaskPanel@@QEAAXH@Z");
+
+    if (gpb_fn && memcmp(gpb_fn, gpb_sig, sizeof(gpb_sig)) == 0 &&
+        gpb_fn[0x2E] == 0x49 && gpb_fn[0x2F] == 0x8B && gpb_fn[0x30] == 0xC8 && gpb_fn[0x31] == 0xE8)
+    {
+        xtp_cbitmap_delete_obj = (int (*)(void *))xtp_decode_rel32(gpb_fn + 0x31);
+        if (write_abs_jmp(gpb_fn, (void *)xtp_get_preview_bitmap_noop) && debug)
+            fprintf(stderr, "memdc_gl: hooked CXTPTaskPanelGroupItem::GetPreviewBitmap (%p)\n", gpb_fn);
+    }
+    else
+    {
+        fprintf(stderr, "memdc_gl: ToolkitPro GetPreviewBitmap signature mismatch, skipping\n");
+    }
+
+    if (sa_fn && memcmp(sa_fn, sa_sig, sizeof(sa_sig)) == 0)
+    {
+        if (write_abs_jmp(sa_fn, (void *)xtp_set_animation_off) && debug)
+            fprintf(stderr, "memdc_gl: hooked CXTPTaskPanel::SetAnimation (%p)\n", sa_fn);
+    }
+    else
+    {
+        fprintf(stderr, "memdc_gl: ToolkitPro SetAnimation signature mismatch, skipping\n");
+    }
+
+    if (ea_fn && memcmp(ea_fn, ea_sig, sizeof(ea_sig)) == 0)
+    {
+        xtp_enable_anim_tail = (void (*)(void *, int, int))xtp_decode_rel32(ea_fn + 0x0F);
+        if (write_abs_jmp(ea_fn, (void *)xtp_enable_animation_off) && debug)
+            fprintf(stderr, "memdc_gl: hooked CXTPTaskPanel::EnableAnimation (%p)\n", ea_fn);
+    }
+    else
+    {
+        fprintf(stderr, "memdc_gl: ToolkitPro EnableAnimation signature mismatch, skipping\n");
+    }
 }
 
 /* Record the thread for the FLS callback (only threads that ever made a context current). */
@@ -3193,56 +3789,119 @@ static void (APIENTRY *r_glDrawPixels)(GLsizei, GLsizei, GLenum, GLenum, const v
 static void (APIENTRY *r_glEnable)(GLenum);
 static void (APIENTRY *r_glDisable)(GLenum);
 
-#define MEMDC_STRIP_ROWS 16
+#define MEMDC_TILE_W 64
+#define MEMDC_TILE_H 32
 
-/* Hash every pixel: skipping words hides thin GDI lines, which copy_back then erases. Four independent lanes keep
- * the multiplications from waiting on each other (a Draft window is 16 MB, hashed twice per update). */
-static uint64_t hash_memdc_strip(const BYTE *base, int stride, int y0, int rows, int row_bytes)
+/* Hash every pixel of one tile band [y0, y0 + rows) in linear row-major memory order so hardware prefetching
+ * stays sequential across the entire 16 MB DIB while producing exact 2D per-tile fingerprints. */
+static void memdc_hash_tile_band(const BYTE *base, int stride, int w, int y0, int rows,
+                                 int ntx, int ty, uint64_t *out_hashes)
 {
-    const uint64_t prime = 1099511628211ULL;
-    uint64_t h0 = 14695981039346656037ULL, h1 = h0 ^ 1, h2 = h0 ^ 2, h3 = h0 ^ 3;
-    int r, n64 = row_bytes >> 3;
+    struct sse2_hash_acc stack_acc[256];
+    struct sse2_hash_acc *acc = (ntx <= 256) ? stack_acc : malloc((size_t)ntx * sizeof(*acc));
+    int tx, r;
+    if (!acc) return;
+    for (tx = 0; tx < ntx; tx++)
+    {
+        uint64_t s0 = ((uint64_t)(unsigned)tx << 32) ^ (uint64_t)(unsigned)ty ^ 0x100000001b3ULL;
+        uint64_t s1 = ((uint64_t)(unsigned)rows << 32) ^ (uint64_t)(unsigned)w ^ 0xcbf29ce484222325ULL;
+        hash_acc_init(&acc[tx], s0, s1);
+    }
     for (r = 0; r < rows; r++)
     {
-        const uint64_t *p = (const uint64_t *)(base + (size_t)(y0 + r) * (size_t)stride);
-        int i = 0;
-        for (; i + 4 <= n64; i += 4)
+        const BYTE *row = base + (size_t)(y0 + r) * (size_t)stride;
+        for (tx = 0; tx < ntx; tx++)
         {
-            h0 = (h0 ^ p[i]) * prime;
-            h1 = (h1 ^ p[i + 1]) * prime;
-            h2 = (h2 ^ p[i + 2]) * prime;
-            h3 = (h3 ^ p[i + 3]) * prime;
+            int x0 = tx * MEMDC_TILE_W;
+            int tw = (x0 + MEMDC_TILE_W <= w) ? MEMDC_TILE_W : (w - x0);
+            hash_acc_feed_sse2(&acc[tx], row + (size_t)x0 * 4, (size_t)tw * 4);
         }
-        for (; i < n64; i++) h0 = (h0 ^ p[i]) * prime;
-        if (row_bytes & 4)   /* odd width: last 32-bit pixel */
-            h0 = (h0 ^ *(const uint32_t *)(p + n64)) * prime;
     }
-    h0 = (h0 ^ h1) * prime;
-    h0 = (h0 ^ h2) * prime;
-    return (h0 ^ h3) * prime;
+    for (tx = 0; tx < ntx; tx++)
+        out_hashes[tx] = hash_acc_finish(&acc[tx]);
+    if (acc != stack_acc) free(acc);
 }
 
-static void memdc_update_strip_hashes(struct memdc *md, const BYTE *base, int stride, int w, int h)
+static BOOL memdc_ensure_tile_buf(struct memdc *md, int ntx, int nty)
 {
-    int ns = (h + MEMDC_STRIP_ROWS - 1) / MEMDC_STRIP_ROWS;
-    int s, row_bytes = w * 4;
-    if (ns <= 0) return;
-    if (ns > md->n_strips)
+    int nt = ntx * nty;
+    if (nt <= 0) return FALSE;
+    if (nt > md->n_tiles)
     {
-        uint64_t *nh = realloc(md->strip_hashes, (size_t)ns * sizeof(uint64_t));
-        if (!nh) return;
-        md->strip_hashes = nh;
-        md->n_strips = ns;
+        uint64_t *nh = realloc(md->tile_hashes, (size_t)nt * sizeof(uint64_t));
+        if (!nh) return FALSE;
+        md->tile_hashes = nh;
+        md->n_tiles = nt;
     }
-    for (s = 0; s < ns; s++)
+    return TRUE;
+}
+
+static void memdc_update_all_tile_hashes(struct memdc *md, const BYTE *base, int stride, int w, int h)
+{
+    int ntx = (w + MEMDC_TILE_W - 1) / MEMDC_TILE_W;
+    int nty = (h + MEMDC_TILE_H - 1) / MEMDC_TILE_H;
+    int ty;
+    if (!memdc_ensure_tile_buf(md, ntx, nty)) return;
+    for (ty = 0; ty < nty; ty++)
     {
-        int y0 = s * MEMDC_STRIP_ROWS;
-        int rows = (y0 + MEMDC_STRIP_ROWS <= h) ? MEMDC_STRIP_ROWS : (h - y0);
-        md->strip_hashes[s] = hash_memdc_strip(base, stride, y0, rows, row_bytes);
+        int y0 = ty * MEMDC_TILE_H;
+        int rows = (y0 + MEMDC_TILE_H <= h) ? MEMDC_TILE_H : (h - y0);
+        memdc_hash_tile_band(base, stride, w, y0, rows, ntx, ty, md->tile_hashes + (size_t)ty * (size_t)ntx);
     }
+    md->tile_nx = ntx;
+    md->tile_ny = nty;
     md->hash_w = w;
     md->hash_h = h;
     md->seeded_once = TRUE;
+}
+
+static void memdc_update_tile_rect_hashes(struct memdc *md, const BYTE *base, int stride, int w, int h,
+                                          int x0, int y0, int x1, int y1)
+{
+    int ntx = md->tile_nx, nty = md->tile_ny;
+    int tx0, tx1, ty0, ty1, ty, tx, r;
+    struct sse2_hash_acc stack_acc[256];
+    struct sse2_hash_acc *acc;
+    int span_x;
+    if (!md->tile_hashes || ntx <= 0 || nty <= 0) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    if (x1 <= x0 || y1 <= y0) return;
+    tx0 = x0 / MEMDC_TILE_W;
+    tx1 = (x1 - 1) / MEMDC_TILE_W;
+    ty0 = y0 / MEMDC_TILE_H;
+    ty1 = (y1 - 1) / MEMDC_TILE_H;
+    if (tx1 >= ntx) tx1 = ntx - 1;
+    if (ty1 >= nty) ty1 = nty - 1;
+    span_x = tx1 - tx0 + 1;
+    acc = (span_x <= 256) ? stack_acc : malloc((size_t)span_x * sizeof(*acc));
+    if (!acc) return;
+    for (ty = ty0; ty <= ty1; ty++)
+    {
+        int by0 = ty * MEMDC_TILE_H;
+        int rows = (by0 + MEMDC_TILE_H <= h) ? MEMDC_TILE_H : (h - by0);
+        for (tx = tx0; tx <= tx1; tx++)
+        {
+            uint64_t s0 = ((uint64_t)(unsigned)tx << 32) ^ (uint64_t)(unsigned)ty ^ 0x100000001b3ULL;
+            uint64_t s1 = ((uint64_t)(unsigned)rows << 32) ^ (uint64_t)(unsigned)w ^ 0xcbf29ce484222325ULL;
+            hash_acc_init(&acc[tx - tx0], s0, s1);
+        }
+        for (r = 0; r < rows; r++)
+        {
+            const BYTE *row = base + (size_t)(by0 + r) * (size_t)stride;
+            for (tx = tx0; tx <= tx1; tx++)
+            {
+                int bx0 = tx * MEMDC_TILE_W;
+                int tw = (bx0 + MEMDC_TILE_W <= w) ? MEMDC_TILE_W : (w - bx0);
+                hash_acc_feed_sse2(&acc[tx - tx0], row + (size_t)bx0 * 4, (size_t)tw * 4);
+            }
+        }
+        for (tx = tx0; tx <= tx1; tx++)
+            md->tile_hashes[(size_t)ty * (size_t)ntx + (size_t)tx] = hash_acc_finish(&acc[tx - tx0]);
+    }
+    if (acc != stack_acc) free(acc);
 }
 
 /* Framebuffer and buffer object functions for the two transfers below (loaded with a context current). */
@@ -3298,14 +3957,16 @@ static struct rc_state *cur_rc_state(void)
     return st ? st->rcs : NULL;
 }
 
-/* Writes bitmap rows [y, y + rows) into the current draw buffer through a texture that is kept and reused.
- * WineMetalGL's glDrawPixels hashes its image byte by byte (16 MB: 15 ms and more) and then keeps a texture for each
- * distinct image, up to 512 per context, which in Draft can grow to gigabytes.
+/* Writes bitmap rectangle [x, x + rw) x [y, y + rh) into the current draw buffer through a texture that is kept
+ * and reused. WineMetalGL's glDrawPixels hashes its image byte by byte (16 MB: 15 ms and more) and then keeps a
+ * texture for each distinct image, up to 512 per context, which in Draft can grow to gigabytes.
  * The caller has reset the unpack state and disabled the scissor test; draw framebuffer 0 is bound. */
-static BOOL seed_rows_by_texture(int w, int h, int y, int rows, const BYTE *pixels, int stride)
+static BOOL seed_rect_by_texture(int w, int h, int x, int y, int rw, int rh, const BYTE *base, int stride)
 {
     struct rc_state *rcs = tex_seed ? cur_rc_state() : NULL;
+    const BYTE *pixels = base + (size_t)y * (size_t)stride + (size_t)x * 4;
     GLint old_tex = 0, old_read = 0;
+    GLint row_len = (stride == rw * 4) ? 0 : (stride / 4);
     BOOL ok;
 
     if (!rcs || !xfer_ready()) return FALSE;
@@ -3331,10 +3992,10 @@ static BOOL seed_rows_by_texture(int w, int h, int y, int rows, const BYTE *pixe
     }
     if (ok)
     {
-        r_glPixelStorei(0x0CF2 /* GL_UNPACK_ROW_LENGTH */, stride / 4);
-        r_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, w, rows, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
-        r_glPixelStorei(0x0CF2, 0);
-        xf.BlitFramebuffer(0, y, w, y + rows, 0, y, w, y + rows, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (row_len) r_glPixelStorei(0x0CF2 /* GL_UNPACK_ROW_LENGTH */, row_len);
+        r_glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, rw, rh, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
+        if (row_len) r_glPixelStorei(0x0CF2, 0);
+        xf.BlitFramebuffer(x, y, x + rw, y + rh, x, y, x + rw, y + rh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         ok = r_glGetError() == GL_NO_ERROR;
     }
     xf.BindFramebuffer(GL_READ_FRAMEBUFFER_, (GLuint)old_read);
@@ -3348,28 +4009,32 @@ static BOOL seed_rows_by_texture(int w, int h, int y, int rows, const BYTE *pixe
     return ok;
 }
 
-static void seed_rows(void (APIENTRY *win_pos)(GLint, GLint), int w, int h, int y, int rows,
+static void seed_rect(void (APIENTRY *win_pos)(GLint, GLint), int w, int h, int x, int y, int rw, int rh,
                       const BYTE *base, int stride)
 {
-    const BYTE *pixels = base + (size_t)y * (size_t)stride;
-    if (seed_rows_by_texture(w, h, y, rows, pixels, stride)) return;
-    r_glPixelStorei(0x0CF2 /* GL_UNPACK_ROW_LENGTH */, stride / 4);
-    win_pos(0, y);
-    r_glDrawPixels(w, rows, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
-    r_glPixelStorei(0x0CF2, 0);
+    const BYTE *pixels = base + (size_t)y * (size_t)stride + (size_t)x * 4;
+    GLint row_len = (stride == rw * 4) ? 0 : (stride / 4);
+    if (rw <= 0 || rh <= 0) return;
+    if (seed_rect_by_texture(w, h, x, y, rw, rh, base, stride)) return;
+    if (row_len) r_glPixelStorei(0x0CF2 /* GL_UNPACK_ROW_LENGTH */, row_len);
+    win_pos(x, y);
+    r_glDrawPixels(rw, rh, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
+    if (row_len) r_glPixelStorei(0x0CF2, 0);
 }
 
-/* Reads rows [y, y + rows) of the read buffer into a 32-bit bitmap. Into a pixel buffer, WineMetalGL swaps red and
- * blue on the GPU; into plain memory it allocates and copies the image twice more and swaps on the CPU.
- * The caller has reset the pack state; no pack buffer is bound. */
-static void read_rows(int w, int y, int rows, BYTE *dst, int stride)
+/* Reads rectangle [x, x + rw) x [y, y + rh) of the read buffer into a 32-bit bitmap. Into a pixel buffer,
+ * WineMetalGL swaps red and blue on the GPU; into plain memory it allocates and copies the image twice more and
+ * swaps on the CPU. The caller has reset the pack state; no pack buffer is bound. */
+static void read_rect(int x, int y, int rw, int rh, BYTE *dst, int stride)
 {
     struct rc_state *rcs = pbo_read && is_wmgl ? cur_rc_state() : NULL;
-    size_t row_bytes = (size_t)w * 4, size = row_bytes * (size_t)rows;
+    size_t row_bytes = (size_t)rw * 4, size = row_bytes * (size_t)rh;
+    BYTE *rect_dst = dst + (size_t)y * (size_t)stride + (size_t)x * 4;
     const BYTE *src;
     BOOL ok = FALSE;
     int r;
 
+    if (rw <= 0 || rh <= 0) return;
     if (rcs && size >= 262144 && xfer_ready())
     {
         r_glGetError();
@@ -3380,14 +4045,14 @@ static void read_rows(int w, int y, int rows, BYTE *dst, int stride)
             xf.BufferData(GL_PIXEL_PACK_BUFFER_, (ptrdiff_t)size, NULL, 0x88E1 /* GL_STREAM_READ */);
             rcs->read_pbo_size = size;
         }
-        r_glReadPixels(0, y, w, rows, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+        r_glReadPixels(x, y, rw, rh, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
         src = r_glGetError() == GL_NO_ERROR
                   ? xf.MapBufferRange(GL_PIXEL_PACK_BUFFER_, 0, (ptrdiff_t)size, 0x0001 /* GL_MAP_READ_BIT */)
                   : NULL;
         if (src)
         {
-            if ((size_t)stride == row_bytes) memcpy(dst, src, size);
-            else for (r = 0; r < rows; r++) memcpy(dst + (size_t)r * (size_t)stride, src + (size_t)r * row_bytes, row_bytes);
+            if (x == 0 && (size_t)stride == row_bytes) memcpy(rect_dst, src, size);
+            else for (r = 0; r < rh; r++) memcpy(rect_dst + (size_t)r * (size_t)stride, src + (size_t)r * row_bytes, row_bytes);
             ok = xf.UnmapBuffer(GL_PIXEL_PACK_BUFFER_);
         }
         xf.BindBuffer(GL_PIXEL_PACK_BUFFER_, 0);
@@ -3397,17 +4062,21 @@ static void read_rows(int w, int y, int rows, BYTE *dst, int stride)
         fprintf(stderr, "memdc_gl: bitmap read through a pixel buffer failed; using glReadPixels directly\n");
         fflush(stderr);
     }
-    r_glPixelStorei(GL_PACK_ROW_LENGTH_, stride / 4);
-    r_glReadPixels(0, y, w, rows, GL_BGRA, GL_UNSIGNED_BYTE, dst);
-    r_glPixelStorei(GL_PACK_ROW_LENGTH_, 0);
+    if ((size_t)stride != row_bytes) r_glPixelStorei(GL_PACK_ROW_LENGTH_, stride / 4);
+    r_glReadPixels(x, y, rw, rh, GL_BGRA, GL_UNSIGNED_BYTE, rect_dst);
+    if ((size_t)stride != row_bytes) r_glPixelStorei(GL_PACK_ROW_LENGTH_, 0);
 }
+
+#define MAX_SEED_RECTS 16
+struct tile_rect { int tx0, tx1, ty0, ty1; };
 
 /* Seed a WineMetalGL memory-DC helper window from the memory DC's existing GDI bitmap pixels. */
 static void seed_memdc(struct memdc *md)
 {
     HGDIOBJ obj;
     DIBSECTION ds;
-    int w, h, y_upload = 0, h_upload;
+    int w, h, ntx, nty, n_rects = 0, i;
+    struct tile_rect rects[MAX_SEED_RECTS];
     const BYTE *base;
     int stride;
     void (APIENTRY *win_pos)(GLint, GLint);
@@ -3419,6 +4088,8 @@ static void seed_memdc(struct memdc *md)
     GLint align = 4, row_len = 0, skip_rows = 0, skip_px = 0;
     GLint cmask[4] = { 1, 1, 1, 1 };
     GLboolean en_scissor = 0, en_depth = 0, en_stencil = 0, en_blend = 0, en_logic = 0;
+    BOOL partial_done = FALSE;
+    int64_t uploaded_px = 0;
     LARGE_INTEGER t0, t1;
 
     if (!is_wmgl || !md || !md->wnd || !md->hdc) return;
@@ -3437,137 +4108,118 @@ static void seed_memdc(struct memdc *md)
     if (perf) { InterlockedIncrement(&perf_seed_calls); QueryPerformanceCounter(&t0); }
     stride = ds.dsBm.bmWidthBytes;
     base = (const BYTE *)ds.dsBm.bmBits + (size_t)(ds.dsBm.bmHeight - h) * (size_t)stride;
-    h_upload = h;
+    ntx = (w + MEMDC_TILE_W - 1) / MEMDC_TILE_W;
+    nty = (h + MEMDC_TILE_H - 1) / MEMDC_TILE_H;
 
-    if (lazy_memdc && md->seeded_once && md->hash_w == w && md->hash_h == h && md->strip_hashes)
+    if (lazy_memdc && md->seeded_once && md->hash_w == w && md->hash_h == h &&
+        md->tile_hashes && md->tile_nx == ntx && md->tile_ny == nty)
     {
-        int ns = (h + MEMDC_STRIP_ROWS - 1) / MEMDC_STRIP_ROWS;
-        int s, first_dirty = -1, last_dirty = -1;
-        int row_bytes = w * 4;
-        BYTE dirty_map[512];
-        BOOL use_runs = (ns <= (int)sizeof(dirty_map));
-        if (use_runs) memset(dirty_map, 0, (size_t)ns);
-        for (s = 0; s < ns; s++)
+        int n_tiles = ntx * nty;
+        BYTE dirty_stack[4096];
+        uint64_t row_hashes_stack[256];
+        BYTE *dirty_tiles = (n_tiles <= (int)sizeof(dirty_stack)) ? dirty_stack : malloc((size_t)n_tiles);
+        uint64_t *row_hashes = (ntx <= 256) ? row_hashes_stack : malloc((size_t)ntx * sizeof(uint64_t));
+        if (dirty_tiles && row_hashes)
         {
-            int y0 = s * MEMDC_STRIP_ROWS;
-            int rows = (y0 + MEMDC_STRIP_ROWS <= h) ? MEMDC_STRIP_ROWS : (h - y0);
-            uint64_t hv = hash_memdc_strip(base, stride, y0, rows, row_bytes);
-            if (hv != md->strip_hashes[s])
+            int ty, tx, dirty_count = 0;
+            int tx_min = ntx, tx_max = -1, ty_min = nty, ty_max = -1;
+            int bbox_tiles;
+            BOOL overflow = FALSE;
+
+            memset(dirty_tiles, 0, (size_t)n_tiles);
+            for (ty = 0; ty < nty; ty++)
             {
-                md->strip_hashes[s] = hv;
-                if (use_runs) dirty_map[s] = 1;
-                if (first_dirty < 0) first_dirty = s;
-                last_dirty = s;
-            }
-        }
-        if (first_dirty < 0)
-        {
-            md->gl_dirty = FALSE;
-            md->dirty_full = FALSE;
-            SetRectEmpty(&md->dirty_rect);
-            if (perf)
-            {
-                QueryPerformanceCounter(&t1);
-                InterlockedIncrement(&perf_seed_skipped);
-                InterlockedExchangeAdd64(&perf_seed_qpc, t1.QuadPart - t0.QuadPart);
-            }
-            return;
-        }
-        /* Merge isolated 1-strip clean gaps to avoid excessive glDrawPixels calls. */
-        if (use_runs)
-        {
-            for (s = first_dirty + 1; s < last_dirty; s++)
-                if (!dirty_map[s] && dirty_map[s - 1] && dirty_map[s + 1]) dirty_map[s] = 1;
-        }
-        y_upload = first_dirty * MEMDC_STRIP_ROWS;
-        h_upload = (last_dirty + 1) * MEMDC_STRIP_ROWS - y_upload;
-        if (y_upload + h_upload > h) h_upload = h - y_upload;
-
-        /* Multi-run upload when use_runs has clean gaps inside [first_dirty..last_dirty]. */
-        if (use_runs)
-        {
-            int total_rows = 0, run_start = -1;
-            win_pos = (void *)r_GetProcAddress("glWindowPos2i");
-            if (!win_pos) return;
-            is_enabled = (void *)r_GetProcAddress("glIsEnabled");
-            color_mask = (void *)r_GetProcAddress("glColorMask");
-
-            r_glGetIntegerv(GL_DRAW_BUFFER, &draw_buf);
-            r_glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &draw_fb);
-            r_glGetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &unpack_buf);
-            r_glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
-            r_glGetIntegerv(0x0CF2 /* GL_UNPACK_ROW_LENGTH */, &row_len);
-            r_glGetIntegerv(0x0CF3 /* GL_UNPACK_SKIP_ROWS */, &skip_rows);
-            r_glGetIntegerv(0x0CF4 /* GL_UNPACK_SKIP_PIXELS */, &skip_px);
-            r_glGetIntegerv(0x0C23 /* GL_COLOR_WRITEMASK */, cmask);
-            if (is_enabled)
-            {
-                en_scissor = is_enabled(0x0C11);
-                en_depth   = is_enabled(0x0B71);
-                en_stencil = is_enabled(0x0B90);
-                en_blend   = is_enabled(0x0BE2);
-                en_logic   = is_enabled(0x0BF2);
-            }
-            r_glGetError();
-
-            if (draw_fb && (bind_fb = (void *)r_GetProcAddress("glBindFramebuffer"))) bind_fb(0x8CA9, 0);
-            if (unpack_buf && (bind_buf = (void *)r_GetProcAddress("glBindBuffer"))) bind_buf(0x88EC, 0);
-            if (en_scissor) r_glDisable(0x0C11);
-            if (en_depth)   r_glDisable(0x0B71);
-            if (en_stencil) r_glDisable(0x0B90);
-            if (en_blend)   r_glDisable(0x0BE2);
-            if (en_logic)   r_glDisable(0x0BF2);
-            if (color_mask) color_mask(1, 1, 1, 1);
-
-            GdiFlush();
-            r_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-            r_glPixelStorei(0x0CF2, 0);
-            r_glPixelStorei(0x0CF3, 0);
-            r_glPixelStorei(0x0CF4, 0);
-            r_glDrawBuffer(draw_buf);
-
-            for (s = first_dirty; s <= last_dirty + 1; s++)
-            {
-                BOOL is_d = (s <= last_dirty) && dirty_map[s];
-                if (is_d && run_start < 0)
-                    run_start = s;
-                else if (!is_d && run_start >= 0)
+                int y0 = ty * MEMDC_TILE_H;
+                int rows = (y0 + MEMDC_TILE_H <= h) ? MEMDC_TILE_H : (h - y0);
+                uint64_t *prev = md->tile_hashes + (size_t)ty * (size_t)ntx;
+                BYTE *drow = dirty_tiles + (size_t)ty * (size_t)ntx;
+                memdc_hash_tile_band(base, stride, w, y0, rows, ntx, ty, row_hashes);
+                for (tx = 0; tx < ntx; tx++)
                 {
-                    int ry = run_start * MEMDC_STRIP_ROWS;
-                    int rh = s * MEMDC_STRIP_ROWS - ry;
-                    if (ry + rh > h) rh = h - ry;
-                    seed_rows(win_pos, w, h, ry, rh, base, stride);
-                    total_rows += rh;
-                    run_start = -1;
+                    if (row_hashes[tx] != prev[tx])
+                    {
+                        prev[tx] = row_hashes[tx];
+                        drow[tx] = 1;
+                        dirty_count++;
+                        if (tx < tx_min) tx_min = tx;
+                        if (tx > tx_max) tx_max = tx;
+                        if (ty < ty_min) ty_min = ty;
+                        if (ty > ty_max) ty_max = ty;
+                    }
                 }
             }
 
-            r_glDrawBuffer(draw_buf);
-            r_glPixelStorei(GL_UNPACK_ALIGNMENT, align);
-            r_glPixelStorei(0x0CF2, row_len);
-            r_glPixelStorei(0x0CF3, skip_rows);
-            r_glPixelStorei(0x0CF4, skip_px);
-            if (color_mask) color_mask(cmask[0] != 0, cmask[1] != 0, cmask[2] != 0, cmask[3] != 0);
-            if (en_scissor) r_glEnable(0x0C11);
-            if (en_depth)   r_glEnable(0x0B71);
-            if (en_stencil) r_glEnable(0x0B90);
-            if (en_blend)   r_glEnable(0x0BE2);
-            if (en_logic)   r_glEnable(0x0BF2);
-            if (bind_fb) bind_fb(0x8CA9, draw_fb);
-            if (bind_buf) bind_buf(0x88EC, unpack_buf);
-            r_glGetError();
-            md->gl_dirty = FALSE;
-            md->dirty_full = FALSE;
-            SetRectEmpty(&md->dirty_rect);
-            if (perf)
+            if (dirty_count == 0)
             {
-                if (total_rows < h) InterlockedIncrement(&perf_seed_partial);
-                QueryPerformanceCounter(&t1);
-                InterlockedExchangeAdd64(&perf_seed_qpc, t1.QuadPart - t0.QuadPart);
+                if (dirty_tiles != dirty_stack) free(dirty_tiles);
+                if (row_hashes != row_hashes_stack) free(row_hashes);
+                md->gl_dirty = FALSE;
+                md->dirty_full = FALSE;
+                SetRectEmpty(&md->dirty_rect);
+                if (perf)
+                {
+                    QueryPerformanceCounter(&t1);
+                    InterlockedIncrement(&perf_seed_skipped);
+                    InterlockedExchangeAdd64(&perf_seed_qpc, t1.QuadPart - t0.QuadPart);
+                }
+                return;
             }
-            return;
+
+            bbox_tiles = (tx_max - tx_min + 1) * (ty_max - ty_min + 1);
+            if (dirty_count * 10 >= bbox_tiles * 6)
+            {
+                rects[0].tx0 = tx_min; rects[0].tx1 = tx_max + 1;
+                rects[0].ty0 = ty_min; rects[0].ty1 = ty_max + 1;
+                n_rects = 1;
+            }
+            else
+            {
+                for (ty = ty_min; ty <= ty_max && !overflow; ty++)
+                {
+                    BYTE *drow = dirty_tiles + (size_t)ty * (size_t)ntx;
+                    /* Bridge isolated 1-tile horizontal clean gaps to cut upload call count. */
+                    for (tx = tx_min + 1; tx < tx_max; tx++)
+                        if (!drow[tx] && drow[tx - 1] && drow[tx + 1]) drow[tx] = 1;
+                    tx = tx_min;
+                    while (tx <= tx_max)
+                    {
+                        int sx0, sx1, merged = 0;
+                        while (tx <= tx_max && !drow[tx]) tx++;
+                        if (tx > tx_max) break;
+                        sx0 = tx;
+                        while (tx <= tx_max && drow[tx]) tx++;
+                        sx1 = tx;
+                        for (i = 0; i < n_rects; i++)
+                        {
+                            if (rects[i].ty1 == ty && rects[i].tx0 == sx0 && rects[i].tx1 == sx1)
+                            {
+                                rects[i].ty1 = ty + 1;
+                                merged = 1;
+                                break;
+                            }
+                        }
+                        if (!merged)
+                        {
+                            if (n_rects >= MAX_SEED_RECTS) { overflow = TRUE; break; }
+                            rects[n_rects].tx0 = sx0;
+                            rects[n_rects].tx1 = sx1;
+                            rects[n_rects].ty0 = ty;
+                            rects[n_rects].ty1 = ty + 1;
+                            n_rects++;
+                        }
+                    }
+                }
+                if (overflow)
+                {
+                    rects[0].tx0 = tx_min; rects[0].tx1 = tx_max + 1;
+                    rects[0].ty0 = ty_min; rects[0].ty1 = ty_max + 1;
+                    n_rects = 1;
+                }
+            }
+            partial_done = TRUE;
         }
-        if (perf && h_upload < h) InterlockedIncrement(&perf_seed_partial);
+        if (dirty_tiles && dirty_tiles != dirty_stack) free(dirty_tiles);
+        if (row_hashes && row_hashes != row_hashes_stack) free(row_hashes);
     }
 
     win_pos = (void *)r_GetProcAddress("glWindowPos2i");
@@ -3608,7 +4260,26 @@ static void seed_memdc(struct memdc *md)
     r_glPixelStorei(0x0CF3, 0);
     r_glPixelStorei(0x0CF4, 0);
     r_glDrawBuffer(lazy_memdc ? draw_buf : 0x0408 /* GL_FRONT_AND_BACK */);
-    seed_rows(win_pos, w, h, y_upload, h_upload, base, stride);
+
+    if (partial_done)
+    {
+        for (i = 0; i < n_rects; i++)
+        {
+            int rx = rects[i].tx0 * MEMDC_TILE_W;
+            int ry = rects[i].ty0 * MEMDC_TILE_H;
+            int rw = rects[i].tx1 * MEMDC_TILE_W - rx;
+            int rh = rects[i].ty1 * MEMDC_TILE_H - ry;
+            if (rx + rw > w) rw = w - rx;
+            if (ry + rh > h) rh = h - ry;
+            seed_rect(win_pos, w, h, rx, ry, rw, rh, base, stride);
+            uploaded_px += (int64_t)rw * (int64_t)rh;
+        }
+    }
+    else
+    {
+        seed_rect(win_pos, w, h, 0, 0, w, h, base, stride);
+        uploaded_px = (int64_t)w * (int64_t)h;
+    }
 
     r_glDrawBuffer(draw_buf);
     r_glPixelStorei(GL_UNPACK_ALIGNMENT, align);
@@ -3624,11 +4295,15 @@ static void seed_memdc(struct memdc *md)
     if (bind_fb) bind_fb(0x8CA9, draw_fb);
     if (bind_buf) bind_buf(0x88EC, unpack_buf);
     r_glGetError();
-    if (lazy_memdc && (!md->seeded_once || md->hash_w != w || md->hash_h != h))
-        memdc_update_strip_hashes(md, base, stride, w, h);
+    if (lazy_memdc && !partial_done)
+        memdc_update_all_tile_hashes(md, base, stride, w, h);
     md->gl_dirty = FALSE;
+    md->dirty_full = FALSE;
+    SetRectEmpty(&md->dirty_rect);
     if (perf)
     {
+        if (partial_done && uploaded_px < (int64_t)w * (int64_t)h)
+            InterlockedIncrement(&perf_seed_partial);
         QueryPerformanceCounter(&t1);
         InterlockedExchangeAdd64(&perf_seed_qpc, t1.QuadPart - t0.QuadPart);
     }
@@ -3686,33 +4361,27 @@ static void copy_back(struct memdc *md, int caller)
             !md->dirty_full && md->seeded_once && md->hash_w == w && md->hash_h == h &&
             !IsRectEmpty(&md->dirty_rect))
         {
+            int x0 = md->dirty_rect.left < 0 ? 0 : md->dirty_rect.left;
             int y0 = md->dirty_rect.top < 0 ? 0 : md->dirty_rect.top;
+            int x1 = md->dirty_rect.right > w ? w : md->dirty_rect.right;
             int y1 = md->dirty_rect.bottom > h ? h : md->dirty_rect.bottom;
-            if (y1 > y0 && (y1 - y0) * 10 < h * 7)
+            if (x1 > x0 && y1 > y0 && (int64_t)(x1 - x0) * (y1 - y0) * 10 < (int64_t)w * h * 7)
             {
-                int s0 = y0 / MEMDC_STRIP_ROWS;
-                int s1 = (y1 - 1) / MEMDC_STRIP_ROWS;
-                int s, row_bytes = w * 4;
-                read_rows(w, y0, y1 - y0, dst + (size_t)y0 * (size_t)ds.dsBm.bmWidthBytes, ds.dsBm.bmWidthBytes);
-                for (s = s0; s <= s1 && s < md->n_strips; s++)
-                {
-                    int sy0 = s * MEMDC_STRIP_ROWS;
-                    int rows = (sy0 + MEMDC_STRIP_ROWS <= h) ? MEMDC_STRIP_ROWS : (h - sy0);
-                    md->strip_hashes[s] = hash_memdc_strip(dst, ds.dsBm.bmWidthBytes, sy0, rows, row_bytes);
-                }
+                read_rect(x0, y0, x1 - x0, y1 - y0, dst, ds.dsBm.bmWidthBytes);
+                memdc_update_tile_rect_hashes(md, dst, ds.dsBm.bmWidthBytes, w, h, x0, y0, x1, y1);
             }
             else
             {
-                read_rows(w, 0, h, dst, ds.dsBm.bmWidthBytes);
-                memdc_update_strip_hashes(md, dst, ds.dsBm.bmWidthBytes, w, h);
+                read_rect(0, 0, w, h, dst, ds.dsBm.bmWidthBytes);
+                memdc_update_all_tile_hashes(md, dst, ds.dsBm.bmWidthBytes, w, h);
             }
         }
         else
         {
-            if (ds.dsBm.bmBitsPixel == 32) read_rows(w, 0, h, dst, ds.dsBm.bmWidthBytes);
+            if (ds.dsBm.bmBitsPixel == 32) read_rect(0, 0, w, h, dst, ds.dsBm.bmWidthBytes);
             else r_glReadPixels(0, 0, w, h, GL_BGR, GL_UNSIGNED_BYTE, dst);
             if (lazy_memdc && is_wmgl && ds.dsBm.bmBitsPixel == 32)
-                memdc_update_strip_hashes(md, dst, ds.dsBm.bmWidthBytes, w, h);
+                memdc_update_all_tile_hashes(md, dst, ds.dsBm.bmWidthBytes, w, h);
         }
         if (debug && (cb_dbg++ % 20 == 0))
         {
@@ -3915,6 +4584,7 @@ static void APIENTRY my_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint s
     }
     else
         r_BlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+    depth_mark_dirty(TRUE, mask);
     if (debug || is_wmgl || current_md() || readpix_cache)
     {
         GLint dfb = 0, rfb = 0;
@@ -3922,9 +4592,10 @@ static void APIENTRY my_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint s
         if (readpix_cache && !current_md())
         {
             struct gl_scale_state *st = cur_glstate();
+            HGLRC cur_rc = r_GetCurrentContext ? r_GetCurrentContext() : NULL;
             if (dfb)
             {
-                rpix_invalidate_fbo((GLuint)dfb);
+                rpix_invalidate_fbo(cur_rc, (GLuint)dfb);
             }
             else if (st)
             {
@@ -3939,7 +4610,7 @@ static void APIENTRY my_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint s
                         sx1 == dx1 && sy1 == dy1 && sx1 > 0 && sy1 > 0)
                     {
                         st->back_lineage_fbo = (GLuint)rfb;
-                        st->back_lineage_gen = rpix_get_or_init_fbo_gen((GLuint)rfb);
+                        st->back_lineage_gen = rpix_get_or_init_fbo_gen(cur_rc, (GLuint)rfb);
                         st->back_lineage_w = dx1;
                         st->back_lineage_h = dy1;
                     }
@@ -4048,14 +4719,401 @@ void APIENTRY glGetFloatv(GLenum pname, GLfloat *params)
     }
 }
 
+static void rect_tex_record(struct rc_state *rcs, GLuint tex, GLenum ifmt, GLsizei w, GLsizei h)
+{
+    int i, free_i = -1;
+    if (!rcs || !tex) return;
+    if (ifmt == 0x1903 /* GL_RED */) ifmt = 0x8229 /* GL_R8 */;
+    else if (ifmt == 0x1908 /* GL_RGBA */) ifmt = 0x8058 /* GL_RGBA8 */;
+    for (i = 0; i < RC_MAX_RECT_TEX; i++)
+    {
+        if (rcs->rect_tex[i].tex == tex)
+        {
+            rcs->rect_tex[i].ifmt = ifmt;
+            rcs->rect_tex[i].w = w;
+            rcs->rect_tex[i].h = h;
+            return;
+        }
+        if (!rcs->rect_tex[i].tex && free_i < 0) free_i = i;
+    }
+    i = (free_i >= 0) ? free_i : 0;
+    rcs->rect_tex[i].tex = tex;
+    rcs->rect_tex[i].ifmt = ifmt;
+    rcs->rect_tex[i].w = w;
+    rcs->rect_tex[i].h = h;
+}
+
+static BOOL rect_tex_matches(struct rc_state *rcs, GLuint tex, GLenum ifmt, GLsizei w, GLsizei h)
+{
+    int i;
+    if (!rcs || !tex) return FALSE;
+    if (ifmt == 0x1903 /* GL_RED */) ifmt = 0x8229 /* GL_R8 */;
+    else if (ifmt == 0x1908 /* GL_RGBA */) ifmt = 0x8058 /* GL_RGBA8 */;
+    for (i = 0; i < RC_MAX_RECT_TEX; i++)
+    {
+        if (rcs->rect_tex[i].tex == tex)
+            return rcs->rect_tex[i].ifmt == ifmt && rcs->rect_tex[i].w == w && rcs->rect_tex[i].h == h;
+    }
+    return FALSE;
+}
+
+static void rect_tex_forget(struct rc_state *rcs, GLuint tex)
+{
+    int i;
+    if (!rcs || !tex) return;
+    for (i = 0; i < RC_MAX_RECT_TEX; i++)
+    {
+        if (rcs->rect_tex[i].tex == tex)
+            rcs->rect_tex[i].tex = 0;
+    }
+    if (rcs->hilite_dst_tex == tex) rcs->hilite_dst_tex = 0;
+}
+
+static struct
+{
+    int state;   /* 0 = unchecked, 1 = ok, -1 = missing */
+    void (APIENTRY *GenTextures)(GLsizei, GLuint *);
+    void (APIENTRY *DeleteTextures)(GLsizei, const GLuint *);
+    void (APIENTRY *TexParameteri)(GLenum, GLenum, GLint);
+    void (APIENTRY *GenFramebuffers)(GLsizei, GLuint *);
+    void (APIENTRY *DeleteFramebuffers)(GLsizei, const GLuint *);
+    void (APIENTRY *BindFramebuffer)(GLenum, GLuint);
+    void (APIENTRY *FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+    GLenum (APIENTRY *CheckFramebufferStatus)(GLenum);
+    void (APIENTRY *BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+    GLuint (APIENTRY *CreateShader)(GLenum);
+    void (APIENTRY *ShaderSource)(GLuint, GLsizei, const char *const *, const GLint *);
+    void (APIENTRY *CompileShader)(GLuint);
+    void (APIENTRY *GetShaderiv)(GLuint, GLenum, GLint *);
+    void (APIENTRY *DeleteShader)(GLuint);
+    GLuint (APIENTRY *CreateProgram)(void);
+    void (APIENTRY *AttachShader)(GLuint, GLuint);
+    void (APIENTRY *LinkProgram)(GLuint);
+    void (APIENTRY *GetProgramiv)(GLuint, GLenum, GLint *);
+    void (APIENTRY *DeleteProgram)(GLuint);
+    void (APIENTRY *UseProgram)(GLuint);
+    GLint (APIENTRY *GetUniformLocation)(GLuint, const char *);
+    void (APIENTRY *Uniform1i)(GLint, GLint);
+    void (APIENTRY *Uniform1f)(GLint, GLfloat);
+    void (APIENTRY *Uniform4f)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+    void (APIENTRY *ActiveTexture)(GLenum);
+    void (APIENTRY *GenVertexArrays)(GLsizei, GLuint *);
+    void (APIENTRY *BindVertexArray)(GLuint);
+    void (APIENTRY *DeleteVertexArrays)(GLsizei, const GLuint *);
+    void (APIENTRY *GetBooleanv)(GLenum, GLboolean *);
+    GLboolean (APIENTRY *IsEnabled)(GLenum);
+    void (APIENTRY *StencilMaskSeparate)(GLenum, GLuint);
+} hgl;
+
+static BOOL hilite_gl_ready(void)
+{
+    if (hgl.state) return hgl.state > 0;
+    hgl.state = -1;
+#define HG(name, gl) if (!(hgl.name = (void *)GetProcAddress(real, gl)) && \
+                         !(hgl.name = (void *)r_GetProcAddress(gl))) return FALSE
+    HG(GenTextures, "glGenTextures");
+    HG(DeleteTextures, "glDeleteTextures");
+    HG(TexParameteri, "glTexParameteri");
+    HG(GenFramebuffers, "glGenFramebuffers");
+    HG(DeleteFramebuffers, "glDeleteFramebuffers");
+    HG(BindFramebuffer, "glBindFramebuffer");
+    HG(FramebufferTexture2D, "glFramebufferTexture2D");
+    HG(CheckFramebufferStatus, "glCheckFramebufferStatus");
+    HG(BlitFramebuffer, "glBlitFramebuffer");
+    HG(CreateShader, "glCreateShader");
+    HG(ShaderSource, "glShaderSource");
+    HG(CompileShader, "glCompileShader");
+    HG(GetShaderiv, "glGetShaderiv");
+    HG(DeleteShader, "glDeleteShader");
+    HG(CreateProgram, "glCreateProgram");
+    HG(AttachShader, "glAttachShader");
+    HG(LinkProgram, "glLinkProgram");
+    HG(GetProgramiv, "glGetProgramiv");
+    HG(DeleteProgram, "glDeleteProgram");
+    HG(UseProgram, "glUseProgram");
+    HG(GetUniformLocation, "glGetUniformLocation");
+    HG(Uniform1i, "glUniform1i");
+    HG(ActiveTexture, "glActiveTexture");
+    HG(GenVertexArrays, "glGenVertexArrays");
+    HG(BindVertexArray, "glBindVertexArray");
+    HG(DeleteVertexArrays, "glDeleteVertexArrays");
+    HG(GetBooleanv, "glGetBooleanv");
+    HG(IsEnabled, "glIsEnabled");
+    hgl.StencilMaskSeparate = (void *)GetProcAddress(real, "glStencilMaskSeparate");
+    if (!hgl.StencilMaskSeparate) hgl.StencilMaskSeparate = (void *)r_GetProcAddress("glStencilMaskSeparate");
+    hgl.Uniform1f = (void *)GetProcAddress(real, "glUniform1f");
+    if (!hgl.Uniform1f) hgl.Uniform1f = (void *)r_GetProcAddress("glUniform1f");
+    hgl.Uniform4f = (void *)GetProcAddress(real, "glUniform4f");
+    if (!hgl.Uniform4f) hgl.Uniform4f = (void *)r_GetProcAddress("glUniform4f");
+#undef HG
+    hgl.state = 1;
+    return TRUE;
+}
+
+static GLuint hilite_compile_prog(const char *vs_src, const char *fs_src)
+{
+    GLuint vs = 0, fs = 0, prog = 0;
+    GLint ok = 0;
+    vs = hgl.CreateShader(0x8B31 /* GL_VERTEX_SHADER */);
+    fs = hgl.CreateShader(0x8B30 /* GL_FRAGMENT_SHADER */);
+    if (!vs || !fs) goto fail;
+    hgl.ShaderSource(vs, 1, &vs_src, NULL);
+    hgl.CompileShader(vs);
+    hgl.GetShaderiv(vs, 0x8B81 /* GL_COMPILE_STATUS */, &ok);
+    if (!ok) goto fail;
+    hgl.ShaderSource(fs, 1, &fs_src, NULL);
+    hgl.CompileShader(fs);
+    hgl.GetShaderiv(fs, 0x8B81 /* GL_COMPILE_STATUS */, &ok);
+    if (!ok) goto fail;
+    prog = hgl.CreateProgram();
+    if (!prog) goto fail;
+    hgl.AttachShader(prog, vs);
+    hgl.AttachShader(prog, fs);
+    hgl.LinkProgram(prog);
+    hgl.GetProgramiv(prog, 0x8B82 /* GL_LINK_STATUS */, &ok);
+    if (!ok) goto fail;
+    hgl.DeleteShader(vs);
+    hgl.DeleteShader(fs);
+    return prog;
+fail:
+    if (vs) hgl.DeleteShader(vs);
+    if (fs) hgl.DeleteShader(fs);
+    if (prog) hgl.DeleteProgram(prog);
+    return 0;
+}
+
+static BOOL is_hilite_caller(void *ret)
+{
+    if (fast_hilite >= 2) return TRUE;
+    if (fast_hilite <= 0) return FALSE;
+    if (!visual_mod_base)
+    {
+        HMODULE vm = GetModuleHandleW(L"Visual.dll");
+        if (vm)
+        {
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)vm;
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+            {
+                IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((BYTE *)vm + dos->e_lfanew);
+                if (nt->Signature == IMAGE_NT_SIGNATURE)
+                {
+                    visual_mod_base = (BYTE *)vm;
+                    visual_mod_end = (BYTE *)vm + nt->OptionalHeader.SizeOfImage;
+                }
+            }
+        }
+    }
+    return visual_mod_base && (BYTE *)ret >= visual_mod_base && (BYTE *)ret < visual_mod_end;
+}
+
+static void hilite_setup_stencil_tex_params(void)
+{
+    hgl.TexParameteri(GL_TEXTURE_2D, 0x2801 /* MIN */, 0x2600 /* NEAREST */);
+    hgl.TexParameteri(GL_TEXTURE_2D, 0x2800 /* MAG */, 0x2600 /* NEAREST */);
+    hgl.TexParameteri(GL_TEXTURE_2D, 0x2802 /* WRAP_S */, 0x812F /* CLAMP_TO_EDGE */);
+    hgl.TexParameteri(GL_TEXTURE_2D, 0x2803 /* WRAP_T */, 0x812F /* CLAMP_TO_EDGE */);
+    hgl.TexParameteri(GL_TEXTURE_2D, 0x813C /* BASE_LEVEL */, 0);
+    hgl.TexParameteri(GL_TEXTURE_2D, 0x813D /* MAX_LEVEL */, 0);
+}
+
+static BOOL hilite_ensure_ready(struct rc_state *rcs, GLsizei w, GLsizei h)
+{
+    static const struct { GLenum ifmt, fmt, type, attach; BOOL set_mode; } cands[] = {
+        { 0x88F0 /* DEPTH24_STENCIL8 */, 0x84F9 /* DEPTH_STENCIL */, 0x84FA /* UNSIGNED_INT_24_8 */, 0x821A /* DEPTH_STENCIL_ATT */, TRUE },
+        { 0x8CAD /* DEPTH32F_STENCIL8 */, 0x84F9, 0x8DAD /* FLOAT_32_UNSIGNED_INT_24_8_REV */, 0x821A, TRUE },
+        { 0x8D48 /* STENCIL_INDEX8 */, 0x1901 /* STENCIL_INDEX */, 0x1401 /* UNSIGNED_BYTE */, 0x8D00 /* STENCIL_ATT */, FALSE },
+    };
+    GLint old_tex = 0, old_dfb = 0, old_rfb = 0, old_prog = 0, old_sm = ~0, old_smb = ~0, old_act = 0x84C0, old_rect = 0;
+    GLboolean old_sc = GL_FALSE, old_disc = GL_FALSE;
+    BOOL ok = FALSE;
+    int i;
+
+    if (!rcs || rcs->hilite_gpu_failed || !hilite_gl_ready()) return FALSE;
+    if (rcs->hilite_init_done && rcs->hilite_w >= w && rcs->hilite_h >= h) return TRUE;
+
+    r_glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &old_dfb);
+    r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &old_rfb);
+    r_glGetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, &old_act);
+    hgl.ActiveTexture(0x84C0 /* GL_TEXTURE0 */);
+    r_glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &old_tex);
+    r_glGetIntegerv(0x84F6 /* GL_TEXTURE_BINDING_RECTANGLE */, &old_rect);
+    r_glGetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &old_prog);
+    r_glGetIntegerv(0x0B98 /* GL_STENCIL_WRITEMASK */, &old_sm);
+    r_glGetIntegerv(0x8CA5 /* GL_STENCIL_BACK_WRITEMASK */, &old_smb);
+    old_sc = hgl.IsEnabled(0x0C11 /* GL_SCISSOR_TEST */);
+    old_disc = hgl.IsEnabled(0x8C89 /* GL_RASTERIZER_DISCARD */);
+    while (r_glGetError() != GL_NO_ERROR) {}
+
+    if (!rcs->hilite_init_done)
+    {
+        static const char *vs150 =
+            "#version 150 compatibility\n"
+            "void main() {\n"
+            "  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+            "  gl_Position = vec4(p, 0.0, 1.0);\n"
+            "}\n";
+        static const char *fs150 =
+            "#version 150 compatibility\n"
+            "uniform usampler2D uStencil;\n"
+            "out vec4 outColor;\n"
+            "void main() {\n"
+            "  uint s = texelFetch(uStencil, ivec2(gl_FragCoord.xy), 0).r;\n"
+            "  outColor = vec4(float(s) / 255.0, 0.0, 0.0, 1.0);\n"
+            "}\n";
+        static const char *vs330 =
+            "#version 330 core\n"
+            "void main() {\n"
+            "  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+            "  gl_Position = vec4(p, 0.0, 1.0);\n"
+            "}\n";
+        static const char *fs330 =
+            "#version 330 core\n"
+            "uniform usampler2D uStencil;\n"
+            "out vec4 outColor;\n"
+            "void main() {\n"
+            "  uint s = texelFetch(uStencil, ivec2(gl_FragCoord.xy), 0).r;\n"
+            "  outColor = vec4(float(s) / 255.0, 0.0, 0.0, 1.0);\n"
+            "}\n";
+        GLint loc;
+        GLuint probe_tex = 0;
+
+        rcs->hilite_prog = hilite_compile_prog(vs150, fs150);
+        if (!rcs->hilite_prog) rcs->hilite_prog = hilite_compile_prog(vs330, fs330);
+        if (!rcs->hilite_prog) goto fail;
+        hgl.UseProgram(rcs->hilite_prog);
+        loc = hgl.GetUniformLocation(rcs->hilite_prog, "uStencil");
+        if (loc >= 0) hgl.Uniform1i(loc, 0);
+
+        hgl.GenVertexArrays(1, &rcs->hilite_vao);
+        hgl.GenFramebuffers(1, &rcs->hilite_stencil_fbo);
+        hgl.GenFramebuffers(1, &rcs->hilite_dst_fbo);
+        hgl.GenTextures(1, &rcs->hilite_stencil_tex);
+        if (!rcs->hilite_vao || !rcs->hilite_stencil_fbo || !rcs->hilite_dst_fbo || !rcs->hilite_stencil_tex)
+            goto fail;
+
+        /* Verify GL_RED GL_TEXTURE_RECTANGLE can be rendered into before trusting the fast path. */
+        hgl.GenTextures(1, &probe_tex);
+        r_glBindTexture(0x84F5 /* GL_TEXTURE_RECTANGLE */, probe_tex);
+        r_glTexImage2D(0x84F5, 0, 0x1903 /* GL_RED */, 1, 1, 0, 0x1903, GL_UNSIGNED_BYTE, NULL);
+        hgl.BindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, rcs->hilite_dst_fbo);
+        hgl.FramebufferTexture2D(0x8CA9, 0x8CE0 /* COLOR_ATT0 */, 0x84F5, probe_tex, 0);
+        r_glDrawBuffer(0x8CE0);
+        if (hgl.CheckFramebufferStatus(0x8CA9) != 0x8CD5 /* COMPLETE */)
+        {
+            hgl.FramebufferTexture2D(0x8CA9, 0x8CE0, 0x84F5, 0, 0);
+            hgl.DeleteTextures(1, &probe_tex);
+            goto fail;
+        }
+        hgl.FramebufferTexture2D(0x8CA9, 0x8CE0, 0x84F5, 0, 0);
+        hgl.DeleteTextures(1, &probe_tex);
+        rcs->hilite_dst_tex = 0;
+
+        /* Probe compatible stencil attachment format with a 1x1 blit from the default framebuffer. */
+        if (old_sc) r_glDisable(0x0C11);
+        if (old_disc) r_glDisable(0x8C89);
+        r_glStencilMask(~0u);
+        r_glBindTexture(GL_TEXTURE_2D, rcs->hilite_stencil_tex);
+        hilite_setup_stencil_tex_params();
+        hgl.BindFramebuffer(GL_READ_FRAMEBUFFER_, (GLuint)old_rfb);
+        hgl.BindFramebuffer(0x8CA9, rcs->hilite_stencil_fbo);
+        for (i = 0; i < (int)ARRAYSIZE(cands); i++)
+        {
+            GLenum err;
+            while (r_glGetError() != GL_NO_ERROR) {}
+            r_glTexImage2D(GL_TEXTURE_2D, 0, cands[i].ifmt, w, h, 0, cands[i].fmt, cands[i].type, NULL);
+            if (cands[i].set_mode)
+                hgl.TexParameteri(GL_TEXTURE_2D, 0x90EA /* GL_DEPTH_STENCIL_TEXTURE_MODE */, 0x1901 /* GL_STENCIL_INDEX */);
+            hgl.FramebufferTexture2D(0x8CA9, 0x821A, GL_TEXTURE_2D, 0, 0);
+            hgl.FramebufferTexture2D(0x8CA9, 0x8D00, GL_TEXTURE_2D, 0, 0);
+            hgl.FramebufferTexture2D(0x8CA9, cands[i].attach, GL_TEXTURE_2D, rcs->hilite_stencil_tex, 0);
+            if (hgl.CheckFramebufferStatus(0x8CA9) != 0x8CD5) continue;
+            hgl.BlitFramebuffer(0, 0, 1, 1, 0, 0, 1, 1, 0x0400 /* GL_STENCIL_BUFFER_BIT */, 0x2600 /* NEAREST */);
+            err = r_glGetError();
+            if (err == GL_NO_ERROR)
+            {
+                rcs->hilite_stencil_fmt = cands[i].ifmt;
+                rcs->hilite_stencil_attach = cands[i].attach;
+                rcs->hilite_w = w;
+                rcs->hilite_h = h;
+                rcs->hilite_init_done = TRUE;
+                TRACE("fast_hilite initialized: stencil fmt %#x (%dx%d)\n", cands[i].ifmt, w, h);
+                ok = TRUE;
+                break;
+            }
+        }
+        if (!ok) goto fail;
+    }
+    else
+    {
+        GLsizei nw = w > rcs->hilite_w ? w : rcs->hilite_w;
+        GLsizei nh = h > rcs->hilite_h ? h : rcs->hilite_h;
+        GLenum fmt = (rcs->hilite_stencil_fmt == 0x8D48) ? 0x1901 : 0x84F9;
+        GLenum type = (rcs->hilite_stencil_fmt == 0x8D48) ? 0x1401 :
+                      (rcs->hilite_stencil_fmt == 0x8CAD ? 0x8DAD : 0x84FA);
+        r_glBindTexture(GL_TEXTURE_2D, rcs->hilite_stencil_tex);
+        r_glTexImage2D(GL_TEXTURE_2D, 0, rcs->hilite_stencil_fmt, nw, nh, 0, fmt, type, NULL);
+        rcs->hilite_w = nw;
+        rcs->hilite_h = nh;
+        ok = TRUE;
+    }
+    goto restore;
+
+fail:
+    rcs->hilite_gpu_failed = TRUE;
+    TRACE("fast_hilite unavailable on this context; falling back to CPU glReadPixels\n");
+    if (rcs->hilite_stencil_fbo) { hgl.DeleteFramebuffers(1, &rcs->hilite_stencil_fbo); rcs->hilite_stencil_fbo = 0; }
+    if (rcs->hilite_dst_fbo) { hgl.DeleteFramebuffers(1, &rcs->hilite_dst_fbo); rcs->hilite_dst_fbo = 0; }
+    if (rcs->hilite_stencil_tex) { hgl.DeleteTextures(1, &rcs->hilite_stencil_tex); rcs->hilite_stencil_tex = 0; }
+    if (rcs->hilite_vao) { hgl.DeleteVertexArrays(1, &rcs->hilite_vao); rcs->hilite_vao = 0; }
+    if (rcs->hilite_prog) { hgl.DeleteProgram(rcs->hilite_prog); rcs->hilite_prog = 0; }
+
+restore:
+    if (hgl.StencilMaskSeparate)
+    {
+        hgl.StencilMaskSeparate(0x0404 /* GL_FRONT */, (GLuint)old_sm);
+        hgl.StencilMaskSeparate(0x0405 /* GL_BACK */, (GLuint)old_smb);
+    }
+    else
+        r_glStencilMask((GLuint)old_sm);
+    if (old_sc) r_glEnable(0x0C11); else r_glDisable(0x0C11);
+    if (old_disc) r_glEnable(0x8C89); else r_glDisable(0x8C89);
+    hgl.UseProgram((GLuint)old_prog);
+    r_glBindTexture(GL_TEXTURE_2D, (GLuint)old_tex);
+    r_glBindTexture(0x84F5, (GLuint)old_rect);
+    hgl.ActiveTexture((GLenum)old_act);
+    hgl.BindFramebuffer(GL_READ_FRAMEBUFFER_, (GLuint)old_rfb);
+    hgl.BindFramebuffer(0x8CA9, (GLuint)old_dfb);
+    while (r_glGetError() != GL_NO_ERROR) {}
+    return ok;
+}
+
 void APIENTRY glBindTexture(GLenum target, GLuint tex)
 {
-    if ((vp_scale_half || readpix_cache) && target == GL_TEXTURE_2D)
+    if (vp_scale_half || readpix_cache || fast_hilite)
     {
         struct gl_scale_state *st = cur_glstate();
-        if (st) st->cur_tex2d = tex;
+        if (st)
+        {
+            if (target == GL_TEXTURE_2D) st->cur_tex2d = tex;
+            else if (target == 0x84F5 /* GL_TEXTURE_RECTANGLE */) st->cur_tex_rect = tex;
+        }
     }
     r_glBindTexture(target, tex);
+}
+
+void APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures)
+{
+    if (textures && n > 0 && (readpix_cache || fast_hilite))
+    {
+        struct rc_state *rcs = cur_rc_state();
+        GLsizei i;
+        for (i = 0; i < n; i++)
+        {
+            if (fast_hilite && rcs) rect_tex_forget(rcs, textures[i]);
+            if (readpix_cache) rpix_invalidate_tex(textures[i]);
+        }
+    }
+    r_glDeleteTextures(n, textures);
 }
 
 static BOOL matches_viewport_size(struct gl_scale_state *st, GLsizei w, GLsizei h)
@@ -4073,9 +5131,86 @@ static BOOL matches_viewport_size(struct gl_scale_state *st, GLsizei w, GLsizei 
 void APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
                            GLint border, GLenum format, GLenum type, const void *pixels)
 {
+    struct gl_scale_state *st = cur_glstate();
+    struct rc_state *rcs = st ? st->rcs : NULL;
+    if (fast_hilite && rcs && rcs->pending_stencil_valid)
+    {
+        BOOL match = (target == 0x84F5 /* GL_TEXTURE_RECTANGLE */ && level == 0 && border == 0 &&
+                      (internalformat == 0x1903 /* GL_RED */ || internalformat == 0x8229 /* GL_R8 */) &&
+                      format == 0x1903 && type == GL_UNSIGNED_BYTE &&
+                      width == rcs->pending_stencil_w && height == rcs->pending_stencil_h &&
+                      pixels == rcs->pending_stencil_ptr);
+        rcs->pending_stencil_valid = FALSE;
+        if (match && rcs->hilite_init_done && !rcs->hilite_gpu_failed)
+        {
+            GLuint dst_tex = st->cur_tex_rect;
+            GLint old_dfb = 0, old_prog = 0, old_vao = 0, old_act = 0x84C0, old_tex2d = 0, old_vp[4] = { 0 };
+            GLboolean old_sc, old_depth, old_st, old_blend, old_cull, old_lop, old_disc, old_srgb, old_cm[4];
+            if (!dst_tex) r_glGetIntegerv(0x84F6 /* GL_TEXTURE_BINDING_RECTANGLE */, (GLint *)&dst_tex);
+            if (!rect_tex_matches(rcs, dst_tex, (GLenum)internalformat, width, height))
+            {
+                r_glTexImage2D(target, 0, 0x1903, width, height, 0, 0x1903, GL_UNSIGNED_BYTE, NULL);
+                rect_tex_record(rcs, dst_tex, (GLenum)internalformat, width, height);
+            }
+            r_glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &old_dfb);
+            r_glGetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &old_prog);
+            r_glGetIntegerv(0x85B5 /* GL_VERTEX_ARRAY_BINDING */, &old_vao);
+            r_glGetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, &old_act);
+            hgl.ActiveTexture(0x84C0 /* GL_TEXTURE0 */);
+            r_glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &old_tex2d);
+            r_glGetIntegerv(0x0BA2 /* GL_VIEWPORT */, old_vp);
+            old_sc = hgl.IsEnabled(0x0C11);
+            old_depth = hgl.IsEnabled(0x0B71);
+            old_st = hgl.IsEnabled(0x0B90);
+            old_blend = hgl.IsEnabled(0x0BE2);
+            old_cull = hgl.IsEnabled(0x0B44);
+            old_lop = hgl.IsEnabled(0x0BF2);
+            old_disc = hgl.IsEnabled(0x8C89);
+            old_srgb = hgl.IsEnabled(0x8DB9);
+            hgl.GetBooleanv(0x0C23 /* GL_COLOR_WRITEMASK */, old_cm);
+
+            hgl.BindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, rcs->hilite_dst_fbo);
+            if (rcs->hilite_dst_tex != dst_tex)
+            {
+                hgl.FramebufferTexture2D(0x8CA9, 0x8CE0 /* COLOR_ATT0 */, 0x84F5, dst_tex, 0);
+                rcs->hilite_dst_tex = dst_tex;
+            }
+            r_glViewport(0, 0, width, height);
+            if (old_sc) r_glDisable(0x0C11);
+            if (old_depth) r_glDisable(0x0B71);
+            if (old_st) r_glDisable(0x0B90);
+            if (old_blend) r_glDisable(0x0BE2);
+            if (old_cull) r_glDisable(0x0B44);
+            if (old_lop) r_glDisable(0x0BF2);
+            if (old_disc) r_glDisable(0x8C89);
+            if (old_srgb) r_glDisable(0x8DB9);
+            r_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            hgl.UseProgram(rcs->hilite_prog);
+            hgl.BindVertexArray(rcs->hilite_vao);
+            r_glBindTexture(GL_TEXTURE_2D, rcs->hilite_stencil_tex);
+            r_glDrawArrays(GL_TRIANGLES, 0, 3);
+
+            r_glColorMask(old_cm[0], old_cm[1], old_cm[2], old_cm[3]);
+            if (old_sc) r_glEnable(0x0C11);
+            if (old_depth) r_glEnable(0x0B71);
+            if (old_st) r_glEnable(0x0B90);
+            if (old_blend) r_glEnable(0x0BE2);
+            if (old_cull) r_glEnable(0x0B44);
+            if (old_lop) r_glEnable(0x0BF2);
+            if (old_disc) r_glEnable(0x8C89);
+            if (old_srgb) r_glEnable(0x8DB9);
+            r_glViewport(old_vp[0], old_vp[1], old_vp[2], old_vp[3]);
+            r_glBindTexture(GL_TEXTURE_2D, (GLuint)old_tex2d);
+            hgl.ActiveTexture((GLenum)old_act);
+            hgl.BindVertexArray((GLuint)old_vao);
+            hgl.UseProgram((GLuint)old_prog);
+            hgl.BindFramebuffer(0x8CA9, (GLuint)old_dfb);
+            if (perf) InterlockedIncrement(&perf_hilite_fast);
+            return;
+        }
+    }
     if (is_scaled_ctx() && target == GL_TEXTURE_2D && level == 0)
     {
-        struct gl_scale_state *st = cur_glstate();
         if (pixels == NULL && matches_viewport_size(st, width, height))
         {
             width = (width + 1) >> 1;
@@ -4085,10 +5220,11 @@ void APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalformat, GLs
         else if (st && st->cur_tex2d)
             id_set_set(&tex_scaled, st->cur_tex2d, FALSE);
     }
+    if (fast_hilite && rcs && target == 0x84F5 && level == 0 && border == 0 && st->cur_tex_rect)
+        rect_tex_record(rcs, st->cur_tex_rect, (GLenum)internalformat, width, height);
     r_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
     if (readpix_cache && target == GL_TEXTURE_2D)
     {
-        struct gl_scale_state *st = cur_glstate();
         if (st && st->cur_tex2d) rpix_invalidate_tex(st->cur_tex2d);
     }
 }
@@ -4107,6 +5243,24 @@ void APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint y
 void APIENTRY glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                                GLint x, GLint y, GLsizei width, GLsizei height, GLint border)
 {
+    if (fast_hilite && is_wmgl && !current_md() && target == 0x84F5 /* GL_TEXTURE_RECTANGLE */ &&
+        level == 0 && border == 0)
+    {
+        struct gl_scale_state *st = cur_glstate();
+        struct rc_state *rcs = st ? st->rcs : NULL;
+        if (rcs && st->cur_tex_rect)
+        {
+            if (rect_tex_matches(rcs, st->cur_tex_rect, internalformat, width, height))
+            {
+                r_glCopyTexSubImage2D(target, 0, 0, 0, x, y, width, height);
+                if (perf) InterlockedIncrement(&perf_hilite_reuse);
+                return;
+            }
+            r_glCopyTexImage2D(target, level, internalformat, x, y, width, height, border);
+            rect_tex_record(rcs, st->cur_tex_rect, internalformat, width, height);
+            return;
+        }
+    }
     r_glCopyTexImage2D(target, level, internalformat, x, y, width, height, border);
     if (readpix_cache && target == GL_TEXTURE_2D)
     {
@@ -4289,6 +5443,170 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format
 {
     struct gl_scale_state *st;
     BOOL use_fast_bgr = (format == GL_BGR && type == GL_UNSIGNED_BYTE);
+    if (fast_hilite && is_wmgl && !current_md() && x == 0 && y == 0 && w >= 64 && h >= 64 &&
+        format == 0x1901 /* GL_STENCIL_INDEX */ && type == GL_UNSIGNED_BYTE && pixels &&
+        is_hilite_caller(__builtin_return_address(0)))
+    {
+        st = cur_glstate();
+        if (st && st->rcs)
+        {
+            GLint pack_buf = 0;
+            r_glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING_, &pack_buf);
+            if (!pack_buf && hilite_ensure_ready(st->rcs, w, h))
+            {
+                GLuint src_rfb = st->read_fbo;
+                GLboolean old_sc = hgl.IsEnabled(0x0C11);
+                GLboolean old_disc = hgl.IsEnabled(0x8C89);
+                GLint old_sm = ~0, old_smb = ~0;
+                r_glGetIntegerv(0x0B98 /* GL_STENCIL_WRITEMASK */, &old_sm);
+                r_glGetIntegerv(0x8CA5 /* GL_STENCIL_BACK_WRITEMASK */, &old_smb);
+                if (old_sc) r_glDisable(0x0C11);
+                if (old_disc) r_glDisable(0x8C89);
+                r_glStencilMask(~0u);
+                hgl.BindFramebuffer(GL_READ_FRAMEBUFFER_, src_rfb);
+                hgl.BindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, st->rcs->hilite_stencil_fbo);
+                hgl.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, 0x0400 /* GL_STENCIL_BUFFER_BIT */, 0x2600 /* NEAREST */);
+                hgl.BindFramebuffer(0x8CA9, st->draw_fbo);
+                if (hgl.StencilMaskSeparate)
+                {
+                    hgl.StencilMaskSeparate(0x0404 /* GL_FRONT */, (GLuint)old_sm);
+                    hgl.StencilMaskSeparate(0x0405 /* GL_BACK */, (GLuint)old_smb);
+                }
+                else
+                    r_glStencilMask((GLuint)old_sm);
+                if (old_sc) r_glEnable(0x0C11);
+                if (old_disc) r_glEnable(0x8C89);
+                st->rcs->pending_stencil_valid = TRUE;
+                st->rcs->pending_stencil_ptr = pixels;
+                st->rcs->pending_stencil_w = w;
+                st->rcs->pending_stencil_h = h;
+                return;
+            }
+        }
+    }
+    /* Full-viewport depth readback cache for JRC::GetDepth (MEMDC_GL_DEPTH_CACHE=1). */
+    if (depth_cache && is_wmgl && !current_md() && pixels &&
+        format == 0x1902 /* GL_DEPTH_COMPONENT */ && type == 0x1406 /* GL_FLOAT */ &&
+        w > 0 && h > 0 && w <= 64 && h <= 64)
+    {
+        GLint pack_buf = 0, row_len = 0, skip_rows = 0, skip_px = 0, align = 4;
+        r_glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING_, &pack_buf);
+        r_glGetIntegerv(GL_PACK_ROW_LENGTH_, &row_len);
+        r_glGetIntegerv(GL_PACK_SKIP_ROWS_, &skip_rows);
+        r_glGetIntegerv(GL_PACK_SKIP_PIXELS_, &skip_px);
+        if (!pack_buf && row_len == 0 && skip_rows == 0 && skip_px == 0)
+        {
+            GLint rfb = 0, vp[4] = { 0 };
+            struct gl_scale_state *dst = cur_glstate();
+            HGLRC cur_rc = r_GetCurrentContext ? r_GetCurrentContext() : NULL;
+            HDC cur_dc = r_GetCurrentDC ? r_GetCurrentDC() : NULL;
+            r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &rfb);
+            r_glGetIntegerv(0x0BA2 /* GL_VIEWPORT */, vp);
+            r_glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+            if (dst && vp[2] > 0 && vp[3] > 0 &&
+                x >= vp[0] && y >= vp[1] && x + w <= vp[0] + vp[2] && y + h <= vp[1] + vp[3] &&
+                (size_t)vp[2] * (size_t)vp[3] <= DEPTH_CACHE_MAX_FLOATS)
+            {
+                BOOL same_key, do_fill = FALSE;
+                float *tmp = NULL;
+                size_t tmp_cap = 0;
+                size_t dst_stride = (size_t)w * sizeof(float);
+                int dy;
+                if (align > 1) dst_stride = (dst_stride + (size_t)align - 1u) & ~((size_t)align - 1u);
+                if (!dst->depth_gen) dst->depth_gen = rpix_next_gen();
+
+                EnterCriticalSection(&rpix_lock);
+                same_key = (dcache.rc == cur_rc && dcache.dc == cur_dc && dcache.rfb == (GLuint)rfb &&
+                            dcache.depth_gen == dst->depth_gen && dcache.vp_x == vp[0] && dcache.vp_y == vp[1] &&
+                            dcache.vp_w == vp[2] && dcache.vp_h == vp[3]);
+                if (same_key && dcache.valid && dcache.data)
+                {
+                    for (dy = 0; dy < h; dy++)
+                        memcpy((BYTE *)pixels + (size_t)dy * dst_stride,
+                               dcache.data + (size_t)(y - vp[1] + dy) * (size_t)vp[2] + (size_t)(x - vp[0]),
+                               (size_t)w * sizeof(float));
+                    LeaveCriticalSection(&rpix_lock);
+                    if (perf || perf_ui) InterlockedIncrement(&perf_depth_hit);
+                    return;
+                }
+                if (same_key && dcache.miss_count >= 1)
+                {
+                    do_fill = TRUE;
+                    tmp = dcache.data;
+                    tmp_cap = dcache.cap_floats;
+                    dcache.data = NULL;
+                    dcache.cap_floats = 0;
+                    dcache.valid = FALSE;
+                }
+                else
+                {
+                    dcache.rc = cur_rc;
+                    dcache.dc = cur_dc;
+                    dcache.rfb = (GLuint)rfb;
+                    dcache.depth_gen = dst->depth_gen;
+                    dcache.vp_x = vp[0];
+                    dcache.vp_y = vp[1];
+                    dcache.vp_w = vp[2];
+                    dcache.vp_h = vp[3];
+                    dcache.valid = FALSE;
+                    dcache.miss_count = 1;
+                }
+                LeaveCriticalSection(&rpix_lock);
+
+                if (do_fill)
+                {
+                    size_t need = (size_t)vp[2] * (size_t)vp[3];
+                    if (tmp_cap < need)
+                    {
+                        float *nt = (float *)realloc(tmp, need * sizeof(float));
+                        if (!nt)
+                        {
+                            EnterCriticalSection(&rpix_lock);
+                            if (!dcache.data) { dcache.data = tmp; dcache.cap_floats = tmp_cap; }
+                            else free(tmp);
+                            LeaveCriticalSection(&rpix_lock);
+                            tmp = NULL;
+                        }
+                        else
+                        {
+                            tmp = nt;
+                            tmp_cap = need;
+                        }
+                    }
+                    if (tmp)
+                    {
+                        if (align != 4) r_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                        r_glReadPixels(vp[0], vp[1], vp[2], vp[3], 0x1902, 0x1406, tmp);
+                        if (align != 4) r_glPixelStorei(GL_PACK_ALIGNMENT, align);
+                        for (dy = 0; dy < h; dy++)
+                            memcpy((BYTE *)pixels + (size_t)dy * dst_stride,
+                                   tmp + (size_t)(y - vp[1] + dy) * (size_t)vp[2] + (size_t)(x - vp[0]),
+                                   (size_t)w * sizeof(float));
+                        EnterCriticalSection(&rpix_lock);
+                        free(dcache.data);
+                        dcache.data = tmp;
+                        dcache.cap_floats = tmp_cap;
+                        dcache.rc = cur_rc;
+                        dcache.dc = cur_dc;
+                        dcache.rfb = (GLuint)rfb;
+                        dcache.depth_gen = dst->depth_gen;
+                        dcache.vp_x = vp[0];
+                        dcache.vp_y = vp[1];
+                        dcache.vp_w = vp[2];
+                        dcache.vp_h = vp[3];
+                        dcache.miss_count = 2;
+                        dcache.valid = TRUE;
+                        LeaveCriticalSection(&rpix_lock);
+                        if (perf || perf_ui) InterlockedIncrement(&perf_depth_miss);
+                        return;
+                    }
+                }
+                if (perf || perf_ui) InterlockedIncrement(&perf_depth_miss);
+                r_glReadPixels(x, y, w, h, format, type, pixels);
+                return;
+            }
+        }
+    }
     if (is_scaled_ctx() && (st = cur_glstate()) && fbo_is_scaled(st->read_fbo) && w > 0 && h > 0)
     {
         GLint pack_buf = 0;
@@ -4372,8 +5690,9 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format
             r_glGetIntegerv(GL_READ_BUFFER, &rb);
             if (rfb != 0)
             {
+                HGLRC cur_rc = r_GetCurrentContext ? r_GetCurrentContext() : NULL;
                 eff_fbo = (GLuint)rfb;
-                eff_gen = rpix_get_or_init_fbo_gen(eff_fbo);
+                eff_gen = rpix_get_or_init_fbo_gen(cur_rc, eff_fbo);
                 key_rb = (GLenum)rb;
             }
             else if (rb == GL_BACK && rst)
@@ -4402,7 +5721,7 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format
                 size_t total_bytes;
                 if (align > 1) row_bytes = (row_bytes + (size_t)align - 1u) & ~((size_t)align - 1u);
                 total_bytes = row_bytes * (size_t)h;
-                if (total_bytes <= RPIX_MAX_BYTES)
+                if (total_bytes <= RPIX_SLOT_MAX_BYTES)
                 {
                     LARGE_INTEGER ht0, ht1;
                     if (perf || perf_ui) QueryPerformanceCounter(&ht0);
@@ -4499,8 +5818,21 @@ static void log_logic_op(const char *was, GLenum cap)
               buffer_name(current_draw_buffer));
 }
 
+static void invalidate_tracked_gl_state(void)
+{
+    struct rc_state *rcs = cur_rc_state();
+    if (rcs) rcs->state_valid = FALSE;
+}
+
 void APIENTRY glEnable(GLenum cap)
 {
+    struct gl_scale_state *st = cur_glstate();
+    if (st && st->rcs && st->list_mode != GL_COMPILE)
+    {
+        if (cap == 0x0C11 /* GL_SCISSOR_TEST */) st->rcs->scissor_en = GL_TRUE;
+        else if (cap == 0x8C89 /* GL_RASTERIZER_DISCARD */) st->rcs->discard_en = GL_TRUE;
+        else if (cap == 0x8DB9 /* GL_FRAMEBUFFER_SRGB */) st->rcs->srgb_en = GL_TRUE;
+    }
     if (cap == 0x0C11 /* GL_SCISSOR_TEST */)
     {
         struct memdc *md = current_md();
@@ -4513,6 +5845,13 @@ void APIENTRY glEnable(GLenum cap)
 
 void APIENTRY glDisable(GLenum cap)
 {
+    struct gl_scale_state *st = cur_glstate();
+    if (st && st->rcs && st->list_mode != GL_COMPILE)
+    {
+        if (cap == 0x0C11 /* GL_SCISSOR_TEST */) st->rcs->scissor_en = GL_FALSE;
+        else if (cap == 0x8C89 /* GL_RASTERIZER_DISCARD */) st->rcs->discard_en = GL_FALSE;
+        else if (cap == 0x8DB9 /* GL_FRAMEBUFFER_SRGB */) st->rcs->srgb_en = GL_FALSE;
+    }
     if (cap == 0x0C11 /* GL_SCISSOR_TEST */)
     {
         struct memdc *md = current_md();
@@ -4521,6 +5860,56 @@ void APIENTRY glDisable(GLenum cap)
     if (!debug) { r_glDisable(cap); return; }
     log_logic_op("glDisable", cap);
     r_glDisable(cap);
+}
+
+void APIENTRY glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
+{
+    struct gl_scale_state *st = cur_glstate();
+    if (st && st->rcs && st->list_mode != GL_COMPILE)
+    {
+        st->rcs->color_mask[0] = r;
+        st->rcs->color_mask[1] = g;
+        st->rcs->color_mask[2] = b;
+        st->rcs->color_mask[3] = a;
+    }
+    r_glColorMask(r, g, b, a);
+}
+
+void APIENTRY glDepthMask(GLboolean flag)
+{
+    struct gl_scale_state *st = cur_glstate();
+    if (st && st->rcs && st->list_mode != GL_COMPILE)
+    {
+        st->rcs->depth_mask = flag;
+        st->rcs->depth_mask_known = TRUE;
+    }
+    else if (st && st->list_mode == GL_COMPILE)
+        lists_set_depth_mask = TRUE;
+    r_glDepthMask(flag);
+}
+
+void APIENTRY glStencilMask(GLuint mask)
+{
+    struct gl_scale_state *st = cur_glstate();
+    if (st && st->rcs && st->list_mode != GL_COMPILE)
+    {
+        st->rcs->stencil_mask_front = mask;
+        st->rcs->stencil_mask_back = mask;
+    }
+    r_glStencilMask(mask);
+}
+
+static void APIENTRY my_StencilMaskSeparate(GLenum face, GLuint mask)
+{
+    struct gl_scale_state *st = cur_glstate();
+    if (st && st->rcs && st->list_mode != GL_COMPILE)
+    {
+        if (face == 0x0404 /* GL_FRONT */ || face == 0x0408 /* GL_FRONT_AND_BACK */)
+            st->rcs->stencil_mask_front = mask;
+        if (face == 0x0405 /* GL_BACK */ || face == 0x0408 /* GL_FRONT_AND_BACK */)
+            st->rcs->stencil_mask_back = mask;
+    }
+    r_StencilMaskSeparate(face, mask);
 }
 
 static void (APIENTRY *r_glBegin)(GLenum);
@@ -4564,6 +5953,7 @@ void APIENTRY glClear(GLbitfield mask)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(TRUE, mask);
     r_glClear(mask);
 }
 
@@ -4572,6 +5962,7 @@ void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
     r_glDrawArrays(mode, first, count);
 }
 
@@ -4580,6 +5971,7 @@ void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvo
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
     r_glDrawElements(mode, count, type, indices);
 }
 
@@ -4588,7 +5980,53 @@ static void APIENTRY my_DrawRangeElements(GLenum mode, GLuint start, GLuint end,
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
     r_glDrawRangeElements(mode, start, end, count, type, indices);
+}
+
+/* Draws and clears that programs only get from wglGetProcAddress: the read-back caches have to know about them too. */
+static void mark_draw(void)
+{
+    struct memdc *md = current_md();
+    if (md) memdc_mark_dirty(md);
+    else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
+}
+
+#define EXT_DRAWS \
+    X(glMultiDrawArrays, (GLenum mode, const GLint *first, const GLsizei *count, GLsizei n), (mode, first, count, n)) \
+    X(glMultiDrawElements, (GLenum mode, const GLsizei *count, GLenum type, const void *const *indices, GLsizei n), \
+      (mode, count, type, indices, n)) \
+    X(glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei n), (mode, first, count, n)) \
+    X(glDrawElementsInstanced, (GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n), \
+      (mode, count, type, indices, n)) \
+    X(glDrawElementsBaseVertex, (GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base), \
+      (mode, count, type, indices, base)) \
+    X(glDrawRangeElementsBaseVertex, (GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, \
+      const void *indices, GLint base), (mode, start, end, count, type, indices, base)) \
+    X(glClearBufferfv, (GLenum buffer, GLint index, const GLfloat *value), (buffer, index, value)) \
+    X(glClearBufferfi, (GLenum buffer, GLint index, GLfloat depth, GLint stencil), (buffer, index, depth, stencil))
+
+#define X(name, params, args) \
+static void (APIENTRY *r_##name)params; \
+static void APIENTRY my_##name params { mark_draw(); r_##name args; }
+EXT_DRAWS
+#undef X
+
+static PROC ext_draw_proc(const char *name, PROC p)
+{
+    size_t len;
+    if (!p) return NULL;
+#define X(fn, params, args) \
+    len = strlen(#fn); \
+    if (!strncmp(name, #fn, len) && (!name[len] || !strcmp(name + len, "ARB") || !strcmp(name + len, "EXT"))) \
+    { \
+        if (!r_##fn) r_##fn = (void *)p; \
+        return (PROC)my_##fn; \
+    }
+    EXT_DRAWS
+#undef X
+    return NULL;
 }
 
 void APIENTRY glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
@@ -4596,6 +6034,7 @@ void APIENTRY glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
     r_glRectf(x1, y1, x2, y2);
 }
 
@@ -4604,6 +6043,7 @@ void APIENTRY glRectd(GLdouble x1, GLdouble y1, GLdouble x2, GLdouble y2)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
     r_glRectd(x1, y1, x2, y2);
 }
 
@@ -4612,6 +6052,7 @@ void APIENTRY glRecti(GLint x1, GLint y1, GLint x2, GLint y2)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
     r_glRecti(x1, y1, x2, y2);
 }
 
@@ -4620,6 +6061,7 @@ void APIENTRY glBitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yor
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
     r_glBitmap(width, height, xorig, yorig, xmove, ymove, bitmap);
 }
 
@@ -4628,6 +6070,7 @@ void APIENTRY glBegin(GLenum mode)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
     if (!debug)
     {
         r_glBegin(mode);
@@ -4652,6 +6095,7 @@ void APIENTRY glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
     if (!debug)
     {
         if (is_scaled_ctx() && (st = cur_glstate()) && fbo_is_scaled(st->read_fbo) && w > 0 && h > 0)
@@ -4761,12 +6205,278 @@ static BOOL drawpixels_bgr_fast(GLsizei w, GLsizei h, const void *pixels)
     return TRUE;
 }
 
+static BOOL drawpix_ensure_ready(struct rc_state *rcs, GLsizei w, GLsizei h)
+{
+    GLsizei tw = (w + 63) & ~63;
+    GLsizei th = (h + 63) & ~63;
+    GLint old_act = 0x84C0, old_tex = 0, old_prog = 0;
+
+    if (!rcs || rcs->drawpix_failed || !hilite_gl_ready() || !hgl.Uniform4f || !hgl.Uniform1f)
+        return FALSE;
+    if (rcs->drawpix_init_done && rcs->drawpix_w >= w && rcs->drawpix_h >= h)
+        return TRUE;
+
+    r_glGetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, &old_act);
+    hgl.ActiveTexture(0x84C0 /* GL_TEXTURE0 */);
+    r_glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &old_tex);
+    r_glGetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &old_prog);
+    while (r_glGetError() != GL_NO_ERROR) {}
+
+    if (!rcs->drawpix_init_done)
+    {
+        static const char *vs150 =
+            "#version 150 compatibility\n"
+            "uniform vec4 uRect;\n"
+            "uniform vec4 uUv;\n"
+            "uniform float uZ;\n"
+            "out vec2 vUv;\n"
+            "void main() {\n"
+            "  vec2 t = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n"
+            "  vec2 p = vec2(mix(uRect.x, uRect.z, t.x), mix(uRect.y, uRect.w, t.y));\n"
+            "  vUv = vec2(mix(uUv.x, uUv.z, t.x), mix(uUv.y, uUv.w, t.y));\n"
+            "  gl_Position = vec4(p, uZ, 1.0);\n"
+            "}\n";
+        static const char *fs150 =
+            "#version 150 compatibility\n"
+            "uniform sampler2D uTex;\n"
+            "in vec2 vUv;\n"
+            "out vec4 outColor;\n"
+            "void main() {\n"
+            "  outColor = texture(uTex, vUv);\n"
+            "}\n";
+        static const char *vs330 =
+            "#version 330 core\n"
+            "uniform vec4 uRect;\n"
+            "uniform vec4 uUv;\n"
+            "uniform float uZ;\n"
+            "out vec2 vUv;\n"
+            "void main() {\n"
+            "  vec2 t = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n"
+            "  vec2 p = vec2(mix(uRect.x, uRect.z, t.x), mix(uRect.y, uRect.w, t.y));\n"
+            "  vUv = vec2(mix(uUv.x, uUv.z, t.x), mix(uUv.y, uUv.w, t.y));\n"
+            "  gl_Position = vec4(p, uZ, 1.0);\n"
+            "}\n";
+        static const char *fs330 =
+            "#version 330 core\n"
+            "uniform sampler2D uTex;\n"
+            "in vec2 vUv;\n"
+            "out vec4 outColor;\n"
+            "void main() {\n"
+            "  outColor = texture(uTex, vUv);\n"
+            "}\n";
+        GLint loc;
+
+        rcs->drawpix_prog = hilite_compile_prog(vs150, fs150);
+        if (!rcs->drawpix_prog) rcs->drawpix_prog = hilite_compile_prog(vs330, fs330);
+        if (!rcs->drawpix_prog) goto fail;
+        hgl.UseProgram(rcs->drawpix_prog);
+        loc = hgl.GetUniformLocation(rcs->drawpix_prog, "uTex");
+        if (loc >= 0) hgl.Uniform1i(loc, 0);
+        rcs->drawpix_u_rect = hgl.GetUniformLocation(rcs->drawpix_prog, "uRect");
+        rcs->drawpix_u_uv = hgl.GetUniformLocation(rcs->drawpix_prog, "uUv");
+        rcs->drawpix_u_z = hgl.GetUniformLocation(rcs->drawpix_prog, "uZ");
+        if (rcs->drawpix_u_rect < 0 || rcs->drawpix_u_uv < 0 || rcs->drawpix_u_z < 0)
+            goto fail;
+
+        hgl.GenVertexArrays(1, &rcs->drawpix_vao);
+        hgl.GenTextures(1, &rcs->drawpix_tex);
+        if (!rcs->drawpix_vao || !rcs->drawpix_tex)
+            goto fail;
+
+        r_glBindTexture(GL_TEXTURE_2D, rcs->drawpix_tex);
+        hilite_setup_stencil_tex_params();
+        r_glTexImage2D(GL_TEXTURE_2D, 0, 0x8058 /* GL_RGBA8 */, tw, th, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+        if (r_glGetError() != GL_NO_ERROR) goto fail;
+        rcs->drawpix_w = tw;
+        rcs->drawpix_h = th;
+        rcs->drawpix_init_done = TRUE;
+    }
+    else
+    {
+        GLsizei nw = (tw > rcs->drawpix_w) ? tw : rcs->drawpix_w;
+        GLsizei nh = (th > rcs->drawpix_h) ? th : rcs->drawpix_h;
+        r_glBindTexture(GL_TEXTURE_2D, rcs->drawpix_tex);
+        r_glTexImage2D(GL_TEXTURE_2D, 0, 0x8058 /* GL_RGBA8 */, nw, nh, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+        if (r_glGetError() != GL_NO_ERROR) goto fail;
+        rcs->drawpix_w = nw;
+        rcs->drawpix_h = nh;
+    }
+    hgl.UseProgram((GLuint)old_prog);
+    r_glBindTexture(GL_TEXTURE_2D, (GLuint)old_tex);
+    hgl.ActiveTexture((GLenum)old_act);
+    return TRUE;
+
+fail:
+    rcs->drawpix_failed = TRUE;
+    TRACE("fast_drawpix unavailable on this context; falling back to glDrawPixels\n");
+    if (rcs->drawpix_tex) { hgl.DeleteTextures(1, &rcs->drawpix_tex); rcs->drawpix_tex = 0; }
+    if (rcs->drawpix_vao) { hgl.DeleteVertexArrays(1, &rcs->drawpix_vao); rcs->drawpix_vao = 0; }
+    if (rcs->drawpix_prog) { hgl.DeleteProgram(rcs->drawpix_prog); rcs->drawpix_prog = 0; }
+    rcs->drawpix_w = rcs->drawpix_h = 0;
+    rcs->drawpix_init_done = FALSE;
+    hgl.UseProgram((GLuint)old_prog);
+    r_glBindTexture(GL_TEXTURE_2D, (GLuint)old_tex);
+    hgl.ActiveTexture((GLenum)old_act);
+    while (r_glGetError() != GL_NO_ERROR) {}
+    return FALSE;
+}
+
+/* State that changes how a rectangle is drawn but that glDrawPixels ignores. */
+static BOOL polygon_state_set(void)
+{
+    GLint mode[2] = { 0x1B02 /* GL_FILL */, 0x1B02 };
+    int i;
+    r_glGetIntegerv(0x0B40 /* GL_POLYGON_MODE */, mode);
+    if (mode[0] != 0x1B02 || hgl.IsEnabled(0x0B42 /* GL_POLYGON_STIPPLE */)) return TRUE;
+    for (i = 0; i < 6; i++)
+        if (hgl.IsEnabled(0x3000 /* GL_CLIP_PLANE0 */ + i)) return TRUE;
+    return FALSE;
+}
+
+static BOOL drawpixels_tex_fast(GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels)
+{
+    struct gl_scale_state *st;
+    struct rc_state *rcs;
+    GLint unpack_buf = 0, vp[4] = { 0 };
+    GLint old_act = 0x84C0, old_tex = 0, old_prog = 0, old_vao = 0;
+    GLboolean map_color = GL_FALSE, rp_valid = GL_FALSE, old_cull = GL_FALSE;
+    GLfloat rpos[4] = { 0 }, dr[2] = { 0.0f, 1.0f }, zoom_x = 1.0f, zoom_y = 1.0f;
+    float dz, ndc_z, nx0, ny0, nx1, ny1, u1, v1;
+
+    if (!fast_drawpix || !is_wmgl || current_md() || !pixels || w <= 0 || h <= 0 || w > 8192 || h > 8192)
+        return FALSE;
+    if (type != GL_UNSIGNED_BYTE || (format != GL_BGRA && format != GL_BGR && format != GL_RGBA))
+        return FALSE;
+    st = cur_glstate();
+    rcs = st ? st->rcs : NULL;
+    if (!rcs || rcs->drawpix_failed)
+        return FALSE;
+    if (!hilite_gl_ready() || !hgl.Uniform4f || !hgl.Uniform1f)
+        return FALSE;
+
+    r_glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING_, &unpack_buf);
+    if (unpack_buf) return FALSE;
+    if (hgl.IsEnabled(0x0BC0 /* GL_ALPHA_TEST */) || polygon_state_set()) return FALSE;
+    hgl.GetBooleanv(0x0D10 /* GL_MAP_COLOR */, &map_color);
+    if (map_color) return FALSE;
+
+    hgl.GetBooleanv(0x0B08 /* GL_CURRENT_RASTER_POSITION_VALID */, &rp_valid);
+    if (!rp_valid) return TRUE;
+
+    r_glGetFloatv(0x0D16 /* GL_ZOOM_X */, &zoom_x);
+    r_glGetFloatv(0x0D17 /* GL_ZOOM_Y */, &zoom_y);
+    if (zoom_x == 0.0f || zoom_y == 0.0f) return TRUE;
+
+    r_glGetIntegerv(0x0BA2 /* GL_VIEWPORT */, vp);
+    if (vp[2] <= 0 || vp[3] <= 0) return FALSE;
+
+    if (!drawpix_ensure_ready(rcs, w, h))
+        return FALSE;
+
+    r_glGetFloatv(0x0B07 /* GL_CURRENT_RASTER_POSITION */, rpos);
+    r_glGetFloatv(0x0B70 /* GL_DEPTH_RANGE */, dr);
+    dz = dr[1] - dr[0];
+    if (dz < 0.0f) dz = -dz;
+    if (dz <= 1e-7f)
+        ndc_z = 0.0f;
+    else
+    {
+        ndc_z = (2.0f * rpos[2] - (dr[0] + dr[1])) / (dr[1] - dr[0]);
+        if (ndc_z < -1.0f) ndc_z = -1.0f;
+        if (ndc_z > 1.0f) ndc_z = 1.0f;
+    }
+
+    nx0 = ((rpos[0] - (float)vp[0]) / (float)vp[2]) * 2.0f - 1.0f;
+    ny0 = ((rpos[1] - (float)vp[1]) / (float)vp[3]) * 2.0f - 1.0f;
+    nx1 = ((rpos[0] + (float)w * zoom_x - (float)vp[0]) / (float)vp[2]) * 2.0f - 1.0f;
+    ny1 = ((rpos[1] + (float)h * zoom_y - (float)vp[1]) / (float)vp[3]) * 2.0f - 1.0f;
+    u1 = (float)w / (float)rcs->drawpix_w;
+    v1 = (float)h / (float)rcs->drawpix_h;
+
+    r_glGetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, &old_act);
+    hgl.ActiveTexture(0x84C0 /* GL_TEXTURE0 */);
+    r_glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &old_tex);
+    r_glGetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &old_prog);
+    r_glGetIntegerv(0x85B5 /* GL_VERTEX_ARRAY_BINDING */, &old_vao);
+    old_cull = hgl.IsEnabled(0x0B44 /* GL_CULL_FACE */);
+
+    r_glBindTexture(GL_TEXTURE_2D, rcs->drawpix_tex);
+    if (format == GL_BGR)
+    {
+        GLint align = 4, row_len = 0, skip_rows = 0, skip_px = 0;
+        size_t need = (size_t)w * (size_t)h * 4;
+        size_t row_px, src_stride;
+        const BYTE *src_base;
+        int dy;
+
+        EnterCriticalSection(&bgr_lock);
+        if (need > bgr_scratch_cap)
+        {
+            BYTE *nb = realloc(bgr_scratch, need);
+            if (!nb)
+            {
+                LeaveCriticalSection(&bgr_lock);
+                r_glBindTexture(GL_TEXTURE_2D, (GLuint)old_tex);
+                hgl.ActiveTexture((GLenum)old_act);
+                return FALSE;
+            }
+            bgr_scratch = nb;
+            bgr_scratch_cap = need;
+        }
+        r_glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+        r_glGetIntegerv(GL_UNPACK_ROW_LENGTH_, &row_len);
+        r_glGetIntegerv(GL_UNPACK_SKIP_ROWS_, &skip_rows);
+        r_glGetIntegerv(GL_UNPACK_SKIP_PIXELS_, &skip_px);
+        row_px = (row_len > 0) ? (size_t)row_len : (size_t)w;
+        src_stride = row_px * 3;
+        if (align > 1) src_stride = (src_stride + (size_t)align - 1) & ~((size_t)align - 1);
+        src_base = (const BYTE *)pixels + (size_t)skip_rows * src_stride + (size_t)skip_px * 3;
+        for (dy = 0; dy < h; dy++)
+            unpack_bgr_to_bgra_ssse3(src_base + (size_t)dy * src_stride,
+                                     bgr_scratch + (size_t)dy * (size_t)w * 4, w);
+        if (align != 4) r_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (row_len != 0) r_glPixelStorei(GL_UNPACK_ROW_LENGTH_, 0);
+        if (skip_rows != 0) r_glPixelStorei(GL_UNPACK_SKIP_ROWS_, 0);
+        if (skip_px != 0) r_glPixelStorei(GL_UNPACK_SKIP_PIXELS_, 0);
+        r_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, bgr_scratch);
+        if (align != 4) r_glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+        if (row_len != 0) r_glPixelStorei(GL_UNPACK_ROW_LENGTH_, row_len);
+        if (skip_rows != 0) r_glPixelStorei(GL_UNPACK_SKIP_ROWS_, skip_rows);
+        if (skip_px != 0) r_glPixelStorei(GL_UNPACK_SKIP_PIXELS_, skip_px);
+        LeaveCriticalSection(&bgr_lock);
+    }
+    else
+    {
+        r_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, format, GL_UNSIGNED_BYTE, pixels);
+    }
+
+    if (old_cull) r_glDisable(0x0B44 /* GL_CULL_FACE */);
+    hgl.UseProgram(rcs->drawpix_prog);
+    hgl.BindVertexArray(rcs->drawpix_vao);
+    hgl.Uniform4f(rcs->drawpix_u_rect, nx0, ny0, nx1, ny1);
+    hgl.Uniform4f(rcs->drawpix_u_uv, 0.0f, 0.0f, u1, v1);
+    hgl.Uniform1f(rcs->drawpix_u_z, ndc_z);
+    r_glDrawArrays(0x0005 /* GL_TRIANGLE_STRIP */, 0, 4);
+
+    if (old_cull) r_glEnable(0x0B44 /* GL_CULL_FACE */);
+    hgl.BindVertexArray((GLuint)old_vao);
+    hgl.UseProgram((GLuint)old_prog);
+    r_glBindTexture(GL_TEXTURE_2D, (GLuint)old_tex);
+    hgl.ActiveTexture((GLenum)old_act);
+    if (perf || perf_ui) InterlockedIncrement(&perf_drawpix_fast);
+    return TRUE;
+}
+
 void APIENTRY glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels)
 {
     struct memdc *md = current_md();
-    BOOL fast_ok = (format == GL_BGR && type == GL_UNSIGNED_BYTE) && drawpixels_bgr_fast(w, h, pixels);
+    BOOL fast_ok = FALSE;
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
+    fast_ok = drawpixels_tex_fast(w, h, format, type, pixels);
+    if (!fast_ok && format == GL_BGR && type == GL_UNSIGNED_BYTE)
+        fast_ok = drawpixels_bgr_fast(w, h, pixels);
     if (!debug)
     {
         if (!fast_ok) r_glDrawPixels(w, h, format, type, pixels);
@@ -4871,6 +6581,7 @@ void APIENTRY glPushAttrib(GLbitfield mask)
     {
         rcs->attribs[rcs->attrib_depth].mask = mask;
         rcs->attribs[rcs->attrib_depth].draw_buffer = current_draw_buffer;
+        rcs->attribs[rcs->attrib_depth].read_buffer = rcs->read_buffer;
         rcs->attribs[rcs->attrib_depth].fbo = st->draw_fbo;
     }
     rcs->attrib_depth++;
@@ -4881,10 +6592,27 @@ void APIENTRY glPopAttrib(void)
     struct gl_scale_state *st = cur_glstate();
     struct rc_state *rcs = st ? st->rcs : NULL;
     GLenum b;
+    GLbitfield mask;
     int i;
     if (!rcs || st->list_mode == GL_COMPILE || rcs->attrib_depth <= 0) { r_glPopAttrib(); return; }
     i = --rcs->attrib_depth;
-    if (i >= RC_ATTRIB_DEPTH || !(rcs->attribs[i].mask & GL_COLOR_BUFFER_BIT) || st->draw_fbo)
+    if (i >= RC_ATTRIB_DEPTH)
+    {
+        rcs->state_valid = FALSE;
+        rcs->depth_mask_known = FALSE;
+        r_glPopAttrib();
+        return;
+    }
+    mask = rcs->attribs[i].mask;
+    if (mask & (0x00002000 /* GL_ENABLE_BIT */ | 0x00080000 /* GL_SCISSOR_BIT */ |
+                0x00004000 /* GL_COLOR_BUFFER_BIT */ | 0x00000100 /* GL_DEPTH_BUFFER_BIT */ |
+                0x00000400 /* GL_STENCIL_BUFFER_BIT */))
+        rcs->state_valid = FALSE;
+    if (mask & 0x00000100 /* GL_DEPTH_BUFFER_BIT */)
+        rcs->depth_mask_known = FALSE;
+    if ((mask & 0x00000020 /* GL_PIXEL_MODE_BIT */) && !st->read_fbo)
+        rcs->read_buffer = rcs->attribs[i].read_buffer;
+    if (!(mask & GL_COLOR_BUFFER_BIT) || st->draw_fbo)
     {
         r_glPopAttrib();
         return;
@@ -4899,6 +6627,9 @@ void APIENTRY glPopAttrib(void)
 void APIENTRY glReadBuffer(GLenum b)
 {
     static unsigned n;
+    struct gl_scale_state *st = cur_glstate();
+    if (st && st->rcs && !st->read_fbo && st->list_mode != GL_COMPILE)
+        st->rcs->read_buffer = b;
     if (debug && (++n <= 20 || n % 500 == 0)) TRACE("glReadBuffer #%u: %s (%#x)\n", n, buffer_name(b), b);
     r_glReadBuffer(b);
 }
@@ -5922,7 +7653,11 @@ static void maxframe_snap_to_work_area(HWND hwnd)
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
     if (GetWindowRgnBox(hwnd, &rb) != ERROR)
-        SetWindowRgn(hwnd, NULL, TRUE);
+    {
+        maxframe_in_sync = TRUE;
+        SetWindowRgn(hwnd, NULL, FALSE);
+        maxframe_in_sync = FALSE;
+    }
     if (!GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return;
     ClientToScreen(hwnd, &c0);
     work_w = mi.rcWork.right - mi.rcWork.left;
@@ -5976,12 +7711,16 @@ static LRESULT CALLBACK maxframe_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     if (msg == WM_SIZE || msg == WM_WINDOWPOSCHANGED)
     {
         LRESULT ret = CallWindowProcW(orig, hwnd, msg, wp, lp);
-        if (IsZoomed(hwnd))
+        if (!maxframe_in_sync && IsZoomed(hwnd))
         {
             RECT rb;
             if (GetWindowRgnBox(hwnd, &rb) != ERROR)
-                SetWindowRgn(hwnd, NULL, TRUE);
-            if (!maxframe_in_sync && msg == WM_SIZE && wp == SIZE_MAXIMIZED)
+            {
+                maxframe_in_sync = TRUE;
+                SetWindowRgn(hwnd, NULL, FALSE);
+                maxframe_in_sync = FALSE;
+            }
+            if (msg == WM_SIZE && wp == SIZE_MAXIMIZED)
                 maxframe_snap_to_work_area(hwnd);
         }
         return ret;
@@ -6393,119 +8132,563 @@ static void patch_dwm_module(HMODULE mod)
         TRACE("patched dwmapi/radial imports (%p)\n", (void *)mod);
 }
 
-/* Point one imported function of a module to ours. *orig gets the previous address the first time. */
-static BOOL hook_import(HMODULE mod, const char *func, void *hook, void **orig)
-{
-    BYTE *b = (BYTE *)mod;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)b;
-    IMAGE_NT_HEADERS *nt;
-    IMAGE_DATA_DIRECTORY *dd;
-    IMAGE_IMPORT_DESCRIPTOR *imp;
+/* ---- Gecko xul.dll GetShortPathNameW 2-level LRU cache (MEMDC_GL_GECKO_SHORTPATH=1) ---- */
+#define GSP_CACHE_CAP 512
+#define GSP_PATH_CAP 512
+#define GSP_TTL_MS 60000ULL
+#define GSP_NEG_TTL_MS 2000ULL
 
-    if (!mod || dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
-    nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return FALSE;
-    dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dd->VirtualAddress) return FALSE;
-    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(b + dd->VirtualAddress); imp->Name; imp++)
-    {
-        IMAGE_THUNK_DATA *name, *iat;
-        if (!imp->OriginalFirstThunk) continue;   /* the names are only there */
-        name = (IMAGE_THUNK_DATA *)(b + imp->OriginalFirstThunk);
-        iat = (IMAGE_THUNK_DATA *)(b + imp->FirstThunk);
-        for (; name->u1.AddressOfData; name++, iat++)
-        {
-            DWORD prot;
-            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
-            if (strcmp((const char *)((IMAGE_IMPORT_BY_NAME *)(b + name->u1.AddressOfData))->Name, func)) continue;
-            if ((void *)iat->u1.Function == hook) return TRUE;
-            if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &prot)) return FALSE;
-            if (orig && !*orig) *orig = (void *)iat->u1.Function;
-            iat->u1.Function = (ULONG_PTR)hook;
-            VirtualProtect(&iat->u1.Function, sizeof(void *), prot, &prot);
-            TRACE("patched import %s (%p)\n", func, (void *)mod);
-            return TRUE;
-        }
-    }
-    return FALSE;
+struct gsp_entry
+{
+    WCHAR key[GSP_PATH_CAP];
+    WCHAR comp[MAX_PATH];
+    DWORD key_len;
+    DWORD comp_len;
+    DWORD key_hash;
+    DWORD last_err;
+    ULONGLONG tick_ms;
+    UINT64 lru;
+    BOOL used;
+    BOOL negative;
+    BOOL is_dir;
+};
+
+static struct gsp_entry gsp_cache[GSP_CACHE_CAP];
+static UINT64 gsp_lru_seq;
+static DWORD (WINAPI *orig_xul_GetShortPathNameW)(LPCWSTR, LPWSTR, DWORD);
+
+static WCHAR gsp_towlower(WCHAR c)
+{
+    if (c >= L'A' && c <= L'Z') return (WCHAR)(c + (L'a' - L'A'));
+    return c;
 }
 
-/* Wine Gecko (xul.dll) shows the Enhanced Tooltips. nsLocalFile::Equals and Contains compare the short 8.3 forms of
- * two paths, and a tooltip page compares the addresses of its files with each other again and again. Wine's
- * GetShortPathNameW opens and lists every folder of the path each time: the UI thread stood in it for 6 seconds.
- * Answer with the path itself, as Windows does on a volume without short names. Gecko then compares the long paths,
- * which it also does by itself whenever the call fails. */
-static DWORD WINAPI se_xul_GetShortPathNameW(LPCWSTR path, LPWSTR out, DWORD size)
+static DWORD gsp_fnv1a(const WCHAR *s, DWORD len)
 {
-    static volatile LONG calls;
-    size_t len;
-
-    if (hanglog_ms > 0)
+    DWORD h = 2166136261u, i;
+    for (i = 0; i < len; i++)
     {
-        LONG n = InterlockedIncrement(&calls);
-        if (n == 1 || n == 100 || n == 1000 || n % 10000 == 0)
+        h ^= (DWORD)(unsigned short)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int gsp_find_locked(const WCHAR *lkey, DWORD key_len, DWORD hash)
+{
+    int i;
+    for (i = 0; i < GSP_CACHE_CAP; i++)
+    {
+        if (gsp_cache[i].used && gsp_cache[i].key_hash == hash &&
+            gsp_cache[i].key_len == key_len &&
+            !memcmp(gsp_cache[i].key, lkey, (size_t)key_len * sizeof(WCHAR)))
+            return i;
+    }
+    return -1;
+}
+
+static void gsp_store_locked(const WCHAR *lkey, DWORD key_len, DWORD hash,
+                             const WCHAR *comp, DWORD comp_len,
+                             BOOL negative, BOOL is_dir, DWORD last_err, ULONGLONG now)
+{
+    int i, slot = -1;
+    UINT64 best_lru = (UINT64)-1;
+    if (key_len >= GSP_PATH_CAP || comp_len >= MAX_PATH) return;
+    slot = gsp_find_locked(lkey, key_len, hash);
+    if (slot < 0)
+    {
+        for (i = 0; i < GSP_CACHE_CAP; i++)
         {
-            fprintf(stderr, "memdc_gl: %ld short path requests from xul.dll answered without the disk\n", n);
-            fflush(stderr);
+            if (!gsp_cache[i].used) { slot = i; break; }
+            if (gsp_cache[i].lru < best_lru) { best_lru = gsp_cache[i].lru; slot = i; }
         }
     }
-    if (!path)
+    if (slot < 0) return;
+    memcpy(gsp_cache[slot].key, lkey, (size_t)(key_len + 1) * sizeof(WCHAR));
+    if (!negative && comp)
+        memcpy(gsp_cache[slot].comp, comp, (size_t)(comp_len + 1) * sizeof(WCHAR));
+    else
+        gsp_cache[slot].comp[0] = 0;
+    gsp_cache[slot].key_len = key_len;
+    gsp_cache[slot].comp_len = negative ? 0 : comp_len;
+    gsp_cache[slot].key_hash = hash;
+    gsp_cache[slot].last_err = last_err;
+    gsp_cache[slot].tick_ms = now;
+    gsp_cache[slot].lru = ++gsp_lru_seq;
+    gsp_cache[slot].used = TRUE;
+    gsp_cache[slot].negative = negative;
+    gsp_cache[slot].is_dir = negative ? FALSE : is_dir;
+}
+
+static BOOL gsp_resolve_component(const WCHAR *canon, DWORD canon_len,
+                                  WCHAR *out_comp, DWORD out_cap, DWORD *out_len, BOOL *out_is_dir)
+{
+    WCHAR lkey[GSP_PATH_CAP];
+    WIN32_FIND_DATAW fd;
+    HANDLE hf;
+    DWORD i, hash, comp_len, attr, err, cached_err = 0;
+    const WCHAR *comp;
+    ULONGLONG now;
+    int slot;
+    BOOL stale = FALSE, was_neg = FALSE, hit = FALSE, is_dir = FALSE;
+
+    if (canon_len <= 3 || canon_len >= GSP_PATH_CAP) return FALSE;
+    for (i = 0; i < canon_len; i++) lkey[i] = gsp_towlower(canon[i]);
+    lkey[canon_len] = 0;
+    hash = gsp_fnv1a(lkey, canon_len);
+    now = GetTickCount64();
+
+    EnterCriticalSection(&gsp_cs);
+    slot = gsp_find_locked(lkey, canon_len, hash);
+    if (slot >= 0)
     {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return 0;
+        ULONGLONG ttl = gsp_cache[slot].negative ? GSP_NEG_TTL_MS : GSP_TTL_MS;
+        if (now - gsp_cache[slot].tick_ms < ttl)
+        {
+            gsp_cache[slot].lru = ++gsp_lru_seq;
+            hit = TRUE;
+            was_neg = gsp_cache[slot].negative;
+            if (was_neg)
+            {
+                cached_err = gsp_cache[slot].last_err;
+            }
+            else if (gsp_cache[slot].comp_len < out_cap)
+            {
+                memcpy(out_comp, gsp_cache[slot].comp, (size_t)(gsp_cache[slot].comp_len + 1) * sizeof(WCHAR));
+                *out_len = gsp_cache[slot].comp_len;
+                *out_is_dir = gsp_cache[slot].is_dir;
+            }
+            else
+            {
+                hit = FALSE;
+            }
+        }
+        else
+        {
+            stale = TRUE;
+            was_neg = gsp_cache[slot].negative;
+        }
     }
-    len = wcslen(path);
-    if (!out || size <= len) return (DWORD)len + 1;
-    memmove(out, path, (len + 1) * sizeof(*path));
-    return (DWORD)len;
+    LeaveCriticalSection(&gsp_cs);
+
+    if (hit)
+    {
+        if (perf || perf_ui) InterlockedIncrement(&perf_gsp_hits);
+        if (was_neg)
+        {
+            SetLastError(cached_err);
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    if (stale && !was_neg)
+    {
+        attr = GetFileAttributesW(canon);
+        if (attr == INVALID_FILE_ATTRIBUTES)
+        {
+            err = GetLastError();
+            EnterCriticalSection(&gsp_cs);
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_NAME)
+                gsp_store_locked(lkey, canon_len, hash, NULL, 0, TRUE, FALSE, err, now);
+            else
+            {
+                slot = gsp_find_locked(lkey, canon_len, hash);
+                if (slot >= 0) gsp_cache[slot].used = FALSE;
+            }
+            LeaveCriticalSection(&gsp_cs);
+            SetLastError(err);
+            return FALSE;
+        }
+        is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        {
+            BOOL refreshed = FALSE;
+            EnterCriticalSection(&gsp_cs);
+            slot = gsp_find_locked(lkey, canon_len, hash);
+            if (slot >= 0 && !gsp_cache[slot].negative && gsp_cache[slot].comp_len < out_cap)
+            {
+                gsp_cache[slot].tick_ms = now;
+                gsp_cache[slot].lru = ++gsp_lru_seq;
+                gsp_cache[slot].is_dir = is_dir;
+                memcpy(out_comp, gsp_cache[slot].comp, (size_t)(gsp_cache[slot].comp_len + 1) * sizeof(WCHAR));
+                *out_len = gsp_cache[slot].comp_len;
+                *out_is_dir = is_dir;
+                refreshed = TRUE;
+            }
+            LeaveCriticalSection(&gsp_cs);
+            if (refreshed)
+            {
+                if (perf || perf_ui) InterlockedIncrement(&perf_gsp_hits);
+                return TRUE;
+            }
+        }
+    }
+
+    if (perf || perf_ui) InterlockedIncrement(&perf_gsp_misses);
+    /* MUST use FindExInfoStandard so cAlternateFileName is populated. */
+    hf = FindFirstFileExW(canon, FindExInfoStandard, &fd, FindExSearchNameMatch, NULL, 0);
+    if (hf == INVALID_HANDLE_VALUE)
+    {
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_NAME)
+        {
+            EnterCriticalSection(&gsp_cs);
+            gsp_store_locked(lkey, canon_len, hash, NULL, 0, TRUE, FALSE, err, now);
+            LeaveCriticalSection(&gsp_cs);
+        }
+        SetLastError(err);
+        return FALSE;
+    }
+    FindClose(hf);
+
+    comp = fd.cAlternateFileName[0] ? fd.cAlternateFileName : fd.cFileName;
+    comp_len = (DWORD)wcslen(comp);
+    is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (comp_len >= MAX_PATH || comp_len >= out_cap) return FALSE;
+
+    EnterCriticalSection(&gsp_cs);
+    gsp_store_locked(lkey, canon_len, hash, comp, comp_len, FALSE, is_dir, 0, now);
+    LeaveCriticalSection(&gsp_cs);
+
+    memcpy(out_comp, comp, (size_t)(comp_len + 1) * sizeof(WCHAR));
+    *out_len = comp_len;
+    *out_is_dir = is_dir;
+    return TRUE;
+}
+
+static DWORD WINAPI se_xul_GetShortPathNameW(LPCWSTR lpszLongPath, LPWSTR lpszShortPath, DWORD cchBuffer)
+{
+    WCHAR canon[GSP_PATH_CAP], res[GSP_PATH_CAP], comp[MAX_PATH];
+    DWORD len, i, canon_len = 3, res_len = 2;
+    BOOL cur_is_dir = TRUE;
+    DWORD (WINAPI *orig)(LPCWSTR, LPWSTR, DWORD) = orig_xul_GetShortPathNameW;
+
+    if (!orig)
+        orig = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetShortPathNameW");
+    if (!gecko_shortpath || !lpszLongPath || !lpszLongPath[0])
+        return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+
+    len = (DWORD)wcslen(lpszLongPath);
+    if (len <= 3 || len >= GSP_PATH_CAP - 4 ||
+        !((lpszLongPath[0] >= L'A' && lpszLongPath[0] <= L'Z') ||
+          (lpszLongPath[0] >= L'a' && lpszLongPath[0] <= L'z')) ||
+        lpszLongPath[1] != L':' || (lpszLongPath[2] != L'\\' && lpszLongPath[2] != L'/'))
+        return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+
+    for (i = 2; i < len; i++)
+    {
+        WCHAR c = lpszLongPath[i];
+        if (c == L':' || c == L'*' || c == L'?')
+            return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+    }
+
+    /* Resolve component-by-component left-to-right, preserving '/', '\', '\\', '.' and '..' verbatim like Wine. */
+    canon[0] = lpszLongPath[0];
+    canon[1] = L':';
+    canon[2] = L'\\';
+    canon[3] = 0;
+    res[0] = lpszLongPath[0];
+    res[1] = L':';
+    res[2] = 0;
+    i = 2;
+    while (i < len)
+    {
+        DWORD start, clen, comp_len = 0;
+        BOOL is_dir = FALSE;
+
+        if (lpszLongPath[i] == L'\\' || lpszLongPath[i] == L'/')
+        {
+            if (!cur_is_dir)
+                return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+            while (i < len && (lpszLongPath[i] == L'\\' || lpszLongPath[i] == L'/'))
+            {
+                if (res_len + 1 >= GSP_PATH_CAP - 1)
+                    return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+                res[res_len++] = lpszLongPath[i++];
+            }
+            if (i >= len) break;
+        }
+
+        if (!cur_is_dir)
+            return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+
+        start = i;
+        while (i < len && lpszLongPath[i] != L'\\' && lpszLongPath[i] != L'/') i++;
+        clen = i - start;
+
+        if (clen == 1 && lpszLongPath[start] == L'.')
+        {
+            if (res_len + 1 >= GSP_PATH_CAP - 1)
+                return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+            res[res_len++] = L'.';
+        }
+        else if (clen == 2 && lpszLongPath[start] == L'.' && lpszLongPath[start + 1] == L'.')
+        {
+            if (res_len + 2 >= GSP_PATH_CAP - 1)
+                return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+            res[res_len++] = L'.';
+            res[res_len++] = L'.';
+            while (canon_len > 3 && canon[canon_len - 1] != L'\\') canon_len--;
+            if (canon_len > 3) canon_len--;
+            canon[canon_len] = 0;
+            cur_is_dir = TRUE;
+        }
+        else
+        {
+            if (canon_len > 3)
+            {
+                if (canon_len + 1 >= GSP_PATH_CAP - 1)
+                    return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+                canon[canon_len++] = L'\\';
+            }
+            if (canon_len + clen >= GSP_PATH_CAP - 1)
+                return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+            memcpy(canon + canon_len, lpszLongPath + start, (size_t)clen * sizeof(WCHAR));
+            canon_len += clen;
+            canon[canon_len] = 0;
+
+            if (!gsp_resolve_component(canon, canon_len, comp, MAX_PATH, &comp_len, &is_dir))
+                return 0;
+
+            if (res_len + comp_len >= GSP_PATH_CAP - 1)
+                return orig ? orig(lpszLongPath, lpszShortPath, cchBuffer) : 0;
+            memcpy(res + res_len, comp, (size_t)comp_len * sizeof(WCHAR));
+            res_len += comp_len;
+            cur_is_dir = is_dir;
+        }
+    }
+    res[res_len] = 0;
+
+    if (!lpszShortPath || cchBuffer <= res_len)
+        return res_len + 1;
+    memcpy(lpszShortPath, res, (size_t)(res_len + 1) * sizeof(WCHAR));
+    return res_len;
 }
 
 static void patch_xul_module(HMODULE mod)
 {
-    if (xul_shortpath_fix) hook_import(mod, "GetShortPathNameW", (void *)se_xul_GetShortPathNameW, NULL);
-}
+    static HMODULE patched_xul;
+    BYTE *b;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY *dd;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+    BOOL patched_any = FALSE;
 
-/* Each time the title of the main window changes, Codejock's CXTPCommandBarsFrameHook recalculates the frame twice, and
- * each time cuts a maximized window to the work area with SetWindowRgn. maxframe_wndproc then takes that region away
- * again. Under Wine each of the two calls changes the shape of the Mac window and starts a complete frame calculation
- * of its own, so a title change took six of them instead of two: 0.6 to 1.1 s in the hang log. Do not let the region
- * reach the maximized main window. */
-static int (WINAPI *r_xtp_SetWindowRgn)(HWND, HRGN, BOOL);
-
-static int WINAPI se_xtp_SetWindowRgn(HWND hwnd, HRGN rgn, BOOL redraw)
-{
-    RECT box;
-    /* While the window is being maximized it still has its rounded region: leave that change as it was. */
-    if (hwnd && hwnd == maxframe_hwnd && IsZoomed(hwnd) && GetWindowRgnBox(hwnd, &box) == ERROR)
+    if (!mod || mod == patched_xul || !gecko_shortpath) return;
+    b = (BYTE *)mod;
+    dos = (IMAGE_DOS_HEADER *)b;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dd->VirtualAddress) return;
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(b + dd->VirtualAddress); imp->Name; imp++)
     {
-        if (rgn) DeleteObject(rgn);   /* on success the region belongs to the window */
-        return TRUE;
+        const char *dll = (const char *)(b + imp->Name);
+        IMAGE_THUNK_DATA *name, *iat;
+        if (_stricmp(dll, "kernel32.dll") && _strnicmp(dll, "api-ms-win-core-file-", 21))
+            continue;
+        name = (IMAGE_THUNK_DATA *)(b + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        iat = (IMAGE_THUNK_DATA *)(b + imp->FirstThunk);
+        for (; name->u1.AddressOfData; name++, iat++)
+        {
+            const char *fn;
+            DWORD alt;
+            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
+            fn = (const char *)((IMAGE_IMPORT_BY_NAME *)(b + name->u1.AddressOfData))->Name;
+            if (strcmp(fn, "GetShortPathNameW") != 0) continue;
+            if (!orig_xul_GetShortPathNameW)
+                orig_xul_GetShortPathNameW = (void *)iat->u1.Function;
+            if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &alt)) continue;
+            iat->u1.Function = (ULONG_PTR)se_xul_GetShortPathNameW;
+            VirtualProtect(&iat->u1.Function, sizeof(void *), alt, &alt);
+            patched_any = TRUE;
+        }
     }
-    return (r_xtp_SetWindowRgn ? r_xtp_SetWindowRgn : SetWindowRgn)(hwnd, rgn, redraw);
+    if (patched_any)
+    {
+        patched_xul = mod;
+        TRACE("patched xul.dll GetShortPathNameW (%p)\n", (void *)mod);
+    }
 }
 
-/* In the same calculations the toolkit asks whether the Windows taskbar hides itself, to leave a line for it. Wine
- * asks another process (explorer.exe) with FindWindow and SendMessageTimeout, which always says yes. There is no such
- * bar on the Mac: say no at once. */
-static UINT_PTR (WINAPI *r_xtp_SHAppBarMessage)(DWORD, PAPPBARDATA);
+/* ---- ToolkitPro SHAppBarMessage & SetWindowRgn IAT hooks ---- */
+#define SE_ABM_GETSTATE 4
+#define SE_ABM_GETAUTOHIDEBAR 7
+static UINT_PTR (WINAPI *orig_SHAppBarMessage)(DWORD, void *);
+static int (WINAPI *orig_toolkitpro_SetWindowRgn)(HWND, HRGN, BOOL);
 
-static UINT_PTR WINAPI se_xtp_SHAppBarMessage(DWORD msg, PAPPBARDATA data)
+static UINT_PTR WINAPI se_SHAppBarMessage(DWORD dwMessage, void *pData)
 {
-    if (msg == ABM_GETSTATE || !r_xtp_SHAppBarMessage) return msg == ABM_GETSTATE ? ABS_ALWAYSONTOP : 0;
-    return r_xtp_SHAppBarMessage(msg, data);
+    if (fast_appbar && (dwMessage == SE_ABM_GETSTATE || dwMessage == SE_ABM_GETAUTOHIDEBAR))
+        return 0;
+    return orig_SHAppBarMessage ? orig_SHAppBarMessage(dwMessage, pData) : 0;
 }
 
-static void patch_xtp_frame_module(HMODULE mod)
+static int WINAPI se_toolkitpro_SetWindowRgn(HWND hwnd, HRGN hRgn, BOOL bRedraw)
 {
-    if (!maxframe_fix || !framergn_fix) return;
-    hook_import(mod, "SetWindowRgn", (void *)se_xtp_SetWindowRgn, (void **)&r_xtp_SetWindowRgn);
-    hook_import(mod, "SHAppBarMessage", (void *)se_xtp_SHAppBarMessage, (void **)&r_xtp_SHAppBarMessage);
+    RECT rb;
+    /* While the window is being maximized it still has its rounded region: let that change through, maxframe_wndproc
+     * removes the region afterwards. Taking it away here made the window fall back to its normal size (X11 driver). */
+    if (maxframe_fix && maxframe_hwnd && hwnd == maxframe_hwnd && IsZoomed(hwnd) &&
+        GetWindowRgnBox(hwnd, &rb) == ERROR)
+    {
+        if (hRgn) DeleteObject(hRgn);
+        return 1;
+    }
+    return (orig_toolkitpro_SetWindowRgn ? orig_toolkitpro_SetWindowRgn : SetWindowRgn)(hwnd, hRgn, bRedraw);
 }
 
-static BOOL dll_name_is(const SE_UNICODE_STRING *name, const wchar_t *want)
+static void patch_toolkitpro_module(HMODULE mod)
 {
-    size_t len = wcslen(want);
-    return name->Length == len * sizeof(wchar_t) && _wcsnicmp(name->Buffer, want, len) == 0;
+    static HMODULE patched_xtp;
+    BYTE *b;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY *dd;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+    BOOL patched_any = FALSE;
+
+    if (!mod || mod == patched_xtp) return;
+    b = (BYTE *)mod;
+    dos = (IMAGE_DOS_HEADER *)b;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dd->VirtualAddress) return;
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(b + dd->VirtualAddress); imp->Name; imp++)
+    {
+        const char *dll = (const char *)(b + imp->Name);
+        BOOL is_shell = (_stricmp(dll, "shell32.dll") == 0);
+        BOOL is_user = (_stricmp(dll, "user32.dll") == 0);
+        IMAGE_THUNK_DATA *name, *iat;
+        if (!is_shell && !is_user) continue;
+        name = (IMAGE_THUNK_DATA *)(b + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        iat = (IMAGE_THUNK_DATA *)(b + imp->FirstThunk);
+        for (; name->u1.AddressOfData; name++, iat++)
+        {
+            const char *fn;
+            void *rep = NULL;
+            DWORD alt;
+            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
+            fn = (const char *)((IMAGE_IMPORT_BY_NAME *)(b + name->u1.AddressOfData))->Name;
+            if (is_shell && !strcmp(fn, "SHAppBarMessage"))
+            {
+                if (!orig_SHAppBarMessage) orig_SHAppBarMessage = (void *)iat->u1.Function;
+                rep = (void *)se_SHAppBarMessage;
+            }
+            else if (is_user && !strcmp(fn, "SetWindowRgn"))
+            {
+                if (!orig_toolkitpro_SetWindowRgn) orig_toolkitpro_SetWindowRgn = (void *)iat->u1.Function;
+                rep = (void *)se_toolkitpro_SetWindowRgn;
+            }
+            if (!rep) continue;
+            if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &alt)) continue;
+            iat->u1.Function = (ULONG_PTR)rep;
+            VirtualProtect(&iat->u1.Function, sizeof(void *), alt, &alt);
+            patched_any = TRUE;
+        }
+    }
+    if (patched_any)
+    {
+        patched_xtp = mod;
+        TRACE("patched ToolkitPro SHAppBarMessage/SetWindowRgn (%p)\n", (void *)mod);
+    }
+}
+
+/* ---- RENDER.DLL GetAsyncKeyState 25ms cache (MEMDC_GL_FAST_RENDER_KEYS=0 disables) ---- */
+static SHORT (WINAPI *orig_render_GetAsyncKeyState)(int);
+static volatile LONG64 rkey_slot[256];
+
+static SHORT WINAPI se_render_GetAsyncKeyState(int vKey)
+{
+    ULONGLONG now;
+    LONG64 cur, packed;
+    SHORT val;
+
+    if (!fast_render_keys || vKey < 0 || vKey >= 256)
+        return (orig_render_GetAsyncKeyState ? orig_render_GetAsyncKeyState : GetAsyncKeyState)(vKey);
+    now = GetTickCount64();
+    if (!(vKey == VK_ESCAPE && (rkey_slot[VK_SHIFT] & 0x8000)))
+    {
+        cur = rkey_slot[vKey];
+        if (cur)
+        {
+            ULONGLONG ts = (ULONGLONG)cur >> 16;
+            if (now - ts < 25)
+            {
+                if (perf || perf_ui) InterlockedIncrement(&perf_rkey_hit);
+                return (SHORT)((USHORT)(cur & 0xFFFF) & ~1);
+            }
+        }
+    }
+    val = (orig_render_GetAsyncKeyState ? orig_render_GetAsyncKeyState : GetAsyncKeyState)(vKey);
+    packed = (LONG64)((now << 16) | (USHORT)val);
+    InterlockedExchange64(&rkey_slot[vKey], packed);
+    if (perf || perf_ui) InterlockedIncrement(&perf_rkey_real);
+    return val;
+}
+
+static void patch_render_module(HMODULE mod)
+{
+    static HMODULE patched_render;
+    BYTE *b;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY *dd;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+    BOOL patched_any = FALSE;
+
+    if (!mod || mod == patched_render || !fast_render_keys) return;
+    b = (BYTE *)mod;
+    dos = (IMAGE_DOS_HEADER *)b;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dd->VirtualAddress) return;
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(b + dd->VirtualAddress); imp->Name; imp++)
+    {
+        const char *dll = (const char *)(b + imp->Name);
+        IMAGE_THUNK_DATA *name, *iat;
+        if (_stricmp(dll, "user32.dll")) continue;
+        name = (IMAGE_THUNK_DATA *)(b + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        iat = (IMAGE_THUNK_DATA *)(b + imp->FirstThunk);
+        for (; name->u1.AddressOfData; name++, iat++)
+        {
+            const char *fn;
+            DWORD alt;
+            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
+            fn = (const char *)((IMAGE_IMPORT_BY_NAME *)(b + name->u1.AddressOfData))->Name;
+            if (strcmp(fn, "GetAsyncKeyState") != 0) continue;
+            if (!orig_render_GetAsyncKeyState)
+                orig_render_GetAsyncKeyState = (void *)iat->u1.Function;
+            if (!VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &alt)) continue;
+            iat->u1.Function = (ULONG_PTR)se_render_GetAsyncKeyState;
+            VirtualProtect(&iat->u1.Function, sizeof(void *), alt, &alt);
+            patched_any = TRUE;
+        }
+    }
+    if (patched_any)
+    {
+        patched_render = mod;
+        TRACE("patched render.dll GetAsyncKeyState (%p)\n", (void *)mod);
+    }
+}
+
+static void record_visual_bounds(HMODULE mod)
+{
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    if (!mod) return;
+    dos = (IMAGE_DOS_HEADER *)mod;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)((BYTE *)mod + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    visual_mod_base = (BYTE *)mod;
+    visual_mod_end = (BYTE *)mod + nt->OptionalHeader.SizeOfImage;
 }
 
 static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFICATION_DATA *data, PVOID ctx)
@@ -6516,6 +8699,34 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
         _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"TRNSUP.dll", 10) == 0)
     {
         patch_trnsup_module((HMODULE)data->Loaded.DllBase);
+    }
+    else if (data->Loaded.BaseDllName->Length == 7 * sizeof(wchar_t) &&
+             _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"xul.dll", 7) == 0)
+    {
+        patch_xul_module((HMODULE)data->Loaded.DllBase);
+        patch_dispatch_module((HMODULE)data->Loaded.DllBase);
+    }
+    else if (data->Loaded.BaseDllName->Length == 10 * sizeof(wchar_t) &&
+             _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"urlmon.dll", 10) == 0)
+    {
+        patch_dispatch_module((HMODULE)data->Loaded.DllBase);
+    }
+    else if (data->Loaded.BaseDllName->Length == 10 * sizeof(wchar_t) &&
+             _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"render.dll", 10) == 0)
+    {
+        patch_render_module((HMODULE)data->Loaded.DllBase);
+    }
+    else if (data->Loaded.BaseDllName->Length == 10 * sizeof(wchar_t) &&
+             _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"Visual.dll", 10) == 0)
+    {
+        record_visual_bounds((HMODULE)data->Loaded.DllBase);
+    }
+    else if (data->Loaded.BaseDllName->Length >= 10 * sizeof(wchar_t) &&
+             _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"ToolkitPro", 10) == 0)
+    {
+        patch_toolkitpro_module((HMODULE)data->Loaded.DllBase);
+        install_xtp_atlas_fix();
+        install_xtp_panel_fix();
     }
     else if (data->Loaded.BaseDllName->Length == 11 * sizeof(wchar_t) &&
              _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"sheetvw.dvx", 11) == 0)
@@ -6543,10 +8754,6 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
     {
         patch_dwm_module((HMODULE)data->Loaded.DllBase);
     }
-    if (dll_name_is(data->Loaded.BaseDllName, L"xul.dll"))
-        patch_xul_module((HMODULE)data->Loaded.DllBase);
-    if (dll_name_is(data->Loaded.BaseDllName, L"ToolkitPro2410vc170x64U.dll"))
-        patch_xtp_frame_module((HMODULE)data->Loaded.DllBase);
     if (!win32u_layered_hooked && !is_system_dll_name(data->Loaded.BaseDllName->Buffer, data->Loaded.BaseDllName->Length))
     {
         patch_colorkey_module((HMODULE)data->Loaded.DllBase);
@@ -6618,7 +8825,10 @@ static void setup_trnsup_hook(void)
     HMODULE mfc = GetModuleHandleW(L"mfc140u.dll");
     HMODULE jen = GetModuleHandleW(L"jengine.dll");
     HMODULE xul = GetModuleHandleW(L"xul.dll");
+    HMODULE url = GetModuleHandleW(L"urlmon.dll");
+    HMODULE rnd = GetModuleHandleW(L"render.dll");
     HMODULE xtp = GetModuleHandleW(L"ToolkitPro2410vc170x64U.dll");
+    HMODULE vis = GetModuleHandleW(L"Visual.dll");
     int i;
     if (trn) patch_trnsup_module(trn);
     if (svw) patch_sheetvw_module(svw);
@@ -6627,8 +8837,11 @@ static void setup_trnsup_hook(void)
     if (hbr) patch_dwm_module(hbr);
     if (mfc) patch_dispatch_module(mfc);
     if (jen) patch_dispatch_module(jen);
-    if (xul) patch_xul_module(xul);
-    if (xtp) patch_xtp_frame_module(xtp);
+    if (xul) { patch_xul_module(xul); patch_dispatch_module(xul); }
+    if (url) patch_dispatch_module(url);
+    if (rnd) patch_render_module(rnd);
+    if (xtp) { patch_toolkitpro_module(xtp); install_xtp_atlas_fix(); install_xtp_panel_fix(); }
+    if (vis) record_visual_bounds(vis);
     if (!win32u) win32u = LoadLibraryW(L"win32u.dll");
     if (win32u)
     {
@@ -6668,6 +8881,31 @@ static void remove_trnsup_hook(void)
         if (unreg) unreg(trnsup_dll_cookie);
     }
     trnsup_dll_cookie = NULL;
+}
+
+static void wmgl_ensure_vsync_off(HWND glw)
+{
+    static HWND last_vsync_ok_hwnd;
+    int i, view_idx = -1, sr, cur;
+    if (!is_wmgl || wmgl_vsync || !r_SwapIntervalEXT || !glw) return;
+    for (i = 0; i < MAX_WMGL_VIEWS; i++)
+    {
+        if (wmgl_views[i].gl_hwnd == glw)
+        {
+            if (wmgl_views[i].vsync_disabled) return;
+            view_idx = i;
+            break;
+        }
+    }
+    if (view_idx < 0 && glw == last_vsync_ok_hwnd) return;
+    sr = r_SwapIntervalEXT(0);
+    cur = r_GetSwapIntervalEXT ? r_GetSwapIntervalEXT() : 0;
+    if (perf) { fprintf(stderr, "memdc_gl perf: wglSwapIntervalEXT(0) -> %d (cur=%d)\n", sr, cur); fflush(stderr); }
+    if (cur == 0)
+    {
+        if (view_idx >= 0) wmgl_views[view_idx].vsync_disabled = TRUE;
+        else last_vsync_ok_hwnd = glw;
+    }
 }
 
 BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
@@ -6717,17 +8955,11 @@ BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
     }
     if (ok && rc && !md && is_wmgl)
     {
-        static HWND last_vsync_hwnd;
         HWND glw = hdc ? WindowFromDC(hdc) : NULL;
         detect_wmgl();
-        if (r_SwapIntervalEXT && glw && glw != last_vsync_hwnd && !wmgl_vsync)
-        {
-            int sr = r_SwapIntervalEXT(0);
-            if (perf) { fprintf(stderr, "memdc_gl perf: wglSwapIntervalEXT(0) -> %d\n", sr); fflush(stderr); }
-            last_vsync_hwnd = glw;
-        }
         if (wmgl_backstage && glw) wmgl_register_view(glw, hdc, rc);
-        if (readpix_cache)
+        if (glw) wmgl_ensure_vsync_off(glw);
+        if (readpix_cache || depth_cache)
         {
             struct gl_scale_state *st = cur_glstate();
             if (st && (st->last_rc != rc || st->last_dc != hdc))
@@ -6735,6 +8967,7 @@ BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
                 st->last_rc = rc;
                 st->last_dc = hdc;
                 st->default_fb_gen = rpix_next_gen();
+                st->depth_gen = rpix_next_gen();
                 st->back_lineage_gen = 0;
             }
         }
@@ -6754,6 +8987,8 @@ BOOL WINAPI wglDeleteContext(HGLRC rc)
         if (wmgl_views[i].sync_rc == rc) wmgl_views[i].sync_rc = NULL;
     }
     release_transfer_objects(rc);
+    if (readpix_cache) rpix_delete_context(rc);
+    if (depth_cache) depth_cache_delete_context(rc);
     remove_ctx(rc);
     forget_rc_state(rc);
     return r_DeleteContext(rc);
@@ -6884,17 +9119,30 @@ static void perf_tick(void)
             LONG lc = InterlockedExchange(&perf_layered_calls, 0);
             LONG ls = InterlockedExchange(&perf_layered_snapped, 0);
             LONG ef = InterlockedExchange(&perf_exstyle_flips, 0);
+            LONG gh = InterlockedExchange(&perf_gsp_hits, 0);
+            LONG gm = InterlockedExchange(&perf_gsp_misses, 0);
+            LONG hf = InterlockedExchange(&perf_hilite_fast, 0);
+            LONG hr = InterlockedExchange(&perf_hilite_reuse, 0);
+            LONG dp = InterlockedExchange(&perf_drawpix_fast, 0);
+            LONG dh = InterlockedExchange(&perf_depth_hit, 0);
+            LONG dm = InterlockedExchange(&perf_depth_miss, 0);
+            LONG xp = InterlockedExchange(&perf_xtp_prev, 0);
+            LONG rkh = InterlockedExchange(&perf_rkey_hit, 0);
+            LONG rkm = InterlockedExchange(&perf_rkey_real, 0);
             LONG fm = InterlockedExchange(&perf_front_msg, 0);
             LONG ft = InterlockedExchange(&perf_front_timer, 0);
             LONGLONG fw = InterlockedExchange64(&perf_front_wait_qpc, 0);
             LONGLONG fx = InterlockedExchange64(&perf_front_wait_max, 0);
-            if (rh || rm || wt || cr || rs || lc)
+            if (rh || rm || wt || cr || rs || lc || gh || gm || hf || hr || dp || dh || dm || xp || rkh || rkm)
             {
                 fprintf(stderr,
                         "memdc_gl perf3: [%lu] rpix_cache=%ld/%ld (hit %.2f ms) wev=%ld/skip=%ld "
-                        "cover=%ld (%.2f ms) remote_scan=%ld layered=%ld/snap=%ld/flip=%ld\n",
+                        "cover=%ld (%.2f ms) remote_scan=%ld layered=%ld/snap=%ld/flip=%ld rpix_mem=%d/%.1fMB "
+                        "gsp=%ld/%ld hilite=%ld/reuse=%ld drawpix=%ld depth_rp=%ld/%ld xtp_prev=%ld rkey=%ld/%ld\n",
                         (unsigned long)now, rh, rm, (double)rhq * 1000.0 / freq,
-                        wt, ws, cr, (double)cq * 1000.0 / freq, rs, lc, ls, ef);
+                        wt, ws, cr, (double)cq * 1000.0 / freq, rs, lc, ls, ef,
+                        rpix_used_slots, (double)rpix_total_bytes / (1024.0 * 1024.0),
+                        gh, gm, hf, hr, dp, dh, dm, xp, rkh, rkm);
             }
             if (fm || ft)
                 fprintf(stderr, "memdc_gl perf4: [%lu] delayed_front msg=%ld timer=%ld (wait avg %.1f ms, max %.1f ms)\n",
@@ -6949,8 +9197,10 @@ static void switch_context_begin(HDC hdc, HGLRC rc)
     old->front_dirty = front_dirty;
     old->draw_fbo = st->draw_fbo;
     old->read_fbo = st->read_fbo;
+    old->pending_stencil_valid = FALSE;
     st->rcs = NULL;
     st->draw_fbo = st->read_fbo = 0;
+    st->dirty_draw_fbo = 0;
     st->list_mode = 0;
     front_dirty = FALSE;
     current_draw_buffer = 0x0405;
@@ -6973,6 +9223,8 @@ static void switch_context_end(HDC hdc, HGLRC rc)
         s->rc = rc;
         s->dc = hdc;
         s->draw_buffer = db ? (GLenum)db : 0x0405;
+        s->read_buffer = 0x0405;
+        s->state_valid = FALSE;
         EnterCriticalSection(&lock);
         s->next = rc_states;
         rc_states = s;
@@ -6982,6 +9234,7 @@ static void switch_context_end(HDC hdc, HGLRC rc)
     front_dirty = s->front_dirty && s->dc == hdc;
     st->draw_fbo = s->draw_fbo;
     st->read_fbo = s->read_fbo;
+    st->dirty_draw_fbo = 0;
     s->front_dirty = FALSE;
     s->dc = hdc;
     st->rcs = s;
@@ -6999,7 +9252,9 @@ static void release_transfer_objects(HGLRC rc)
     EnterCriticalSection(&lock);
     for (s = rc_states; s; s = s->next) if (s->rc == rc) break;
     LeaveCriticalSection(&lock);
-    if (!s || !(s->seed_tex || s->read_pbo)) return;
+    if (!s || !(s->seed_tex || s->read_pbo || s->hilite_stencil_fbo || s->hilite_stencil_tex ||
+                s->hilite_dst_fbo || s->hilite_vao || s->hilite_prog ||
+                s->drawpix_tex || s->drawpix_vao || s->drawpix_prog)) return;
     if (old_rc != rc)
     {
         if ((c = find_ctx(rc)) && c->md) dc = c->md->wdc;
@@ -7008,9 +9263,25 @@ static void release_transfer_objects(HGLRC rc)
     if (s->seed_fbo) xf.DeleteFramebuffers(1, &s->seed_fbo);
     if (s->seed_tex) xf.DeleteTextures(1, &s->seed_tex);
     if (s->read_pbo) xf.DeleteBuffers(1, &s->read_pbo);
+    if (s->hilite_stencil_fbo && hgl.DeleteFramebuffers) hgl.DeleteFramebuffers(1, &s->hilite_stencil_fbo);
+    if (s->hilite_dst_fbo && hgl.DeleteFramebuffers) hgl.DeleteFramebuffers(1, &s->hilite_dst_fbo);
+    if (s->hilite_stencil_tex && hgl.DeleteTextures) hgl.DeleteTextures(1, &s->hilite_stencil_tex);
+    if (s->hilite_vao && hgl.DeleteVertexArrays) hgl.DeleteVertexArrays(1, &s->hilite_vao);
+    if (s->hilite_prog && hgl.DeleteProgram) hgl.DeleteProgram(s->hilite_prog);
+    if (s->drawpix_tex && hgl.DeleteTextures) hgl.DeleteTextures(1, &s->drawpix_tex);
+    if (s->drawpix_vao && hgl.DeleteVertexArrays) hgl.DeleteVertexArrays(1, &s->drawpix_vao);
+    if (s->drawpix_prog && hgl.DeleteProgram) hgl.DeleteProgram(s->drawpix_prog);
     s->seed_fbo = s->seed_tex = s->read_pbo = 0;
     s->seed_w = s->seed_h = 0;
     s->read_pbo_size = 0;
+    s->hilite_stencil_fbo = s->hilite_stencil_tex = s->hilite_dst_fbo = s->hilite_dst_tex = 0;
+    s->hilite_vao = s->hilite_prog = 0;
+    s->hilite_w = s->hilite_h = 0;
+    s->hilite_init_done = FALSE;
+    s->pending_stencil_valid = FALSE;
+    s->drawpix_tex = s->drawpix_vao = s->drawpix_prog = 0;
+    s->drawpix_w = s->drawpix_h = 0;
+    s->drawpix_init_done = FALSE;
     if (old_rc != rc) r_MakeCurrent(old_rc ? old_dc : NULL, old_rc);
 }
 
@@ -7028,6 +9299,7 @@ static void forget_rc_state(HGLRC rc)
         wmgl_cancel_front_timer();
         st->rcs = NULL;
         st->draw_fbo = st->read_fbo = 0;
+        st->dirty_draw_fbo = 0;
         front_dirty = FALSE;
         current_draw_buffer = 0x0405;
     }
@@ -7073,7 +9345,7 @@ static void CALLBACK wmgl_front_flush_timer(HWND hwnd, UINT msg, UINT_PTR id, DW
 
 /* After each message: show what it drew into the front buffer but could not present yet.
  * On a hover, Solid Edge first restores the picture without the old highlight and flushes, then draws the new one and
- * flushes again. The second flush comes within the 8 ms of wmgl_present_or_flush and was left to the timer. WM_TIMER
+ * flushes again. The second flush comes within wmgl_coalesce_ms and was left to the timer. WM_TIMER
  * is only delivered when nothing else waits, so a highlight came at least 10 ms late, and while the mouse kept moving
  * over a model that takes longer to search than the mouse needs for its next step, it came when the mouse stopped.
  * The timer stays armed for drawing outside of a message. MEMDC_GL_EARLY_PRESENT=0 leaves everything to it again. */
@@ -7112,12 +9384,15 @@ BOOL WINAPI wglSwapBuffers(HDC hdc)
     }
     if (is_wmgl)
     {
-        if (wmgl_backstage) wmgl_reconcile_active_hwnd(WindowFromDC(hdc));
+        HWND glw = WindowFromDC(hdc);
+        if (glw) wmgl_ensure_vsync_off(glw);
+        if (wmgl_backstage) wmgl_reconcile_active_hwnd(glw);
         wmgl_cancel_front_timer();
         front_dirty = FALSE;
         QueryPerformanceCounter(&last_wmgl_swap);
     }
     rpix_invalidate_default_fb();
+    depth_mark_dirty(TRUE, 0);
     return r_SwapBuffers(hdc);
 }
 
@@ -7128,17 +9403,19 @@ static void wmgl_present_or_flush(BOOL want_finish)
         if (front_dirty)
         {
             HDC dc = r_GetCurrentDC ? r_GetCurrentDC() : NULL;
+            HWND glw = dc ? WindowFromDC(dc) : NULL;
+            if (glw) wmgl_ensure_vsync_off(glw);
             if (dc && wmgl_coalesce && perf_qpc_freq.QuadPart > 0)
             {
                 LARGE_INTEGER now;
                 QueryPerformanceCounter(&now);
                 if (last_wmgl_swap.QuadPart &&
-                    (now.QuadPart - last_wmgl_swap.QuadPart) * 1000 < 8 * perf_qpc_freq.QuadPart)
+                    (now.QuadPart - last_wmgl_swap.QuadPart) * 1000 < (LONGLONG)wmgl_coalesce_ms * perf_qpc_freq.QuadPart)
                 {
                     if (!wmgl_pending_dc) wmgl_pending_since = now;
                     wmgl_pending_dc = dc;
                     if (!wmgl_front_timer_id)
-                        wmgl_front_timer_id = SetTimer(NULL, 0, 8, wmgl_front_flush_timer);
+                        wmgl_front_timer_id = SetTimer(NULL, 0, (UINT)wmgl_coalesce_ms, wmgl_front_flush_timer);
                     return;
                 }
                 last_wmgl_swap = now;
@@ -7389,14 +9666,27 @@ static void sync_vp_sc_on_fb_change(struct gl_scale_state *st, BOOL was_scaled)
 
 static void handle_bind_fb(int v, GLenum target, GLuint fb)
 {
-    if (vp_scale_half || readpix_cache)
+    if (vp_scale_half || readpix_cache || fast_bufregion || fast_hilite || depth_cache)
     {
         struct gl_scale_state *st = cur_glstate();
         if (st)
         {
             BOOL was = vp_scale_half ? fbo_is_scaled(st->draw_fbo) : FALSE;
-            if (target == GL_FRAMEBUFFER_ || target == 0x8CA9 /* GL_DRAW_FRAMEBUFFER */) st->draw_fbo = fb;
-            if (target == GL_FRAMEBUFFER_ || target == GL_READ_FRAMEBUFFER_) st->read_fbo = fb;
+            if (target == GL_FRAMEBUFFER_ || target == 0x8CA9 /* GL_DRAW_FRAMEBUFFER */)
+            {
+                if (st->draw_fbo != fb)
+                {
+                    st->dirty_draw_fbo = 0;
+                    depth_mark_dirty(TRUE, 0);
+                }
+                st->draw_fbo = fb;
+            }
+            if (target == GL_FRAMEBUFFER_ || target == GL_READ_FRAMEBUFFER_)
+            {
+                if (st->read_fbo != fb)
+                    depth_mark_dirty(TRUE, 0);
+                st->read_fbo = fb;
+            }
             r_BindFB[v](target, fb);
             if (vp_scale_half) sync_vp_sc_on_fb_change(st, was);
             return;
@@ -7407,13 +9697,17 @@ static void handle_bind_fb(int v, GLenum target, GLuint fb)
 
 static void handle_del_fb(int v, GLsizei n, const GLuint *fbs)
 {
-    if ((vp_scale_half || readpix_cache) && fbs)
+    if ((vp_scale_half || readpix_cache || fast_bufregion || fast_hilite || depth_cache) && fbs)
     {
+        HGLRC cur_rc = r_GetCurrentContext ? r_GetCurrentContext() : NULL;
+        struct gl_scale_state *st = cur_glstate();
         GLsizei i;
         for (i = 0; i < n; i++)
         {
             if (vp_scale_half) id_set_set(&fbo_scaled, fbs[i], FALSE);
-            if (readpix_cache) rpix_delete_fbo(fbs[i]);
+            if (readpix_cache) rpix_delete_fbo(cur_rc, fbs[i]);
+            if (st && st->draw_fbo == fbs[i]) { st->draw_fbo = 0; depth_mark_dirty(TRUE, 0); }
+            if (st && st->read_fbo == fbs[i]) { st->read_fbo = 0; depth_mark_dirty(TRUE, 0); }
         }
     }
     r_DelFB[v](n, fbs);
@@ -7476,11 +9770,12 @@ static void handle_rb_storage_ms(int v, GLenum target, GLsizei samples, GLenum i
 static void handle_fb_rb(int v, GLenum target, GLenum att, GLenum rbtarget, GLuint rb)
 {
     r_FBRB[v](target, att, rbtarget, rb);
-    if (readpix_cache)
+    if (readpix_cache || depth_cache)
     {
         struct gl_scale_state *st = cur_glstate();
         GLuint fb = st ? ((target == GL_READ_FRAMEBUFFER_) ? st->read_fbo : st->draw_fbo) : 0;
-        if (fb) rpix_invalidate_fbo(fb);
+        if (fb && readpix_cache) rpix_invalidate_fbo(r_GetCurrentContext ? r_GetCurrentContext() : NULL, fb);
+        depth_mark_dirty(TRUE, 0);
     }
     if (is_scaled_ctx() && rb)
     {
@@ -7498,11 +9793,12 @@ static void handle_fb_rb(int v, GLenum target, GLenum att, GLenum rbtarget, GLui
 static void handle_fb_tex2d(int v, GLenum target, GLenum att, GLenum textarget, GLuint tex, GLint level)
 {
     r_FBTex2D[v](target, att, textarget, tex, level);
-    if (readpix_cache)
+    if (readpix_cache || depth_cache)
     {
         struct gl_scale_state *st = cur_glstate();
         GLuint fb = st ? ((target == GL_READ_FRAMEBUFFER_) ? st->read_fbo : st->draw_fbo) : 0;
-        if (fb) rpix_record_fbo_tex(fb, tex);
+        if (fb && readpix_cache) rpix_record_fbo_tex(r_GetCurrentContext ? r_GetCurrentContext() : NULL, fb, tex);
+        depth_mark_dirty(TRUE, 0);
     }
     if (is_scaled_ctx() && tex)
     {
@@ -7543,7 +9839,7 @@ static PROC fbo_scale_proc(const char *name, PROC p)
     static const PROC fn_FBRB[3]       = { (PROC)w_FBRB_core, (PROC)w_FBRB_arb, (PROC)w_FBRB_ext };
     static const PROC fn_FBTex2D[3]    = { (PROC)w_FBTex2D_core, (PROC)w_FBTex2D_arb, (PROC)w_FBTex2D_ext };
     int i;
-    if ((!vp_scale_half && !readpix_cache) || !p) return NULL;
+    if ((!vp_scale_half && !readpix_cache && !fast_bufregion && !fast_hilite && !depth_cache) || !p) return NULL;
     for (i = 0; i < 3; i++)
     {
         char buf[64];
@@ -7598,11 +9894,30 @@ PROC WINAPI wglGetProcAddress(LPCSTR name)
     if (!strcmp(name, "glGetIntegerv")) return (PROC)glGetIntegerv;
     if (!strcmp(name, "glGetFloatv")) return (PROC)glGetFloatv;
     if (!strcmp(name, "glReadPixels")) return (PROC)glReadPixels;
+    if (!strcmp(name, "glDrawPixels")) return (PROC)glDrawPixels;
+    if (!strcmp(name, "glCopyPixels")) return (PROC)glCopyPixels;
+    if (!strcmp(name, "glDrawBuffer")) return (PROC)glDrawBuffer;
+    if (!strcmp(name, "glReadBuffer")) return (PROC)glReadBuffer;
+    if (!strcmp(name, "glLogicOp")) return (PROC)glLogicOp;
+    if (!strcmp(name, "glBegin")) return (PROC)glBegin;
+    if (!strcmp(name, "glPushAttrib")) return (PROC)glPushAttrib;
+    if (!strcmp(name, "glPopAttrib")) return (PROC)glPopAttrib;
     if (!strcmp(name, "glTexImage2D")) return (PROC)glTexImage2D;
     if (!strcmp(name, "glTexSubImage2D")) return (PROC)glTexSubImage2D;
     if (!strcmp(name, "glCopyTexImage2D")) return (PROC)glCopyTexImage2D;
     if (!strcmp(name, "glCopyTexSubImage2D")) return (PROC)glCopyTexSubImage2D;
     if (!strcmp(name, "glBindTexture")) return (PROC)glBindTexture;
+    if (!strcmp(name, "glDeleteTextures")) return (PROC)glDeleteTextures;
+    if (!strcmp(name, "glColorMask")) return (PROC)glColorMask;
+    if (!strcmp(name, "glDepthMask")) return (PROC)glDepthMask;
+    if (!strcmp(name, "glStencilMask")) return (PROC)glStencilMask;
+    if (p && !strcmp(name, "glStencilMaskSeparate"))
+    {
+        if (!r_StencilMaskSeparate) r_StencilMaskSeparate = (void *)p;
+        return (PROC)my_StencilMaskSeparate;
+    }
+    if (!strcmp(name, "glEnable")) return (PROC)glEnable;
+    if (!strcmp(name, "glDisable")) return (PROC)glDisable;
     if (!strcmp(name, "glClear")) return (PROC)glClear;
     if (!strcmp(name, "glDrawArrays")) return (PROC)glDrawArrays;
     if (!strcmp(name, "glDrawElements")) return (PROC)glDrawElements;
@@ -7610,6 +9925,10 @@ PROC WINAPI wglGetProcAddress(LPCSTR name)
     {
         if (!r_glDrawRangeElements) r_glDrawRangeElements = (void *)p;
         return (PROC)my_DrawRangeElements;
+    }
+    {
+        PROC draw = ext_draw_proc(name, p);
+        if (draw) return draw;
     }
     return p;
 }
@@ -7667,6 +9986,10 @@ static BOOL load_real(HMODULE self)
     GET(r_glCopyTexImage2D, "glCopyTexImage2D");
     GET(r_glCopyTexSubImage2D, "glCopyTexSubImage2D");
     GET(r_glBindTexture, "glBindTexture");
+    GET(r_glDeleteTextures, "glDeleteTextures");
+    GET(r_glColorMask, "glColorMask");
+    GET(r_glDepthMask, "glDepthMask");
+    GET(r_glStencilMask, "glStencilMask");
     GET(r_glNewList, "glNewList");
     GET(r_glEndList, "glEndList");
     GET(r_glPushAttrib, "glPushAttrib");
@@ -7706,12 +10029,19 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *maf = getenv("MEMDC_GL_MSHTML_ADJ_FIX");
         const char *mff = getenv("MEMDC_GL_MAXFRAME_FIX");
         const char *sgf = getenv("MEMDC_GL_SIZEGRIP_FIX");
-        const char *frf = getenv("MEMDC_GL_FRAMERGN_FIX");
-        const char *xsp = getenv("MEMDC_GL_XUL_SHORTPATH");
         const char *ep = getenv("MEMDC_GL_EARLY_PRESENT");
         const char *hc = getenv("MEMDC_GL_HIDE_COVERED");
         const char *ts = getenv("MEMDC_GL_TEX_SEED");
         const char *pbr = getenv("MEMDC_GL_PBO_READ");
+        const char *gsp = getenv("MEMDC_GL_GECKO_SHORTPATH");
+        const char *fab = getenv("MEMDC_GL_FAST_APPBAR");
+        const char *fhi = getenv("MEMDC_GL_FAST_HILITE");
+        const char *fbr = getenv("MEMDC_GL_FAST_BUFREGION");
+        const char *xfp = getenv("MEMDC_GL_XTP_FAST_PANEL");
+        const char *frk = getenv("MEMDC_GL_FAST_RENDER_KEYS");
+        const char *fdp = getenv("MEMDC_GL_FAST_DRAWPIX");
+        const char *dpc = getenv("MEMDC_GL_DEPTH_CACHE");
+        const char *wcms = getenv("MEMDC_GL_WMGL_COALESCE_MS");
         const char *hl = getenv("MEMDC_GL_HANGLOG");
         const char *dl = getenv("MEMDC_GL_DEBUG_LAYERED");
         const char *lm = getenv("MEMDC_GL_LAZY_MEMDC");
@@ -7739,12 +10069,25 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         mshtml_adj_fix = !(maf && *maf == '0');
         maxframe_fix = !(mff && *mff == '0');
         sizegrip_fix = !(sgf && *sgf == '0');
-        framergn_fix = !(frf && *frf == '0');
-        xul_shortpath_fix = !(xsp && *xsp == '0');
         early_present = !(ep && *ep == '0');
         hide_covered = !(hc && *hc == '0');
         tex_seed = !(ts && *ts == '0');
         pbo_read = !(pbr && *pbr == '0');
+        gecko_shortpath = !(gsp && *gsp == '0');
+        fast_appbar = !(fab && *fab == '0');
+        fast_hilite = (fhi && *fhi) ? atoi(fhi) : 1;
+        fast_bufregion = !(fbr && *fbr == '0');
+        xtp_fast_panel = !(xfp && *xfp == '0');
+        fast_render_keys = !(frk && *frk == '0');
+        fast_drawpix = !(fdp && *fdp == '0');
+        depth_cache = !(dpc && *dpc == '0');
+        if (wcms && *wcms)
+        {
+            int ms = atoi(wcms);
+            if (ms < 1) ms = 1;
+            if (ms > 33) ms = 33;
+            wmgl_coalesce_ms = ms;
+        }
         hanglog_ms = hl ? atoi(hl) : 0;
         debug_layered = dl && *dl && *dl != '0';
         lazy_memdc = !(lm && *lm == '0');
@@ -7753,6 +10096,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         InitializeCriticalSection(&lock);
         InitializeCriticalSection(&bgr_lock);
         InitializeCriticalSection(&rpix_lock);
+        InitializeCriticalSection(&gsp_cs);
+        InitializeCriticalSection(&ulw_lock);
         tls_cur = TlsAlloc();
         tls_glstate = TlsAlloc();
         DisableThreadLibraryCalls(inst);
@@ -7767,6 +10112,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         prepare_process_exit();
         install_flush_wb_fix();
         install_xtp_atlas_fix();
+        install_xtp_panel_fix();
         TRACE("loaded, WineMetalGL opengl32 as wmgl_opengl32.dll (fast_finish=%d, half_vp=%d)\n", fast_finish, vp_scale_half);
     }
     else if (reason == DLL_PROCESS_DETACH && !process_exiting())

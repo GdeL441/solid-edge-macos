@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Draws a small SVG icon strip with out/d2d1.dll and checks pictures, clip paths and gradients (patch 0009).
+# Draws a small SVG icon strip with out/d2d1.dll and checks pictures, clip paths and gradients (patch 0010).
 #   ./d2d1-build/build.sh && ./d2d1-build/tests/run-svg-test.sh
 # Uses the prefix from env.sh; does not touch Solid Edge (separate process, separate test directory).
 set -euo pipefail

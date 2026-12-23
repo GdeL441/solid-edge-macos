@@ -200,12 +200,17 @@ static GLenum default_buffer(unsigned bits)
 static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int h, int dx, int dy)
 {
     GLint read_fb = 0, draw_fb = 0, read_buf = GL_BACK, draw_buf = GL_BACK;
-    GLboolean scissor, discard, srgb, color_mask[4], depth_mask;
+    GLboolean scissor = GL_FALSE, discard = GL_FALSE, srgb = GL_FALSE;
+    GLboolean color_mask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE }, depth_mask = GL_TRUE;
     GLint stencil_mask = ~0, stencil_mask_back = ~0;
+    BOOL used_fast = FALSE, changed_rbuf = FALSE, changed_dbuf = FALSE;
+    BOOL changed_cmask = FALSE, changed_dmask = FALSE, changed_smask = FALSE;
     GLbitfield mask = 0;
-    GLenum buf, err;
+    GLenum buf, err = GL_NO_ERROR;
     int bw, bh;
     LARGE_INTEGER perf_t0, perf_t1;
+    struct gl_scale_state *st = cur_glstate();
+    struct rc_state *rcs = st ? st->rcs : NULL;
 
     if (w <= 0 || h <= 0) return TRUE;
     if (perf) QueryPerformanceCounter(&perf_t0);
@@ -215,31 +220,95 @@ static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int 
     if (bw < dx + w) bw = dx + w;
     if (bh < dy + h) bh = dy + h;
 
-    r_glGetError();
-    r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &read_fb);
-    r_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &draw_fb);
-    p_BindFramebuffer(GL_FRAMEBUFFER_, 0);
-    r_glGetIntegerv(GL_READ_BUFFER, &read_buf);
-    r_glGetIntegerv(GL_DRAW_BUFFER, &draw_buf);
-    scissor = p_IsEnabled(GL_SCISSOR_TEST);
-    discard = p_IsEnabled(GL_RASTERIZER_DISCARD_);
-    srgb = p_IsEnabled(GL_FRAMEBUFFER_SRGB_);
-    p_GetBooleanv(GL_COLOR_WRITEMASK, color_mask);
-    p_GetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask);
-    r_glGetIntegerv(GL_STENCIL_WRITEMASK, &stencil_mask);
-    r_glGetIntegerv(GL_STENCIL_BACK_WRITEMASK_, &stencil_mask_back);
-    r_glGetError();
+    if (fast_bufregion && rcs && st && st->list_mode != GL_COMPILE)
+    {
+        used_fast = TRUE;
+        read_fb = (GLint)st->read_fbo;
+        draw_fb = (GLint)st->draw_fbo;
+        if (!rcs->dbl_known)
+        {
+            GLboolean dbl = GL_FALSE;
+            if (read_fb || draw_fb) p_BindFramebuffer(GL_FRAMEBUFFER_, 0);
+            p_GetBooleanv(GL_DOUBLEBUFFER, &dbl);
+            rcs->doublebuffer = dbl;
+            rcs->dbl_known = TRUE;
+            if (!rcs->state_valid)
+            {
+                r_glGetIntegerv(GL_READ_BUFFER, &read_buf);
+                r_glGetIntegerv(GL_DRAW_BUFFER, &draw_buf);
+                rcs->read_buffer = (GLenum)read_buf;
+                current_draw_buffer = (GLenum)draw_buf;
+            }
+            if (read_fb || draw_fb)
+            {
+                p_BindFramebuffer(GL_READ_FRAMEBUFFER_, read_fb);
+                p_BindFramebuffer(GL_DRAW_FRAMEBUFFER_, draw_fb);
+            }
+        }
+        if (!rcs->state_valid)
+        {
+            if (read_fb || draw_fb) p_BindFramebuffer(GL_FRAMEBUFFER_, 0);
+            r_glGetIntegerv(GL_READ_BUFFER, &read_buf);
+            r_glGetIntegerv(GL_DRAW_BUFFER, &draw_buf);
+            rcs->read_buffer = (GLenum)read_buf;
+            current_draw_buffer = (GLenum)draw_buf;
+            rcs->scissor_en = p_IsEnabled(GL_SCISSOR_TEST);
+            rcs->discard_en = p_IsEnabled(GL_RASTERIZER_DISCARD_);
+            rcs->srgb_en = p_IsEnabled(GL_FRAMEBUFFER_SRGB_);
+            p_GetBooleanv(GL_COLOR_WRITEMASK, rcs->color_mask);
+            p_GetBooleanv(GL_DEPTH_WRITEMASK, &rcs->depth_mask);
+            r_glGetIntegerv(GL_STENCIL_WRITEMASK, (GLint *)&rcs->stencil_mask_front);
+            r_glGetIntegerv(GL_STENCIL_BACK_WRITEMASK_, (GLint *)&rcs->stencil_mask_back);
+            rcs->state_valid = TRUE;
+        }
+        read_buf = (GLint)rcs->read_buffer;
+        draw_buf = (GLint)current_draw_buffer;
+        scissor = rcs->scissor_en;
+        discard = rcs->discard_en;
+        srgb = rcs->srgb_en;
+        memcpy(color_mask, rcs->color_mask, sizeof(color_mask));
+        depth_mask = rcs->depth_mask;
+        stencil_mask = (GLint)rcs->stencil_mask_front;
+        stencil_mask_back = (GLint)rcs->stencil_mask_back;
+        buf = !rcs->doublebuffer ? GL_FRONT :
+              ((r->bits & WGL_BACK_COLOR_BUFFER_BIT_ARB) ? GL_BACK : GL_FRONT);
+    }
+    else
+    {
+        if (debug) r_glGetError();
+        r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &read_fb);
+        r_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &draw_fb);
+        p_BindFramebuffer(GL_FRAMEBUFFER_, 0);
+        r_glGetIntegerv(GL_READ_BUFFER, &read_buf);
+        r_glGetIntegerv(GL_DRAW_BUFFER, &draw_buf);
+        scissor = p_IsEnabled(GL_SCISSOR_TEST);
+        discard = p_IsEnabled(GL_RASTERIZER_DISCARD_);
+        srgb = p_IsEnabled(GL_FRAMEBUFFER_SRGB_);
+        p_GetBooleanv(GL_COLOR_WRITEMASK, color_mask);
+        p_GetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask);
+        r_glGetIntegerv(GL_STENCIL_WRITEMASK, &stencil_mask);
+        r_glGetIntegerv(GL_STENCIL_BACK_WRITEMASK_, &stencil_mask_back);
+        if (debug) r_glGetError();
+        /* GL_DOUBLEBUFFER describes the bound framebuffer: query it before region_storage() binds the FBO. */
+        buf = default_buffer(r->bits);
+    }
 
-    /* GL_DOUBLEBUFFER describes the bound framebuffer: query it before region_storage() binds the FBO. */
-    buf = default_buffer(r->bits);
-    if (!region_storage(r, bw, bh)) { p_BindFramebuffer(GL_READ_FRAMEBUFFER_, read_fb); p_BindFramebuffer(GL_DRAW_FRAMEBUFFER_, draw_fb); return FALSE; }
+    if (!region_storage(r, bw, bh))
+    {
+        p_BindFramebuffer(GL_READ_FRAMEBUFFER_, read_fb);
+        p_BindFramebuffer(GL_DRAW_FRAMEBUFFER_, draw_fb);
+        return FALSE;
+    }
 
     if (scissor) p_Disable(GL_SCISSOR_TEST);
     if (discard) p_Disable(GL_RASTERIZER_DISCARD_);
     if (srgb) p_Disable(GL_FRAMEBUFFER_SRGB_);
-    p_ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    p_DepthMask(GL_TRUE);
-    p_StencilMask(~0u);
+    changed_cmask = !(color_mask[0] && color_mask[1] && color_mask[2] && color_mask[3]);
+    changed_dmask = !depth_mask;
+    changed_smask = ((GLuint)stencil_mask != ~0u || (GLuint)stencil_mask_back != ~0u);
+    if (changed_cmask || !used_fast) p_ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (changed_dmask || !used_fast) p_DepthMask(GL_TRUE);
+    if (changed_smask || !used_fast) p_StencilMask(~0u);
 
     if (r->bits & (WGL_FRONT_COLOR_BUFFER_BIT_ARB | WGL_BACK_COLOR_BUFFER_BIT_ARB)) mask |= GL_COLOR_BUFFER_BIT;
     if (r->bits & WGL_DEPTH_BUFFER_BIT_ARB) mask |= GL_DEPTH_BUFFER_BIT;
@@ -248,14 +317,22 @@ static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int 
     if (save)
     {
         p_BindFramebuffer(GL_READ_FRAMEBUFFER_, 0);
-        if (mask & GL_COLOR_BUFFER_BIT) r_glReadBuffer(buf);
+        if ((mask & GL_COLOR_BUFFER_BIT) && ((GLenum)read_buf != buf || !used_fast))
+        {
+            r_glReadBuffer(buf);
+            changed_rbuf = TRUE;
+        }
         p_BindFramebuffer(GL_DRAW_FRAMEBUFFER_, r->fbo);
     }
     else
     {
         p_BindFramebuffer(GL_READ_FRAMEBUFFER_, r->fbo);
         p_BindFramebuffer(GL_DRAW_FRAMEBUFFER_, 0);
-        if (mask & GL_COLOR_BUFFER_BIT) p_DrawBuffer(buf);
+        if ((mask & GL_COLOR_BUFFER_BIT) && ((GLenum)draw_buf != buf || !used_fast))
+        {
+            p_DrawBuffer(buf);
+            changed_dbuf = TRUE;
+        }
     }
     p_BlitFramebuffer(sx, sy, sx + w, sy + h, dx, dy, dx + w, dy + h, mask, GL_NEAREST);
     if (!save)
@@ -272,19 +349,26 @@ static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int 
             rpix_invalidate_default_fb();
             if (is_wmgl && buf == GL_FRONT) front_dirty = TRUE;
         }
+        if (mask & GL_DEPTH_BUFFER_BIT) depth_mark_dirty(TRUE, GL_DEPTH_BUFFER_BIT);
     }
-    err = r_glGetError();
+    if (debug) err = r_glGetError();
 
-    /* Restore state: first read/draw buffers of the default framebuffer, then bindings. */
-    p_BindFramebuffer(GL_FRAMEBUFFER_, 0);
-    r_glReadBuffer(read_buf);
-    p_DrawBuffer(draw_buf);
+    /* Restore state: first read/draw buffers of the default framebuffer (only if modified), then bindings. */
+    if (changed_rbuf || changed_dbuf || !used_fast)
+    {
+        p_BindFramebuffer(GL_FRAMEBUFFER_, 0);
+        if (changed_rbuf || !used_fast) r_glReadBuffer(read_buf);
+        if (changed_dbuf || !used_fast) p_DrawBuffer(draw_buf);
+    }
     p_BindFramebuffer(GL_READ_FRAMEBUFFER_, read_fb);
     p_BindFramebuffer(GL_DRAW_FRAMEBUFFER_, draw_fb);
-    p_ColorMask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
-    p_DepthMask(depth_mask);
-    p_StencilMaskSeparate(GL_FRONT, stencil_mask);
-    p_StencilMaskSeparate(GL_BACK, stencil_mask_back);
+    if (changed_cmask || !used_fast) p_ColorMask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
+    if (changed_dmask || !used_fast) p_DepthMask(depth_mask);
+    if (changed_smask || !used_fast)
+    {
+        p_StencilMaskSeparate(GL_FRONT, stencil_mask);
+        p_StencilMaskSeparate(GL_BACK, stencil_mask_back);
+    }
     if (scissor) p_Enable(GL_SCISSOR_TEST);
     if (discard) p_Enable(GL_RASTERIZER_DISCARD_);
     if (srgb) p_Enable(GL_FRAMEBUFFER_SRGB_);

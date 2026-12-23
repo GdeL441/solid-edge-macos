@@ -1,4 +1,4 @@
-/* Checks embedded pictures, clip paths and shared gradients in SVG icons (patch 0009), drawn the way Solid Edge draws its icon strips:
+/* Checks embedded pictures, clip paths and shared gradients in SVG icons (patch 0010), drawn the way Solid Edge draws its icon strips:
  * a WIC bitmap render target, DrawSvgDocument(), EndDraw().
  *
  *   ./run-svg-test.sh

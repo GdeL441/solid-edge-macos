@@ -193,16 +193,58 @@ fi
 
 copy_dir() {
   rm -rf "$2"
-  if [ "$(stat -f %d "$1")" = "$(stat -f %d "$(dirname "$2")")" ] && cp -cR "$1" "$2" 2>/dev/null; then return 0; fi
+  local dst_parent; dst_parent="$(dirname "$2")"
+  if [ "$(stat -f %d "$1")" = "$(stat -f %d "$dst_parent")" ] && cp -cR "$1" "$2" 2>/dev/null; then return 0; fi
   rm -rf "$2"
-  local total; total="$(du -sk "$1" | cut -f1)"
+  local total="" du_pid="" size_tmp="" start_used="" prev_pct=0 rc=0
+  if [ -f "$1.size-kb" ]; then
+    read -r total < "$1.size-kb" || true
+    case "$total" in ''|*[!0-9]*) total="" ;; esac
+  fi
+  if [ -z "$total" ]; then
+    size_tmp="$(mktemp "${TMPDIR:-/tmp}/se-du.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$size_tmp" ]; then
+      ( du -sk "$1" 2>/dev/null | cut -f1 > "$size_tmp" ) &
+      du_pid=$!
+    fi
+  fi
+  start_used="$(df -Pk "$dst_parent" 2>/dev/null | awk 'NR==2 {print $3}')"
+  case "$start_used" in ''|*[!0-9]*) start_used="" ;; esac
   ditto "$1" "$2" & local pid=$!
   while kill -0 "$pid" 2>/dev/null; do
-    sleep 2
-    awk -v k="$(du -sk "$2" 2>/dev/null | cut -f1)" -v g="$total" \
-      'BEGIN { if (g > 0) printf "copied: %.1f of %.1f GB (%d %%)\n", k/1048576, g/1048576, 100*k/g }'
+    sleep 3
+    if [ -z "$total" ] && [ -n "$size_tmp" ] && [ -s "$size_tmp" ]; then
+      read -r total < "$size_tmp" || true
+      case "$total" in ''|*[!0-9]*) total="" ;; esac
+    fi
+    if [ -n "$total" ] && [ "$total" -gt 0 ] && [ -n "$start_used" ]; then
+      local used_now; used_now="$(df -Pk "$dst_parent" 2>/dev/null | awk 'NR==2 {print $3}')"
+      case "$used_now" in ''|*[!0-9]*) used_now="" ;; esac
+      if [ -n "$used_now" ]; then
+        local out line pct
+        line="$(awk -v u="$used_now" -v s="$start_used" -v g="$total" -v p="$prev_pct" '
+          BEGIN {
+            k = u - s
+            if (k < 0) k = 0
+            if (k > g) k = g
+            pct = int(100 * k / g)
+            if (pct < p) pct = p
+            printf "%d|copied: %.1f of %.1f GB (%d %%)\n", pct, k/1048576, g/1048576, pct
+          }')"
+        pct="${line%%|*}"
+        out="${line#*|}"
+        prev_pct="$pct"
+        printf '%s\n' "$out"
+      fi
+    fi
   done
-  wait "$pid"
+  wait "$pid" || rc=$?
+  if [ -n "$du_pid" ]; then
+    kill "$du_pid" 2>/dev/null || true
+    wait "$du_pid" 2>/dev/null || true
+  fi
+  [ -n "$size_tmp" ] && rm -f "$size_tmp"
+  return "$rc"
 }
 adopt_dir() {
   rm -rf "$2.tmp"

@@ -1,6 +1,6 @@
 Draw what Solid Edge's icon strips contain and nanosvg leaves out: embedded PNGs (<image>, also through <use>),
 clip-path, gradients that take over coordinates from another gradient, and fill-opacity/stroke-opacity on gradients.
-Files without pictures and clip paths are still drawn by nanosvg in one go. D2D1_SVG_PICTURES=0 disables all of it.
+Files without pictures and clip paths are still drawn by nanosvg in one go. D2D1_SVG_IMAGES=0 disables all of it.
 Test: d2d1-build/tests/run-svg-test.sh
 
 diff -ruN a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
@@ -30,22 +30,26 @@ diff -ruN a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
  
 +#include "svg_scene.h"
  
- /* ---- SVG rasterization cache (2048-entry LRU, disable with D2D1_SVG_CACHE=0) ---- */
+ /* ---- SVG rasterization cache (2048-entry / 128 MB hash-indexed LRU, disable with D2D1_SVG_CACHE=0) ---- */
  #define SVG_CACHE_CAP 2048
-@@ -41,6 +44,7 @@
+@@ -49,6 +52,7 @@
  static CRITICAL_SECTION svg_rast_cs;
  static INIT_ONCE svg_cache_once = INIT_ONCE_STATIC_INIT;
  static BOOL svg_cache_enabled = TRUE;
-+static BOOL svg_pictures_enabled = TRUE;    /* disable with D2D1_SVG_PICTURES=0 */
++static BOOL svg_pictures_enabled = TRUE;    /* disable with D2D1_SVG_IMAGES=0 */
  static NSVGrasterizer *svg_shared_rast;
  static struct svg_cache_entry svg_cache[SVG_CACHE_CAP];
- static ULONGLONG svg_cache_clock;
-@@ -52,9 +56,97 @@
+ static int svg_buckets[SVG_CACHE_BUCKETS];
+@@ -67,6 +71,8 @@
      InitializeCriticalSection(&svg_cache_cs);
      InitializeCriticalSection(&svg_rast_cs);
      svg_cache_enabled = !(e && *e == '0');
-+    e = getenv("D2D1_SVG_PICTURES");
++    e = getenv("D2D1_SVG_IMAGES");
 +    svg_pictures_enabled = !(e && *e == '0');
+     if (mb_env && *mb_env)
+     {
+         int mb = atoi(mb_env);
+@@ -92,6 +98,92 @@
      return TRUE;
  }
  
@@ -135,10 +139,10 @@ diff -ruN a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
 +    return scene;
 +}
 +
- static void svg_hash_xml(const char *s, size_t len, ULONGLONG *h1_out, ULONGLONG *h2_out)
+ static unsigned int svg_cache_bucket(ULONGLONG h1, ULONGLONG h2, size_t xml_len,
+         unsigned int w, unsigned int h, UINT32 iwb, UINT32 ihb, UINT32 vwb, UINT32 vhb)
  {
-     ULONGLONG h1 = 14695981039346656037ULL;
-@@ -188,7 +280,7 @@
+@@ -305,7 +397,7 @@
      ULONGLONG hash1;
      ULONGLONG hash2;
      BOOL parse_failed;
@@ -147,7 +151,7 @@ diff -ruN a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
  };
  
  static HRESULT STDMETHODCALLTYPE svg_doc_QueryInterface(struct svg_doc *doc, REFIID iid, void **out)
-@@ -216,8 +308,7 @@
+@@ -333,8 +425,7 @@
  
      if (!refcount)
      {
@@ -157,7 +161,7 @@ diff -ruN a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
          free(doc->xml);
          if (doc->factory)
              ID2D1Factory_Release(doc->factory);
-@@ -396,11 +487,10 @@
+@@ -513,11 +604,10 @@
      D2D1_BITMAP_PROPERTIES props;
      D2D1_MATRIX_3X2_F transform;
      float sx, sy, scale, img_w, img_h, tx, ty;
@@ -171,7 +175,7 @@ diff -ruN a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
      D2D1_SIZE_U size;
      HRESULT hr;
  
-@@ -438,24 +528,15 @@
+@@ -556,24 +646,15 @@
      else
      {
          LONG misses;
@@ -202,7 +206,7 @@ diff -ruN a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
          if (img_w <= 0.0f || img_h <= 0.0f)
          {
              img_w = doc->viewport.width;
-@@ -474,31 +555,16 @@
+@@ -593,31 +674,16 @@
          pix->refcount = 1;
          pix->w = w;
          pix->h = h;
