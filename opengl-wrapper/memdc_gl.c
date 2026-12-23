@@ -137,6 +137,7 @@ static volatile LONG perf_rpix_miss;
 static volatile LONGLONG perf_rpix_hit_qpc;
 static volatile LONG perf_wev_total;
 static volatile LONG perf_wev_skip;
+static volatile LONG perf_same_title;
 static volatile LONG perf_cover_runs;
 static volatile LONGLONG perf_cover_qpc;
 static volatile LONG perf_remote_scans;
@@ -430,6 +431,11 @@ struct wmgl_view
 };
 
 static struct wmgl_view wmgl_views[MAX_WMGL_VIEWS];
+#include "ui_speed.h"
+#include "ui_profile.h"
+static BOOL reg_cache, ole_real_hooks;
+static int ui_priority;
+
 static HWINEVENTHOOK wmgl_win_hook;
 static DWORD wmgl_hook_tid;
 static HWND se_main_root;
@@ -6966,7 +6972,11 @@ static osmd_fn osmd_orig;
 
 static HRESULT WINAPI osmd_stub(HANDLE olemenu, HWND frame, HWND aktiv, void *ipframe, void *ipobj)
 {
-    HRESULT hr = osmd_orig(olemenu, frame, aktiv, ipframe, ipobj);
+    HRESULT hr;
+    /* the hooks this installs would slow every window message down for as long as the sketch is open: see ui_speed.h */
+    if (olemenu && !ole_real_hooks) ui_ole_begin(frame);
+    hr = osmd_orig(olemenu, frame, aktiv, ipframe, ipobj);
+    if (olemenu && !ole_real_hooks) ui_ole_end();
     if (!olemenu && hr == E_FAIL)
     {
         if (debug) fprintf(stderr, "memdc_gl: OleSetMenuDescriptor(NULL, %p): E_FAIL -> S_OK (no menu hook left)\n", frame);
@@ -7500,6 +7510,7 @@ static int  (__fastcall *orig_RadialMenu_OnInitDialog)(void *);
 static void (__fastcall *orig_RadialMenu_ShowWindow)(void *, int);
 
 static BOOL mshtml_adj_patched;
+static volatile BOOL mshtml_loaded;   /* set by the DLL notification: asking for a DLL that is not loaded searches the disk */
 static BSTR (WINAPI *p_SysAllocString)(const OLECHAR *);
 static void (WINAPI *p_SysFreeString)(BSTR);
 static HRESULT (WINAPI *orig_mshtml_getAdj)(IHTMLElement2 *, BSTR, BSTR *);
@@ -7684,6 +7695,18 @@ static LRESULT CALLBACK maxframe_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         maxframe_hwnd = NULL;
         maxframe_orig_proc = NULL;
         return CallWindowProcW(orig, hwnd, msg, wp, lp);
+    }
+    /* jengine sets the title again whenever the active environment is updated. ToolkitPro answers every WM_SETTEXT with a
+     * new layout of the whole frame, even if the text is the one that is already there. */
+    if (msg == WM_SETTEXT && lp)
+    {
+        wchar_t text[512];
+        int len = GetWindowTextW(hwnd, text, ARRAYSIZE(text));
+        if (len > 0 && len < (int)ARRAYSIZE(text) - 1 && !wcscmp(text, (const wchar_t *)lp))
+        {
+            InterlockedIncrement(&perf_same_title);
+            return TRUE;
+        }
     }
     if (msg == WM_GETMINMAXINFO && lp)
     {
@@ -7896,11 +7919,25 @@ static HWND size_grip_frame(HWND hwnd, WPARAM hit)
 
 static void wmgl_message_done(void);
 
+/* MEMDC_GL_UI_PRIORITY: macOS runs threads of Wine at the default priority, below the user interface threads of native
+ * apps. Ask for more for the thread that handles the main window's messages. */
+static void raise_ui_priority(void)
+{
+    HWND root = se_main_root;
+    if (!root || GetWindowThreadProcessId(root, NULL) != GetCurrentThreadId()) return;
+    TRACE("UI thread priority %d -> %d\n", GetThreadPriority(GetCurrentThread()), ui_priority);
+    SetThreadPriority(GetCurrentThread(), ui_priority);
+    ui_priority = 0;
+}
+
 static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
 {
-    MSG grip;
+    MSG grip, menu;
     LRESULT ret;
+    LONG64 t0 = prof_enter();
     if (hanglog_ms > 0) hanglog_alive();
+    if (ui_priority) raise_ui_priority();
+    lpMsg = ui_ole_dispatch(lpMsg, &menu);
     if (sizegrip_fix && lpMsg && lpMsg->message == WM_NCLBUTTONDOWN && lpMsg->hwnd)
     {
         HWND frame = size_grip_frame(lpMsg->hwnd, lpMsg->wParam);
@@ -7915,10 +7952,11 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
         ensure_wmgl_win_hook(lpMsg ? lpMsg->hwnd : NULL);
     if (!maxframe_hwnd && maxframe_fix && !process_exiting())
         ensure_maxframe_hook(lpMsg ? lpMsg->hwnd : NULL);
-    if (!mshtml_adj_patched && mshtml_adj_fix && GetModuleHandleW(L"mshtml.dll") && !process_exiting())
+    if (!mshtml_adj_patched && mshtml_loaded && mshtml_adj_fix && !process_exiting())
         patch_mshtml_adjacent_text();
     ret = (r_DispatchMessageW ? r_DispatchMessageW : DispatchMessageW)(lpMsg);
     wmgl_message_done();
+    prof_leave(t0, lpMsg);
     if (hanglog_ms > 0) hanglog_alive();
     return ret;
 }
@@ -8746,6 +8784,8 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
          _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"jengine.dll", 11) == 0))
     {
         patch_dispatch_module((HMODULE)data->Loaded.DllBase);
+        if (reg_cache && _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"jengine.dll", 11) == 0)
+            ui_reg_patch((HMODULE)data->Loaded.DllBase);
     }
     if ((data->Loaded.BaseDllName->Length == 11 * sizeof(wchar_t) &&
          _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"control.dll", 11) == 0) ||
@@ -8753,6 +8793,11 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
          _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"hbr.dll", 7) == 0))
     {
         patch_dwm_module((HMODULE)data->Loaded.DllBase);
+    }
+    if (data->Loaded.BaseDllName->Length == 10 * sizeof(wchar_t) &&
+        _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"mshtml.dll", 10) == 0)
+    {
+        mshtml_loaded = TRUE;
     }
     if (!win32u_layered_hooked && !is_system_dll_name(data->Loaded.BaseDllName->Buffer, data->Loaded.BaseDllName->Length))
     {
@@ -8836,12 +8881,13 @@ static void setup_trnsup_hook(void)
     if (ctl) patch_dwm_module(ctl);
     if (hbr) patch_dwm_module(hbr);
     if (mfc) patch_dispatch_module(mfc);
-    if (jen) patch_dispatch_module(jen);
+    if (jen) { patch_dispatch_module(jen); if (reg_cache) ui_reg_patch(jen); }
     if (xul) { patch_xul_module(xul); patch_dispatch_module(xul); }
     if (url) patch_dispatch_module(url);
     if (rnd) patch_render_module(rnd);
     if (xtp) { patch_toolkitpro_module(xtp); install_xtp_atlas_fix(); install_xtp_panel_fix(); }
     if (vis) record_visual_bounds(vis);
+    if (GetModuleHandleW(L"mshtml.dll")) mshtml_loaded = TRUE;
     if (!win32u) win32u = LoadLibraryW(L"win32u.dll");
     if (win32u)
     {
@@ -9147,6 +9193,11 @@ static void perf_tick(void)
             if (fm || ft)
                 fprintf(stderr, "memdc_gl perf4: [%lu] delayed_front msg=%ld timer=%ld (wait avg %.1f ms, max %.1f ms)\n",
                         (unsigned long)now, fm, ft, (double)fw * 1000.0 / freq / (fm + ft), (double)fx * 1000.0 / freq);
+            if (ui_reg.opens || ui_ole.installs || perf_same_title)
+                fprintf(stderr, "memdc_gl perf5: [%lu] registry opens=%ld from_memory=%ld reread=%ld sketch_hooks_avoided=%ld "
+                        "same_title=%ld\n", (unsigned long)now, InterlockedExchange(&ui_reg.opens, 0),
+                        InterlockedExchange(&ui_reg.hits, 0), InterlockedExchange(&ui_reg.builds, 0),
+                        InterlockedExchange(&ui_ole.installs, 0), InterlockedExchange(&perf_same_title, 0));
         }
         fflush(stderr);
     }
@@ -10043,6 +10094,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *dpc = getenv("MEMDC_GL_DEPTH_CACHE");
         const char *wcms = getenv("MEMDC_GL_WMGL_COALESCE_MS");
         const char *hl = getenv("MEMDC_GL_HANGLOG");
+        const char *rgc = getenv("MEMDC_GL_REG_CACHE");
+        const char *orh = getenv("MEMDC_GL_OLEMENU_HOOKS");
+        const char *upr = getenv("MEMDC_GL_UI_PRIORITY");
+        const char *prf = getenv("MEMDC_GL_PROFILE");
         const char *dl = getenv("MEMDC_GL_DEBUG_LAYERED");
         const char *lm = getenv("MEMDC_GL_LAZY_MEMDC");
         const char *fbgr = getenv("MEMDC_GL_FAST_BGR");
@@ -10089,6 +10144,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             wmgl_coalesce_ms = ms;
         }
         hanglog_ms = hl ? atoi(hl) : 0;
+        reg_cache = !(rgc && *rgc == '0');
+        ole_real_hooks = orh && *orh == '1';
+        ui_priority = upr ? min(max(atoi(upr), 0), THREAD_PRIORITY_HIGHEST) : 0;
+        prof.on = prf && *prf && *prf != '0';
         debug_layered = dl && *dl && *dl != '0';
         lazy_memdc = !(lm && *lm == '0');
         fast_bgr = !(fbgr && *fbgr == '0');

@@ -74,6 +74,7 @@ Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D vi
 | Image export / thumbnails blank | WGL backends omit `PFD_DRAW_TO_BITMAP` | Hidden helper window + `glReadPixels` copy-back in `opengl-wrapper` | `opengl-wrapper/` |
 | "Close Sketch" does nothing | Wine's `OleSetMenuDescriptor` returns `E_FAIL` on redundant unhook | `MEMDC_GL_OLEMENU=fix` in `opengl-wrapper` | [docs/close-sketch.md](docs/close-sketch.md) |
 | Exit hang (`Edge.exe` stays alive) | Static destructors call GL after `ExitProcess` stops worker threads | FLS + `RtlDllShutdownInProgress` guard (`MEMDC_GL_EXIT=1`) | [docs/exit-hang.md](docs/exit-hang.md) |
+| Everything outside the 3D view feels slow | Work that is free on Windows is a round trip to `wineserver` in Wine: ole32's message hooks while a sketch is open, a registry reload on every mouse message | Hooks and registry reads answered inside the process (`MEMDC_GL_OLEMENU=fix`, `MEMDC_GL_REG_CACHE=1`); `./start.sh --profile` shows what is left | [docs/ui-speed.md](docs/ui-speed.md) |
 | Slow startup (~50 s) / ConcRT spin-wait | Wine builtin `concrt140.dll` livelocks Codejock `parallel_for`; native `concrt140.dll` deadlocks `NtFlushProcessWriteBuffers` under Rosetta 2; Codejock `AllocBitmap` grows icon atlas by +1 slot | Native `concrt140=native,builtin` for `Edge.exe`, serialized `NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grow `AllocBitmap` hook (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, warm `wineserver` (`SE_WINESERVER_PERSIST=300`) | `opengl-wrapper/memdc_gl.c`, `apply-config.sh` |
 | 3D viewport bleeding over 2D Draft / stale gray box on active 3D tab | `CAMetalLayer` ignores Win32 sibling Z-order; Wine skips `EVENT_OBJECT_REORDER` on `HWND_TOP` | Disjoint `HRGN` `MemDcGLCover` holes + 3-stage settle timer + focus & active-render reconciliation + empty `WM_PAINT` | `opengl-wrapper/memdc_gl.c` |
 | WebView2 missing / blank | Solid Edge requires WebView2 and ignores env var flags | Silent install + policy flags + Wine builtin D3D override for `msedgewebview2.exe` | `install-webview2.sh` |
@@ -134,9 +135,14 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_XTP_FAST_PANEL=0` | Disable ToolkitPro task-panel animation / `WM_PRINT` preview elimination (first-tool hang fix) |
 | `MEMDC_GL_FAST_RENDER_KEYS=0` | Disable 25 ms `GetAsyncKeyState` caching in `render.dll` |
 | `MEMDC_GL_FAST_DRAWPIX=0` | Disable reusable-texture fast path for `glDrawPixels` (Dimension label / overlay lag fix) |
+| `MEMDC_GL_REG_CACHE=0` | Let jengine re-read a preference set from the registry on every lookup of a preference that was never stored |
+| `MEMDC_GL_OLEMENU_HOOKS=1` | Let ole32 install its two real message hooks while a sketch is open (every sent message then costs four `wineserver` round trips) |
+| `MEMDC_GL_UI_PRIORITY=0` | Leave the UI thread at Wine's default priority |
+| `MEMDC_GL_PROFILE=1` | Log what the UI thread spends its time on, same as `./start.sh --profile` ([docs/ui-speed.md](docs/ui-speed.md)) |
 | `MEMDC_GL_DEPTH_CACHE=0` | Disable full-viewport depth readback caching for `glReadPixels(GL_DEPTH_COMPONENT, GL_FLOAT)` |
 
 `./opengl-wrapper/tests/run-memdc-speed.sh` compares the bitmap transfers without starting Solid Edge.
+`./opengl-wrapper/tests/run-ui-speed-test.sh` checks the registry snapshots and the sketch hooks and shows what they save.
 `./opengl-wrapper/tests/run-cache-test.sh` checks the depth cache and the fast `glDrawPixels`, `./d2d1-build/tests/run-svg-test.sh` the SVG icons.
 
 Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed). Re-running `./apply-config.sh` is an instant no-op when already up to date.

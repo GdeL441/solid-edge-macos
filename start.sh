@@ -3,6 +3,12 @@
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 
+# ./start.sh --profile: write to logs/start.log what the UI thread spends its time on (docs/ui-speed.md)
+if [ "${1:-}" = "--profile" ]; then
+  shift
+  export MEMDC_GL_PROFILE=1 MEMDC_GL_PERF=1
+fi
+
 on_exit() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then

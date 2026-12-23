@@ -292,7 +292,7 @@ if needs_build d2d1-build/out/d2d1.dll d2d1-build/build.sh d2d1-build/patches/*.
   PID_D2D1=$!
 fi
 if [ ! -f opengl-wrapper/out/wmgl_opengl32.dll ] || \
-   needs_build opengl-wrapper/out/opengl32.dll opengl-wrapper/build.sh opengl-wrapper/gen-def.py opengl-wrapper/*.c; then
+   needs_build opengl-wrapper/out/opengl32.dll opengl-wrapper/build.sh opengl-wrapper/gen-def.py opengl-wrapper/*.c opengl-wrapper/*.h; then
   ./opengl-wrapper/build.sh >"$BUILD_LOG_DIR/opengl.log" 2>&1 &
   PID_GL=$!
 fi
