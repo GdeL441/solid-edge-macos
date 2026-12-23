@@ -153,6 +153,7 @@ void APIENTRY glCallList(GLuint id)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_list_dirty();
     if (debug && fo_diag_load()) fo_log_state(id, "glCallList");
     if (!fo_CallList) fo_diag_load();
     fo_CallList(id);
@@ -168,6 +169,7 @@ void APIENTRY glCallLists(GLsizei n, GLenum type, const GLvoid *lists)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    depth_mark_list_dirty();
     if (debug && fo_diag_load() && n > 0 && lists)
     {
         GLint base = 0;

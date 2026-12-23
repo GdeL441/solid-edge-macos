@@ -349,6 +349,7 @@ static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int 
             rpix_invalidate_default_fb();
             if (is_wmgl && buf == GL_FRONT) front_dirty = TRUE;
         }
+        if (mask & GL_DEPTH_BUFFER_BIT) depth_mark_dirty(TRUE, GL_DEPTH_BUFFER_BIT);
     }
     if (debug) err = r_glGetError();
 

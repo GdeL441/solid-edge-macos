@@ -11,6 +11,7 @@
 #   0007  128-entry WIC pool, lazy staging readback texture, zero-copy refcounted SVG cache, 16-entry DC BindDC pool
 #   0008  Save/restore drawing state on deferred WIC SVG flush, flush before CB updates, clear reused pooled WIC targets
 #   0009  4096-bucket hash-indexed O(1) LRU SVG cache (128 MB / 4 MB cap), 64 MB WIC pool budget + idle staging cleanup, 64 MB DC BindDC pool budget
+#   0010  Embedded pictures (<image>, <use>), clip paths and shared gradients in SVG icons (D2D1_SVG_IMAGES=0 disables)
 #
 #   ./build.sh             incremental parallel build -> out/d2d1.dll
 #   ./build.sh --clean     discard cached work/ state and rebuild from scratch
@@ -137,7 +138,7 @@ if [ "$OLD_D2D1" != "$D2D1_STAMP" ] || [ ! -f "$OUT/d2d1.dll" ]; then
             && patch -p1 -s < "$HERE/patches/0007-d2d1-lazy-wic-gpu-and-dc-pool.patch" \
             && patch -p1 -s < "$HERE/patches/0008-d2d1-wic-deferred-state-and-pool-clear.patch" \
             && patch -p1 -s < "$HERE/patches/0009-d2d1-svg-hash-cache-and-wic-pool-budget.patch" \
-            && patch -p1 -s < "$HERE/patches/0010-d2d1-svg-embedded-images.patch" )
+            && patch -p1 -s < "$HERE/patches/0010-d2d1-svg-pictures-and-clip-paths.patch" )
   cp "$NANOSVG/nanosvg.h" "$NANOSVG/nanosvgrast.h" "$W/dlls/d2d1/"
 
   find "$W/dlls/d2d1" -maxdepth 1 -name '*.c' -print0 | \

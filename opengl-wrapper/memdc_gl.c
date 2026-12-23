@@ -273,6 +273,7 @@ static BOOL sizegrip_fix = TRUE;
 static BOOL hide_covered = TRUE;
 static BOOL tex_seed = TRUE;
 static BOOL pbo_read = TRUE;
+static BOOL early_present = TRUE;
 static BOOL gecko_shortpath = TRUE;
 static BOOL fast_appbar = TRUE;
 static int fast_hilite = 1;
@@ -282,6 +283,8 @@ static BOOL fast_render_keys = TRUE;
 static BOOL fast_drawpix = TRUE;
 static BOOL depth_cache = TRUE;
 static int wmgl_coalesce_ms = 4;
+static volatile LONG perf_front_msg, perf_front_timer;   /* delayed front presents: after the message, by the timer */
+static volatile LONGLONG perf_front_wait_qpc, perf_front_wait_max;
 static volatile LONG perf_gsp_hits;
 static volatile LONG perf_gsp_misses;
 static volatile LONG perf_hilite_fast;
@@ -2683,6 +2686,18 @@ static void depth_mark_dirty(BOOL is_clear_or_blit, GLbitfield mask)
     if (st->rcs && st->rcs->depth_mask_known && st->rcs->depth_mask == GL_FALSE)
         return;
     st->depth_gen = rpix_next_gen();
+}
+
+static BOOL lists_set_depth_mask;   /* a display list contains glDepthMask */
+
+/* A display list has drawn. If lists set the depth mask themselves, its tracked value says nothing. */
+static void depth_mark_list_dirty(void)
+{
+    struct gl_scale_state *st;
+    if (!lists_set_depth_mask) { depth_mark_dirty(FALSE, 0); return; }
+    depth_mark_dirty(TRUE, 0);
+    st = (tls_glstate != TLS_OUT_OF_INDEXES) ? TlsGetValue(tls_glstate) : NULL;
+    if (st && st->rcs && st->list_mode != GL_COMPILE) st->rcs->depth_mask_known = FALSE;
 }
 
 static void depth_cache_delete_context(HGLRC rc)
@@ -5868,6 +5883,8 @@ void APIENTRY glDepthMask(GLboolean flag)
         st->rcs->depth_mask = flag;
         st->rcs->depth_mask_known = TRUE;
     }
+    else if (st && st->list_mode == GL_COMPILE)
+        lists_set_depth_mask = TRUE;
     r_glDepthMask(flag);
 }
 
@@ -5965,6 +5982,51 @@ static void APIENTRY my_DrawRangeElements(GLenum mode, GLuint start, GLuint end,
     else rpix_mark_draw_dirty();
     depth_mark_dirty(FALSE, 0);
     r_glDrawRangeElements(mode, start, end, count, type, indices);
+}
+
+/* Draws and clears that programs only get from wglGetProcAddress: the read-back caches have to know about them too. */
+static void mark_draw(void)
+{
+    struct memdc *md = current_md();
+    if (md) memdc_mark_dirty(md);
+    else rpix_mark_draw_dirty();
+    depth_mark_dirty(FALSE, 0);
+}
+
+#define EXT_DRAWS \
+    X(glMultiDrawArrays, (GLenum mode, const GLint *first, const GLsizei *count, GLsizei n), (mode, first, count, n)) \
+    X(glMultiDrawElements, (GLenum mode, const GLsizei *count, GLenum type, const void *const *indices, GLsizei n), \
+      (mode, count, type, indices, n)) \
+    X(glDrawArraysInstanced, (GLenum mode, GLint first, GLsizei count, GLsizei n), (mode, first, count, n)) \
+    X(glDrawElementsInstanced, (GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n), \
+      (mode, count, type, indices, n)) \
+    X(glDrawElementsBaseVertex, (GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base), \
+      (mode, count, type, indices, base)) \
+    X(glDrawRangeElementsBaseVertex, (GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, \
+      const void *indices, GLint base), (mode, start, end, count, type, indices, base)) \
+    X(glClearBufferfv, (GLenum buffer, GLint index, const GLfloat *value), (buffer, index, value)) \
+    X(glClearBufferfi, (GLenum buffer, GLint index, GLfloat depth, GLint stencil), (buffer, index, depth, stencil))
+
+#define X(name, params, args) \
+static void (APIENTRY *r_##name)params; \
+static void APIENTRY my_##name params { mark_draw(); r_##name args; }
+EXT_DRAWS
+#undef X
+
+static PROC ext_draw_proc(const char *name, PROC p)
+{
+    size_t len;
+    if (!p) return NULL;
+#define X(fn, params, args) \
+    len = strlen(#fn); \
+    if (!strncmp(name, #fn, len) && (!name[len] || !strcmp(name + len, "ARB") || !strcmp(name + len, "EXT"))) \
+    { \
+        if (!r_##fn) r_##fn = (void *)p; \
+        return (PROC)my_##fn; \
+    }
+    EXT_DRAWS
+#undef X
+    return NULL;
 }
 
 void APIENTRY glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
@@ -6259,6 +6321,18 @@ fail:
     return FALSE;
 }
 
+/* State that changes how a rectangle is drawn but that glDrawPixels ignores. */
+static BOOL polygon_state_set(void)
+{
+    GLint mode[2] = { 0x1B02 /* GL_FILL */, 0x1B02 };
+    int i;
+    r_glGetIntegerv(0x0B40 /* GL_POLYGON_MODE */, mode);
+    if (mode[0] != 0x1B02 || hgl.IsEnabled(0x0B42 /* GL_POLYGON_STIPPLE */)) return TRUE;
+    for (i = 0; i < 6; i++)
+        if (hgl.IsEnabled(0x3000 /* GL_CLIP_PLANE0 */ + i)) return TRUE;
+    return FALSE;
+}
+
 static BOOL drawpixels_tex_fast(GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels)
 {
     struct gl_scale_state *st;
@@ -6282,7 +6356,7 @@ static BOOL drawpixels_tex_fast(GLsizei w, GLsizei h, GLenum format, GLenum type
 
     r_glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING_, &unpack_buf);
     if (unpack_buf) return FALSE;
-    if (hgl.IsEnabled(0x0BC0 /* GL_ALPHA_TEST */)) return FALSE;
+    if (hgl.IsEnabled(0x0BC0 /* GL_ALPHA_TEST */) || polygon_state_set()) return FALSE;
     hgl.GetBooleanv(0x0D10 /* GL_MAP_COLOR */, &map_color);
     if (map_color) return FALSE;
 
@@ -7820,6 +7894,8 @@ static HWND size_grip_frame(HWND hwnd, WPARAM hit)
     return frame;
 }
 
+static void wmgl_message_done(void);
+
 static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
 {
     MSG grip;
@@ -7842,6 +7918,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     if (!mshtml_adj_patched && mshtml_adj_fix && GetModuleHandleW(L"mshtml.dll") && !process_exiting())
         patch_mshtml_adjacent_text();
     ret = (r_DispatchMessageW ? r_DispatchMessageW : DispatchMessageW)(lpMsg);
+    wmgl_message_done();
     if (hanglog_ms > 0) hanglog_alive();
     return ret;
 }
@@ -8451,18 +8528,14 @@ static UINT_PTR WINAPI se_SHAppBarMessage(DWORD dwMessage, void *pData)
 
 static int WINAPI se_toolkitpro_SetWindowRgn(HWND hwnd, HRGN hRgn, BOOL bRedraw)
 {
-    if (maxframe_fix && maxframe_hwnd && hwnd == maxframe_hwnd && IsZoomed(hwnd))
+    RECT rb;
+    /* While the window is being maximized it still has its rounded region: let that change through, maxframe_wndproc
+     * removes the region afterwards. Taking it away here made the window fall back to its normal size (X11 driver). */
+    if (maxframe_fix && maxframe_hwnd && hwnd == maxframe_hwnd && IsZoomed(hwnd) &&
+        GetWindowRgnBox(hwnd, &rb) == ERROR)
     {
-        RECT rb;
         if (hRgn) DeleteObject(hRgn);
-        if (GetWindowRgnBox(hwnd, &rb) == ERROR)
-            return 1;
-        maxframe_in_sync = TRUE;
-        {
-            int ret = (orig_toolkitpro_SetWindowRgn ? orig_toolkitpro_SetWindowRgn : SetWindowRgn)(hwnd, NULL, FALSE);
-            maxframe_in_sync = FALSE;
-            return ret;
-        }
+        return 1;
     }
     return (orig_toolkitpro_SetWindowRgn ? orig_toolkitpro_SetWindowRgn : SetWindowRgn)(hwnd, hRgn, bRedraw);
 }
@@ -9056,6 +9129,10 @@ static void perf_tick(void)
             LONG xp = InterlockedExchange(&perf_xtp_prev, 0);
             LONG rkh = InterlockedExchange(&perf_rkey_hit, 0);
             LONG rkm = InterlockedExchange(&perf_rkey_real, 0);
+            LONG fm = InterlockedExchange(&perf_front_msg, 0);
+            LONG ft = InterlockedExchange(&perf_front_timer, 0);
+            LONGLONG fw = InterlockedExchange64(&perf_front_wait_qpc, 0);
+            LONGLONG fx = InterlockedExchange64(&perf_front_wait_max, 0);
             if (rh || rm || wt || cr || rs || lc || gh || gm || hf || hr || dp || dh || dm || xp || rkh || rkm)
             {
                 fprintf(stderr,
@@ -9067,6 +9144,9 @@ static void perf_tick(void)
                         rpix_used_slots, (double)rpix_total_bytes / (1024.0 * 1024.0),
                         gh, gm, hf, hr, dp, dh, dm, xp, rkh, rkm);
             }
+            if (fm || ft)
+                fprintf(stderr, "memdc_gl perf4: [%lu] delayed_front msg=%ld timer=%ld (wait avg %.1f ms, max %.1f ms)\n",
+                        (unsigned long)now, fm, ft, (double)fw * 1000.0 / freq / (fm + ft), (double)fx * 1000.0 / freq);
         }
         fflush(stderr);
     }
@@ -9075,6 +9155,7 @@ static void perf_tick(void)
 static LARGE_INTEGER last_wmgl_swap;
 static UINT_PTR wmgl_front_timer_id;
 static HDC wmgl_pending_dc;
+static LARGE_INTEGER wmgl_pending_since;
 
 static void wmgl_cancel_front_timer(void)
 {
@@ -9225,32 +9306,59 @@ static void forget_rc_state(HGLRC rc)
     free(s);
 }
 
+/* Show a front-buffer flush that wmgl_present_or_flush put off. FALSE if there is none for the current context. */
+static BOOL wmgl_show_delayed_front(volatile LONG *perf_count)
+{
+    HDC dc = wmgl_pending_dc;
+    LARGE_INTEGER t0, t1;
+
+    if (process_exiting() || !front_dirty || !dc || !WindowFromDC(dc) || !drawing_to_front() ||
+        !r_GetCurrentDC || r_GetCurrentDC() != dc)
+        return FALSE;
+    wmgl_pending_dc = NULL;
+    front_dirty = FALSE;
+    QueryPerformanceCounter(&last_wmgl_swap);
+    if (perf)
+    {
+        LONGLONG wait = last_wmgl_swap.QuadPart - wmgl_pending_since.QuadPart;
+        InterlockedIncrement(perf_count);
+        InterlockedExchangeAdd64(&perf_front_wait_qpc, wait);
+        if (wait > perf_front_wait_max) InterlockedExchange64(&perf_front_wait_max, wait);
+        InterlockedIncrement(&perf_wmgl_front_swap);
+        QueryPerformanceCounter(&t0);
+        r_SwapBuffers(dc);
+        QueryPerformanceCounter(&t1);
+        InterlockedExchangeAdd64(&perf_wmgl_fswap_qpc, t1.QuadPart - t0.QuadPart);
+    }
+    else
+        r_SwapBuffers(dc);
+    return TRUE;
+}
+
 static void CALLBACK wmgl_front_flush_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
 {
     (void)hwnd; (void)msg; (void)time;
     KillTimer(NULL, id);
     if (wmgl_front_timer_id == id) wmgl_front_timer_id = 0;
-    if (!process_exiting() && front_dirty && wmgl_pending_dc && WindowFromDC(wmgl_pending_dc) &&
-        drawing_to_front() && r_GetCurrentDC && r_GetCurrentDC() == wmgl_pending_dc)
-    {
-        HDC dc = wmgl_pending_dc;
-        LARGE_INTEGER t0, t1;
-        wmgl_pending_dc = NULL;
-        front_dirty = FALSE;
-        QueryPerformanceCounter(&last_wmgl_swap);
-        if (perf)
-        {
-            InterlockedIncrement(&perf_wmgl_front_swap);
-            QueryPerformanceCounter(&t0);
-            r_SwapBuffers(dc);
-            QueryPerformanceCounter(&t1);
-            InterlockedExchangeAdd64(&perf_wmgl_fswap_qpc, t1.QuadPart - t0.QuadPart);
-        }
-        else
-            r_SwapBuffers(dc);
-    }
-    else
-        wmgl_pending_dc = NULL;
+    if (!wmgl_show_delayed_front(&perf_front_timer)) wmgl_pending_dc = NULL;
+}
+
+/* After each message: show what it drew into the front buffer but could not present yet.
+ * On a hover, Solid Edge first restores the picture without the old highlight and flushes, then draws the new one and
+ * flushes again. The second flush comes within wmgl_coalesce_ms and was left to the timer. WM_TIMER
+ * is only delivered when nothing else waits, so a highlight came at least 10 ms late, and while the mouse kept moving
+ * over a model that takes longer to search than the mouse needs for its next step, it came when the mouse stopped.
+ * The timer stays armed for drawing outside of a message. MEMDC_GL_EARLY_PRESENT=0 leaves everything to it again. */
+static void wmgl_message_done(void)
+{
+    static LARGE_INTEGER last;
+    LARGE_INTEGER now;
+
+    if (!early_present || !wmgl_pending_dc) return;
+    /* at most 250 a second; the next message or the timer takes the rest */
+    QueryPerformanceCounter(&now);
+    if (last.QuadPart && (now.QuadPart - last.QuadPart) * 1000 < 4 * perf_qpc_freq.QuadPart) return;
+    if (wmgl_show_delayed_front(&perf_front_msg)) last = now;
 }
 
 BOOL WINAPI wglSwapBuffers(HDC hdc)
@@ -9304,6 +9412,7 @@ static void wmgl_present_or_flush(BOOL want_finish)
                 if (last_wmgl_swap.QuadPart &&
                     (now.QuadPart - last_wmgl_swap.QuadPart) * 1000 < (LONGLONG)wmgl_coalesce_ms * perf_qpc_freq.QuadPart)
                 {
+                    if (!wmgl_pending_dc) wmgl_pending_since = now;
                     wmgl_pending_dc = dc;
                     if (!wmgl_front_timer_id)
                         wmgl_front_timer_id = SetTimer(NULL, 0, (UINT)wmgl_coalesce_ms, wmgl_front_flush_timer);
@@ -9817,6 +9926,10 @@ PROC WINAPI wglGetProcAddress(LPCSTR name)
         if (!r_glDrawRangeElements) r_glDrawRangeElements = (void *)p;
         return (PROC)my_DrawRangeElements;
     }
+    {
+        PROC draw = ext_draw_proc(name, p);
+        if (draw) return draw;
+    }
     return p;
 }
 
@@ -9916,6 +10029,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *maf = getenv("MEMDC_GL_MSHTML_ADJ_FIX");
         const char *mff = getenv("MEMDC_GL_MAXFRAME_FIX");
         const char *sgf = getenv("MEMDC_GL_SIZEGRIP_FIX");
+        const char *ep = getenv("MEMDC_GL_EARLY_PRESENT");
         const char *hc = getenv("MEMDC_GL_HIDE_COVERED");
         const char *ts = getenv("MEMDC_GL_TEX_SEED");
         const char *pbr = getenv("MEMDC_GL_PBO_READ");
@@ -9955,6 +10069,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         mshtml_adj_fix = !(maf && *maf == '0');
         maxframe_fix = !(mff && *mff == '0');
         sizegrip_fix = !(sgf && *sgf == '0');
+        early_present = !(ep && *ep == '0');
         hide_covered = !(hc && *hc == '0');
         tex_seed = !(ts && *ts == '0');
         pbo_read = !(pbr && *pbr == '0');
