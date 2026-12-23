@@ -114,7 +114,9 @@ python3 -I "$SE_ROOT/app/anonymize-prefix.py" "$P" "$U" user \
   || { echo "Aborted: personal data in prefix (see above) - extend app/anonymize-prefix.py." >&2; exit 1; }
 echo "user" > "$APP/Contents/Resources/prefix-user.txt"
 
-# Write build ID last so content is only considered complete once fully staged.
+# Write size sidecars (avoids full source traversal on mounted DMGs during first launch) and build ID last.
+du -sk "$CONTENT/MetalSharp-Wine-x86_64.app" | cut -f1 > "$CONTENT/MetalSharp-Wine-x86_64.app.size-kb"
+du -sk "$CONTENT/prefix" | cut -f1 > "$CONTENT/prefix.size-kb"
 echo "$BUILD_ID" > "$APP/Contents/Resources/build-id.txt"
 echo "$BUILD_ID" > "$CONTENT/build-id.txt"
 

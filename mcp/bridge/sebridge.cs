@@ -49,7 +49,8 @@ class SeBridge
                 string cmd = req.ContainsKey("cmd") ? (string)req["cmd"] : "";
                 var args = req.ContainsKey("args") && req["args"] != null ? (Dictionary<string, object>)req["args"] : new Dictionary<string, object>();
                 if (cmd == "quit") { reply["id"] = id; reply["ok"] = true; stdout.WriteLine(Ascii(json.Serialize(reply))); return 0; }
-                reply["result"] = WithRetry(() => Execute(cmd, args));
+                if (cmd == "batch") reply["result"] = Batch(args);
+                else reply["result"] = WithRetry(() => Execute(cmd, args));
                 reply["ok"] = true;
             } catch (Exception e) {
                 reply["ok"] = false;
@@ -83,18 +84,58 @@ class SeBridge
     static object WithRetry(Func<object> f)
     {
         bool reconnected = false;
-        for (int attempt = 0; ; attempt++) {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int delayMs = 15;
+        for (;;) {
             try { return f(); }
             catch (Exception e) {
                 Exception inner = e;
                 while (inner is TargetInvocationException && inner.InnerException != null) inner = inner.InnerException;
                 int hr = inner is COMException ? ((COMException)inner).ErrorCode : 0;
-                if ((hr == RPC_E_CALL_REJECTED || hr == RPC_E_SERVERCALL_RETRYLATER) && attempt < 100) { Thread.Sleep(200); continue; }
+                if ((hr == RPC_E_CALL_REJECTED || hr == RPC_E_SERVERCALL_RETRYLATER) && sw.ElapsedMilliseconds < 20000) {
+                    Thread.Sleep(delayMs);
+                    delayMs = Math.Min(250, delayMs * 2);
+                    continue;
+                }
                 bool disconnected = hr == unchecked((int)0x800706BA) || hr == unchecked((int)0x80010108) || hr == unchecked((int)0x800706BE);
                 if (disconnected && !reconnected) { app = null; reconnected = true; continue; }
                 throw;
             }
         }
+    }
+
+    static object Batch(Dictionary<string, object> a)
+    {
+        object raw;
+        if (!a.TryGetValue("calls", out raw) || raw == null) throw new BridgeException("Missing parameter: calls");
+        var calls = ToList(raw);
+        bool stopOnError = B(a, "stop_on_error", true);
+        var results = new List<object>(calls.Length);
+        foreach (object item in calls) {
+            var sub = item as Dictionary<string, object>;
+            if (sub == null) {
+                results.Add(new Dictionary<string, object> { { "ok", false }, { "error", "Call entry must be an object." } });
+                if (stopOnError) break;
+                continue;
+            }
+            string subCmd = S(sub, "cmd", "");
+            if (subCmd == "batch" || subCmd == "quit") {
+                results.Add(new Dictionary<string, object> { { "ok", false }, { "error", "Disallowed batch sub-command: " + subCmd } });
+                if (stopOnError) break;
+                continue;
+            }
+            var subArgs = sub.ContainsKey("args") && sub["args"] != null
+                ? (Dictionary<string, object>)sub["args"]
+                : new Dictionary<string, object>();
+            try {
+                object res = WithRetry(() => Execute(subCmd, subArgs));
+                results.Add(new Dictionary<string, object> { { "ok", true }, { "result", res } });
+            } catch (Exception e) {
+                results.Add(new Dictionary<string, object> { { "ok", false }, { "error", FormatError(e) } });
+                if (stopOnError) break;
+            }
+        }
+        return results;
     }
 
     static dynamic App()
@@ -190,11 +231,12 @@ class SeBridge
         try { r["environment"] = (string)a.ActiveEnvironment; } catch { }
         try { r["visible"] = (bool)a.Visible; } catch { }
         var docs = new List<object>();
-        int n = (int)a.Documents.Count;
+        dynamic docsCol = a.Documents;
+        int n = (int)docsCol.Count;
         string active = null;
         if (n > 0) { try { active = (string)a.ActiveDocument.Name; } catch { } }
         for (int i = 1; i <= n; i++) {
-            var info = DocInfo(a.Documents.Item(i));
+            var info = DocInfo(docsCol.Item(i));
             info["active"] = (string)info["name"] == active;
             docs.Add(info);
         }

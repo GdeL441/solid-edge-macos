@@ -89,7 +89,7 @@ All of the following optimizations are enabled automatically by default:
 - **Mullion (`DXMT`) + persistent shader cache:** `MULLION_SHADER_CACHE_PATH` points to `drive_c/windows/temp/metal-cache`. (Mullion does not read `MTL_SHADER_CACHE_PATH` or `DXMT_METAL_CACHE_PATH`. Its message "Failed to set Metal cache path, fallback to system default" is about a separate path that it builds itself, and is harmless.)
 - **WineMetalGL 4.9.1:** Direct OpenGL → Apple Metal rendering with `WINEMETALGL_EMULATE_MODES=0` and `WINEMETALGL_EXTENSIONS_LENGTH=0`.
 - **`opengl-wrapper` fast paths:** Window-DC `glFinish()` → `glFlush()` (`SE_FAST_FINISH=1`), `lazy_memdc`, `readpix_cache`, `fast_bgr`, `wmgl_coalesce`, `colorkey_fix`, shadow suppression, and zero-overhead active cover reconciliation.
-- **Custom `d2d1.dll` (patches 0001–0008):** nanosvg support, shared per-thread D3D10 device, 256-entry zero-copy SVG raster LRU cache, CPU WIC SVG fast-path, 128-entry WIC GPU pool, lazy staging readback, 16-entry `BindDC` pool, deferred WIC state flush, and pooled target clear.
+- **Custom `d2d1.dll` (patches 0001–0009):** nanosvg support, shared per-thread D3D10 device, 2048-entry / 128 MB hash-indexed zero-copy SVG raster LRU cache (4 MB max entry), CPU WIC SVG fast-path, 128-entry / 64 MB WIC GPU pool with idle staging reclamation, lazy staging readback, 16-entry / 64 MB `BindDC` pool, deferred WIC state flush, and pooled target clear.
 - **Crisp 2× Retina UI & fonts:** Native macOS `RetinaMode`, `UseNotchArea=y` plus maximized `EngineFrame` border alignment (`MEMDC_GL_MAXFRAME_FIX=1`, so maximized windows fill the exact macOS work area directly below the menu bar on notched MacBooks), Microsoft **Selawik** (plus DirectWrite/WebView2 `Segoe UI` and `Calibri` TTF aliases generated from Selawik), ClearType smoothing, and `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
 - **Snappy Win32 UI:** `MenuShowDelay=0`, `DragFullWindows=0`, disabled menu/combo animations, `SEFadingContextToolbar=0`, `ENABLE_QUICKBAR_TRANSLUCENCY=0`, threaded MRU thumbnails, instant radial menu flash, and `EnableLocatePerformanceFix=1`.
 - **Startup optimizations:** Scoped native Microsoft `concrt140.dll` for `Edge.exe`, serialized `ntdll!NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grown Codejock ribbon icon atlas (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, disabled Product Excellence telemetry, and persistent warm `wineserver` (`SE_WINESERVER_PERSIST=300`).
@@ -123,6 +123,16 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_TEX_SEED=0` | Upload bitmaps with `glDrawPixels` instead of a reused texture |
 | `MEMDC_GL_PBO_READ=0` | Read bitmaps back without a pixel buffer |
 | `MEMDC_GL_HANGLOG=500` | Write to `start.log` where the UI thread is (`module+offset`) whenever it is busy for more than 500 ms |
+| `D2D1_SVG_IMAGES=0` | Disable embedded base64 `<image>` / `<use>` / `<clipPath>` compositing in `d2d1.dll` |
+| `MEMDC_GL_GECKO_SHORTPATH=0` | Disable the `xul.dll` `GetShortPathNameW` 2-level LRU cache (Enhanced Tooltips freeze fix) |
+| `MEMDC_GL_FAST_APPBAR=0` | Disable fast-returning `SHAppBarMessage(ABM_GETSTATE/ABM_GETAUTOHIDEBAR)` in `ToolkitPro` |
+| `MEMDC_GL_FAST_HILITE=0` | Disable GPU stencil→`GL_TEXTURE_RECTANGLE` transfer and same-size `glCopyTexImage2D` reuse for 3D hover highlights (`2` forces it for any caller) |
+| `MEMDC_GL_FAST_BUFREGION=0` | Query GL state from the backend on every buffer-region blit instead of using tracked per-context state |
+| `MEMDC_GL_WMGL_COALESCE_MS=4` | Coalescing window (1–33 ms) for front-buffer swaps when `MEMDC_GL_WMGL_COALESCE` is enabled |
+| `MEMDC_GL_XTP_FAST_PANEL=0` | Disable ToolkitPro task-panel animation / `WM_PRINT` preview elimination (first-tool hang fix) |
+| `MEMDC_GL_FAST_RENDER_KEYS=0` | Disable 25 ms `GetAsyncKeyState` caching in `render.dll` |
+| `MEMDC_GL_FAST_DRAWPIX=0` | Disable reusable-texture fast path for `glDrawPixels` (Dimension label / overlay lag fix) |
+| `MEMDC_GL_DEPTH_CACHE=0` | Disable full-viewport depth readback caching for `glReadPixels(GL_DEPTH_COMPONENT, GL_FLOAT)` |
 
 `./opengl-wrapper/tests/run-memdc-speed.sh` compares the bitmap transfers without starting Solid Edge.
 
@@ -139,7 +149,7 @@ Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed
 | `install-fonts.sh`, `install-webview2.sh`, `install-keyshot.sh`, `set-standard.sh` | Modular installers for Selawik fonts, WebView2 Runtime, KeyShot Studio 2025.1, and default templates |
 | `build-dmg.sh`, `app/` | App bundle builder, native Cocoa open-document delegate (`SolidEdge2026.m`), `launcher.sh`, `wait-window.js`, `uninstall.sh`, `create-icon.sh`, `anonymize-prefix.py` |
 | `opengl-wrapper/` | `opengl32.dll` wrapper in front of `wmgl_opengl32.dll` (WineMetalGL 4.9.1) + `bufregion.c`, `font_outlines.c`, tests |
-| `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0008 |
+| `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0009 |
 | `bench/run.sh` | Automated 3D orbit & command responsiveness benchmark (logs to `docs/performance-log.md`) |
 | `mcp/` | MCP server (`solidedge_mcp.py`), persistent C# COM bridge (`bridge/sebridge.cs`), and capture/input helper (`capture/`) |
 | `tools/` | `init-se-printer.c` (1200 DPI PDF printer setup), `setrace.c`, `stackscan.c`, `seauto.cs`, `tlbdump.cs` |

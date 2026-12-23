@@ -223,18 +223,38 @@ fi
 ok "Installer ready"
 
 # ---------------------------------------------------------------- 4. MetalSharp Wine 17.0 & Wine Gecko 2.47.4
-step "MetalSharp Wine ${METALSHARP_VER} (x86_64, MSync + Mullion + WineMetalGL 4.9.1)"
+step "MetalSharp Wine ${METALSHARP_VER} & Wine Gecko 2.47.4"
+NEED_MS_DL=0
+[ ! -x "runtime/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ] && [ ! -s "downloads/$METALSHARP_ZIP" ] && NEED_MS_DL=1
+NEED_GECKO_DL=0
+[ ! -s "runtime/gecko/$GECKO_MSI" ] && NEED_GECKO_DL=1
+
+GECKO_DL_PID=""
+if [ "$NEED_GECKO_DL" = 1 ]; then
+  if [ "$NEED_MS_DL" = 1 ]; then
+    echo "    Downloading Wine Gecko 2.47.4 in parallel with MetalSharp Wine ${METALSHARP_VER} ..."
+    ( curl -fsSL --retry 3 -o "runtime/gecko/$GECKO_MSI.part" "$GECKO_URL" && mv "runtime/gecko/$GECKO_MSI.part" "runtime/gecko/$GECKO_MSI" ) &
+    GECKO_DL_PID=$!
+  else
+    download "$GECKO_URL" "runtime/gecko/$GECKO_MSI"
+  fi
+fi
+
 if [ ! -x "runtime/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ]; then
   download "$METALSHARP_URL" "downloads/$METALSHARP_ZIP"
   ACTUAL_SHA="$(shasum -a 256 "downloads/$METALSHARP_ZIP" | awk '{print $1}')"
   if [ "$ACTUAL_SHA" != "$METALSHARP_SHA256" ]; then
+    [ -n "$GECKO_DL_PID" ] && { kill "$GECKO_DL_PID" 2>/dev/null || true; wait "$GECKO_DL_PID" 2>/dev/null || true; }
     mv -f "downloads/$METALSHARP_ZIP" "downloads/$METALSHARP_ZIP.bad"
     fail "Checksum mismatch for $METALSHARP_ZIP (got $ACTUAL_SHA, expected $METALSHARP_SHA256; moved to downloads/$METALSHARP_ZIP.bad - re-run ./setup.sh)"
   fi
   TMP_DIR="$(mktemp -d "$ROOT/runtime/.ms.XXXX")"
   ditto -x -k "downloads/$METALSHARP_ZIP" "$TMP_DIR"
   MS_SRC="$(find "$TMP_DIR" -maxdepth 2 -name 'MetalSharp-Wine-x86_64.app' -type d | head -1)"
-  [ -n "$MS_SRC" ] || fail "Archive $METALSHARP_ZIP does not contain MetalSharp-Wine-x86_64.app"
+  if [ -z "$MS_SRC" ]; then
+    [ -n "$GECKO_DL_PID" ] && { kill "$GECKO_DL_PID" 2>/dev/null || true; wait "$GECKO_DL_PID" 2>/dev/null || true; }
+    fail "Archive $METALSHARP_ZIP does not contain MetalSharp-Wine-x86_64.app"
+  fi
   rm -rf "runtime/MetalSharp-Wine-x86_64.app"
   mv "$MS_SRC" "runtime/MetalSharp-Wine-x86_64.app"
   rm -rf "$TMP_DIR"
@@ -242,9 +262,8 @@ if [ ! -x "runtime/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine" ]; then
 fi
 ok "MetalSharp Wine ${METALSHARP_VER} ready"
 
-step "Wine Gecko 2.47.4 (for Enhanced Tooltips)"
-if [ ! -s "runtime/gecko/$GECKO_MSI" ]; then
-  download "$GECKO_URL" "runtime/gecko/$GECKO_MSI"
+if [ -n "$GECKO_DL_PID" ]; then
+  wait "$GECKO_DL_PID" || fail "Failed to download Wine Gecko 2.47.4 ($GECKO_URL)"
 fi
 GECKO_ACTUAL_SHA="$(shasum -a 256 "runtime/gecko/$GECKO_MSI" | awk '{print $1}')"
 if [ "$GECKO_ACTUAL_SHA" != "$GECKO_SHA256" ]; then
@@ -264,16 +283,46 @@ needs_build() { # needs_build <target> <source...>
   done
   return 1
 }
+BUILD_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/se-build.XXXXXX")"
+PID_D2D1=""; PID_GL=""; PID_PRN=""
 if needs_build d2d1-build/out/d2d1.dll d2d1-build/build.sh d2d1-build/patches/*.patch; then
-  ./d2d1-build/build.sh
+  D2D1_ARGS=()
+  [ "$REBUILD" = 1 ] && D2D1_ARGS+=(--clean)
+  ./d2d1-build/build.sh ${D2D1_ARGS[@]+"${D2D1_ARGS[@]}"} >"$BUILD_LOG_DIR/d2d1.log" 2>&1 &
+  PID_D2D1=$!
 fi
 if [ ! -f opengl-wrapper/out/wmgl_opengl32.dll ] || \
    needs_build opengl-wrapper/out/opengl32.dll opengl-wrapper/build.sh opengl-wrapper/gen-def.py opengl-wrapper/*.c; then
-  ./opengl-wrapper/build.sh
+  ./opengl-wrapper/build.sh >"$BUILD_LOG_DIR/opengl.log" 2>&1 &
+  PID_GL=$!
 fi
 if needs_build tools/init-se-printer.exe tools/init-se-printer.c; then
-  x86_64-w64-mingw32-gcc -O2 -s -Wall -municode -o tools/init-se-printer.exe tools/init-se-printer.c -lwinspool -lgdi32
+  PRN_CC=(x86_64-w64-mingw32-gcc)
+  if [ "${SE_NO_CCACHE:-0}" != "1" ] && command -v ccache >/dev/null 2>&1; then
+    PRN_CC=(ccache x86_64-w64-mingw32-gcc)
+  fi
+  "${PRN_CC[@]}" -O2 -s -Wall -municode -o tools/init-se-printer.exe tools/init-se-printer.c -lwinspool -lgdi32 \
+    >"$BUILD_LOG_DIR/printer.log" 2>&1 &
+  PID_PRN=$!
 fi
+BUILD_RC=0
+if [ -n "$PID_D2D1" ]; then
+  wait "$PID_D2D1" || BUILD_RC=1
+  echo "    --- d2d1.dll build ---"
+  cat "$BUILD_LOG_DIR/d2d1.log"
+fi
+if [ -n "$PID_GL" ]; then
+  wait "$PID_GL" || BUILD_RC=1
+  echo "    --- opengl32.dll build ---"
+  cat "$BUILD_LOG_DIR/opengl.log"
+fi
+if [ -n "$PID_PRN" ]; then
+  wait "$PID_PRN" || BUILD_RC=1
+  echo "    --- init-se-printer.exe build ---"
+  cat "$BUILD_LOG_DIR/printer.log"
+fi
+rm -rf "$BUILD_LOG_DIR"
+[ "$BUILD_RC" = 0 ] || fail "One or more custom binary builds failed (see output above)."
 ok "Custom binaries ready"
 
 # ---------------------------------------------------------------- 6. Install Solid Edge
@@ -346,7 +395,7 @@ fi
 
 if [ "$CLEAN" = 1 ] && [ -n "$APP_PATH" ]; then
   step "Clean up (the app contains everything it needs)"
-  rm -rf installer runtime prefix build downloads/*.zip downloads/*.tar.* logs/*.log
+  rm -rf installer runtime prefix build d2d1-build/work downloads/*.zip downloads/*.tar.* logs/*.log
   ok "Build files deleted; you can also delete the Siemens download in \"Downloads\""
 fi
 

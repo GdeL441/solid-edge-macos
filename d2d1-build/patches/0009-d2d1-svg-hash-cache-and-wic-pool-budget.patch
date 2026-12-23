@@ -1,0 +1,639 @@
+diff -ruN a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+--- a/dlls/d2d1/d2d1_private.h	2026-12-23 10:40:12
++++ b/dlls/d2d1/d2d1_private.h	2026-12-23 10:40:12
+@@ -298,11 +298,13 @@
+         ID3D10Device1 *d3d_device, IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc);
+ 
+ #define D2D_DC_SURF_POOL_CAP 16
++#define D2D_DC_SURF_POOL_MAX_BYTES (64u * 1024u * 1024u)
+ 
+ struct d2d_dc_surf_slot
+ {
+     unsigned int width;
+     unsigned int height;
++    size_t bytes;
+     IDXGISurface1 *surface;
+     ID2D1Bitmap1 *bitmap;
+     ULONGLONG last_used;
+@@ -321,6 +323,7 @@
+     RECT dst_rect;
+     HDC hdc;
+     struct d2d_dc_surf_slot surf_pool[D2D_DC_SURF_POOL_CAP];
++    size_t surf_pool_bytes;
+     ULONGLONG surf_pool_clock;
+ 
+     D2D1_RENDER_TARGET_PROPERTIES desc;
+diff -ruN a/dlls/d2d1/dc_render_target.c b/dlls/d2d1/dc_render_target.c
+--- a/dlls/d2d1/dc_render_target.c	2026-12-23 10:40:12
++++ b/dlls/d2d1/dc_render_target.c	2026-12-23 10:40:12
+@@ -811,28 +811,66 @@
+     if (bitmap_size.width > 0 && bitmap_size.height > 0 &&
+         bitmap_size.width <= 2048 && bitmap_size.height <= 2048 && dxgi_surface)
+     {
+-        int i, victim = 0;
+-        ULONGLONG oldest = (ULONGLONG)-1;
+-        struct d2d_dc_surf_slot *sl;
+-        for (i = 0; i < D2D_DC_SURF_POOL_CAP; ++i)
++        size_t entry_bytes = (size_t)bitmap_size.width * (size_t)bitmap_size.height * 4u;
++        if (entry_bytes <= D2D_DC_SURF_POOL_MAX_BYTES)
+         {
+-            if (!render_target->surf_pool[i].bitmap) { victim = i; break; }
+-            if (render_target->surf_pool[i].last_used < oldest)
++            int i, victim = -1;
++            struct d2d_dc_surf_slot *sl;
++            while (render_target->surf_pool_bytes + entry_bytes > D2D_DC_SURF_POOL_MAX_BYTES)
+             {
+-                oldest = render_target->surf_pool[i].last_used;
+-                victim = i;
++                int ev = -1;
++                ULONGLONG ev_oldest = (ULONGLONG)-1;
++                for (i = 0; i < D2D_DC_SURF_POOL_CAP; ++i)
++                {
++                    if (!render_target->surf_pool[i].bitmap) continue;
++                    if (render_target->surf_pool[i].last_used < ev_oldest)
++                    {
++                        ev_oldest = render_target->surf_pool[i].last_used;
++                        ev = i;
++                    }
++                }
++                if (ev < 0) break;
++                sl = &render_target->surf_pool[ev];
++                if (sl->bitmap) { ID2D1Bitmap1_Release(sl->bitmap); sl->bitmap = NULL; }
++                if (sl->surface) { IDXGISurface1_Release(sl->surface); sl->surface = NULL; }
++                if (render_target->surf_pool_bytes >= sl->bytes) render_target->surf_pool_bytes -= sl->bytes;
++                else render_target->surf_pool_bytes = 0;
++                sl->width = sl->height = 0;
++                sl->bytes = 0;
++                sl->last_used = 0;
+             }
++            for (i = 0; i < D2D_DC_SURF_POOL_CAP; ++i)
++            {
++                if (!render_target->surf_pool[i].bitmap) { victim = i; break; }
++            }
++            if (victim < 0)
++            {
++                ULONGLONG oldest = (ULONGLONG)-1;
++                victim = 0;
++                for (i = 0; i < D2D_DC_SURF_POOL_CAP; ++i)
++                {
++                    if (render_target->surf_pool[i].last_used < oldest)
++                    {
++                        oldest = render_target->surf_pool[i].last_used;
++                        victim = i;
++                    }
++                }
++            }
++            sl = &render_target->surf_pool[victim];
++            if (sl->bitmap) ID2D1Bitmap1_Release(sl->bitmap);
++            if (sl->surface) IDXGISurface1_Release(sl->surface);
++            if (render_target->surf_pool_bytes >= sl->bytes) render_target->surf_pool_bytes -= sl->bytes;
++            else render_target->surf_pool_bytes = 0;
++            sl->width = bitmap_size.width;
++            sl->height = bitmap_size.height;
++            sl->bytes = entry_bytes;
++            sl->bitmap = (ID2D1Bitmap1 *)bitmap;
++            ID2D1Bitmap1_AddRef(sl->bitmap);
++            sl->surface = dxgi_surface;
++            IDXGISurface1_AddRef(sl->surface);
++            sl->last_used = ++render_target->surf_pool_clock;
++            render_target->surf_pool_bytes += entry_bytes;
+         }
+-        sl = &render_target->surf_pool[victim];
+-        if (sl->bitmap) ID2D1Bitmap1_Release(sl->bitmap);
+-        if (sl->surface) IDXGISurface1_Release(sl->surface);
+-        sl->width = bitmap_size.width;
+-        sl->height = bitmap_size.height;
+-        sl->bitmap = (ID2D1Bitmap1 *)bitmap;
+-        ID2D1Bitmap1_AddRef(sl->bitmap);
+-        sl->surface = dxgi_surface;
+-        IDXGISurface1_AddRef(sl->surface);
+-        sl->last_used = ++render_target->surf_pool_clock;
+     }
+ 
+     ID2D1Bitmap_Release(bitmap);
+diff -ruN a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+--- a/dlls/d2d1/device.c	2026-12-23 10:40:12
++++ b/dlls/d2d1/device.c	2026-12-23 10:40:12
+@@ -2253,6 +2253,7 @@
+ 
+     if (context->wic_rt && !context->wic_gpu_touched && context->wic_cpu_svg_pix)
+     {
++        d2d_svg_pixels_release(context->wic_rt->cpu_svg_pix);
+         context->wic_rt->cpu_svg_pix = context->wic_cpu_svg_pix;
+         context->wic_cpu_svg_pix = NULL;
+         context->wic_cpu_cleared = FALSE;
+diff -ruN a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
+--- a/dlls/d2d1/svg.c	2026-12-23 10:40:12
++++ b/dlls/d2d1/svg.c	2026-12-23 10:40:12
+@@ -24,8 +24,12 @@
+ WINE_DECLARE_DEBUG_CHANNEL(d2dstat);
+ 
+ 
+-/* ---- SVG rasterization cache (2048-entry LRU, disable with D2D1_SVG_CACHE=0) ---- */
++/* ---- SVG rasterization cache (2048-entry / 128 MB hash-indexed LRU, disable with D2D1_SVG_CACHE=0) ---- */
+ #define SVG_CACHE_CAP 2048
++#define SVG_CACHE_BUCKETS 4096
++#define SVG_CACHE_BUCKET_MASK (SVG_CACHE_BUCKETS - 1)
++#define SVG_CACHE_DEFAULT_MAX_BYTES (128u * 1024u * 1024u)
++#define SVG_CACHE_MAX_ENTRY_BYTES (4u * 1024u * 1024u)
+ 
+ struct svg_cache_entry
+ {
+@@ -34,7 +38,11 @@
+     unsigned int w, h;
+     UINT32 img_w_bits, img_h_bits, vp_w_bits, vp_h_bits;
+     struct d2d_svg_pixels *pix;
+-    ULONGLONG last_used;
++    size_t bytes;
++    int hash_next;
++    int lru_prev;
++    int lru_next;
++    BOOL used;
+ };
+ 
+ static CRITICAL_SECTION svg_cache_cs;
+@@ -43,18 +51,107 @@
+ static BOOL svg_cache_enabled = TRUE;
+ static NSVGrasterizer *svg_shared_rast;
+ static struct svg_cache_entry svg_cache[SVG_CACHE_CAP];
+-static ULONGLONG svg_cache_clock;
+-static ULONG svg_cache_hits, svg_cache_misses;
++static int svg_buckets[SVG_CACHE_BUCKETS];
++static int svg_lru_head = -1, svg_lru_tail = -1;
++static int svg_free_head = -1;
++static size_t svg_cache_bytes;
++static size_t svg_cache_max_bytes = SVG_CACHE_DEFAULT_MAX_BYTES;
++static unsigned int svg_cache_count;
++static ULONG svg_cache_hits, svg_cache_misses, svg_cache_evictions;
+ 
+ static BOOL WINAPI svg_cache_init(INIT_ONCE *once, void *param, void **context)
+ {
+     const char *e = getenv("D2D1_SVG_CACHE");
++    const char *mb_env = getenv("D2D1_SVG_CACHE_MAX_MB");
++    int i;
+     InitializeCriticalSection(&svg_cache_cs);
+     InitializeCriticalSection(&svg_rast_cs);
+     svg_cache_enabled = !(e && *e == '0');
++    if (mb_env && *mb_env)
++    {
++        int mb = atoi(mb_env);
++        if (mb > 0)
++        {
++            if (mb < 4) mb = 4;
++            if (mb > 1024) mb = 1024;
++            svg_cache_max_bytes = (size_t)mb * 1024u * 1024u;
++        }
++    }
++    for (i = 0; i < SVG_CACHE_BUCKETS; ++i)
++        svg_buckets[i] = -1;
++    for (i = 0; i < SVG_CACHE_CAP; ++i)
++    {
++        svg_cache[i].hash_next = -1;
++        svg_cache[i].lru_prev = -1;
++        svg_cache[i].lru_next = (i + 1 < SVG_CACHE_CAP) ? (i + 1) : -1;
++        svg_cache[i].used = FALSE;
++    }
++    svg_free_head = 0;
++    svg_lru_head = -1;
++    svg_lru_tail = -1;
+     return TRUE;
+ }
+ 
++static unsigned int svg_cache_bucket(ULONGLONG h1, ULONGLONG h2, size_t xml_len,
++        unsigned int w, unsigned int h, UINT32 iwb, UINT32 ihb, UINT32 vwb, UINT32 vhb)
++{
++    ULONGLONG k = h1 ^ (h2 * 0x9e3779b97f4a7c15ULL);
++    k ^= ((ULONGLONG)xml_len << 17) ^ ((ULONGLONG)w << 32) ^ (ULONGLONG)h;
++    k ^= ((ULONGLONG)iwb << 11) ^ ((ULONGLONG)ihb << 23) ^ ((ULONGLONG)vwb << 7) ^ vhb;
++    k ^= k >> 33;
++    return (unsigned int)k & SVG_CACHE_BUCKET_MASK;
++}
++
++static void svg_lru_unlink(int idx)
++{
++    struct svg_cache_entry *e = &svg_cache[idx];
++    if (e->lru_prev >= 0) svg_cache[e->lru_prev].lru_next = e->lru_next;
++    else svg_lru_head = e->lru_next;
++    if (e->lru_next >= 0) svg_cache[e->lru_next].lru_prev = e->lru_prev;
++    else svg_lru_tail = e->lru_prev;
++    e->lru_prev = -1;
++    e->lru_next = -1;
++}
++
++static void svg_lru_push_head(int idx)
++{
++    struct svg_cache_entry *e = &svg_cache[idx];
++    e->lru_prev = -1;
++    e->lru_next = svg_lru_head;
++    if (svg_lru_head >= 0) svg_cache[svg_lru_head].lru_prev = idx;
++    else svg_lru_tail = idx;
++    svg_lru_head = idx;
++}
++
++static void svg_cache_evict_idx(int idx)
++{
++    struct svg_cache_entry *e = &svg_cache[idx];
++    unsigned int b = svg_cache_bucket(e->hash1, e->hash2, e->xml_len, e->w, e->h,
++            e->img_w_bits, e->img_h_bits, e->vp_w_bits, e->vp_h_bits);
++    int *link = &svg_buckets[b];
++    while (*link >= 0)
++    {
++        if (*link == idx)
++        {
++            *link = e->hash_next;
++            break;
++        }
++        link = &svg_cache[*link].hash_next;
++    }
++    e->hash_next = -1;
++    svg_lru_unlink(idx);
++    d2d_svg_pixels_release(e->pix);
++    e->pix = NULL;
++    if (svg_cache_bytes >= e->bytes) svg_cache_bytes -= e->bytes;
++    else svg_cache_bytes = 0;
++    e->bytes = 0;
++    e->used = FALSE;
++    if (svg_cache_count > 0) --svg_cache_count;
++    ++svg_cache_evictions;
++    e->lru_next = svg_free_head;
++    svg_free_head = idx;
++}
++
+ static void svg_hash_xml(const char *s, size_t len, ULONGLONG *h1_out, ULONGLONG *h2_out)
+ {
+     ULONGLONG h1 = 14695981039346656037ULL;
+@@ -82,18 +179,23 @@
+ {
+     UINT32 iwb = float_bits(img_w), ihb = float_bits(img_h);
+     UINT32 vwb = float_bits(vp.width), vhb = float_bits(vp.height);
++    unsigned int b = svg_cache_bucket(h1, h2, xml_len, w, h, iwb, ihb, vwb, vhb);
+     struct d2d_svg_pixels *found = NULL;
++    int idx;
+ 
+     EnterCriticalSection(&svg_cache_cs);
+-    for (int i = 0; i < SVG_CACHE_CAP; ++i)
++    for (idx = svg_buckets[b]; idx >= 0; idx = svg_cache[idx].hash_next)
+     {
+-        struct svg_cache_entry *e = &svg_cache[i];
+-        if (!e->pix) continue;
+-        if (e->hash1 == h1 && e->hash2 == h2 && e->xml_len == xml_len &&
++        struct svg_cache_entry *e = &svg_cache[idx];
++        if (e->used && e->hash1 == h1 && e->hash2 == h2 && e->xml_len == xml_len &&
+                 e->w == w && e->h == h && e->img_w_bits == iwb && e->img_h_bits == ihb &&
+                 e->vp_w_bits == vwb && e->vp_h_bits == vhb)
+         {
+-            e->last_used = ++svg_cache_clock;
++            if (idx != svg_lru_head)
++            {
++                svg_lru_unlink(idx);
++                svg_lru_push_head(idx);
++            }
+             found = d2d_svg_pixels_addref(e->pix);
+             break;
+         }
+@@ -108,46 +210,61 @@
+ {
+     UINT32 iwb = float_bits(img_w), ihb = float_bits(img_h);
+     UINT32 vwb = float_bits(vp.width), vhb = float_bits(vp.height);
+-    int victim = 0;
+-    ULONGLONG oldest = (ULONGLONG)-1;
++    size_t entry_bytes;
++    unsigned int b;
++    int idx;
++    struct svg_cache_entry *e;
+ 
+-    if (!pix) return;
++    if (!pix || !w || !h) return;
++    if ((size_t)w > SVG_CACHE_MAX_ENTRY_BYTES / 4u / (size_t)h) return;
++    entry_bytes = (size_t)w * (size_t)h * 4u;
++    if (entry_bytes > SVG_CACHE_MAX_ENTRY_BYTES || entry_bytes > svg_cache_max_bytes) return;
+ 
++    b = svg_cache_bucket(h1, h2, xml_len, w, h, iwb, ihb, vwb, vhb);
+     EnterCriticalSection(&svg_cache_cs);
+-    for (int i = 0; i < SVG_CACHE_CAP; ++i)
++    for (idx = svg_buckets[b]; idx >= 0; idx = svg_cache[idx].hash_next)
+     {
+-        struct svg_cache_entry *e = &svg_cache[i];
+-        if (!e->pix)
+-        {
+-            victim = i;
+-            break;
+-        }
+-        if (e->hash1 == h1 && e->hash2 == h2 && e->xml_len == xml_len &&
++        e = &svg_cache[idx];
++        if (e->used && e->hash1 == h1 && e->hash2 == h2 && e->xml_len == xml_len &&
+                 e->w == w && e->h == h && e->img_w_bits == iwb && e->img_h_bits == ihb &&
+                 e->vp_w_bits == vwb && e->vp_h_bits == vhb)
+         {
+-            e->last_used = ++svg_cache_clock;
++            if (idx != svg_lru_head)
++            {
++                svg_lru_unlink(idx);
++                svg_lru_push_head(idx);
++            }
+             LeaveCriticalSection(&svg_cache_cs);
+             return;
+         }
+-        if (e->last_used < oldest)
+-        {
+-            oldest = e->last_used;
+-            victim = i;
+-        }
+     }
+-    d2d_svg_pixels_release(svg_cache[victim].pix);
+-    svg_cache[victim].hash1 = h1;
+-    svg_cache[victim].hash2 = h2;
+-    svg_cache[victim].xml_len = xml_len;
+-    svg_cache[victim].w = w;
+-    svg_cache[victim].h = h;
+-    svg_cache[victim].img_w_bits = iwb;
+-    svg_cache[victim].img_h_bits = ihb;
+-    svg_cache[victim].vp_w_bits = vwb;
+-    svg_cache[victim].vp_h_bits = vhb;
+-    svg_cache[victim].pix = d2d_svg_pixels_addref(pix);
+-    svg_cache[victim].last_used = ++svg_cache_clock;
++    while ((svg_free_head < 0 || svg_cache_bytes + entry_bytes > svg_cache_max_bytes) && svg_lru_tail >= 0)
++        svg_cache_evict_idx(svg_lru_tail);
++    if (svg_free_head < 0 || svg_cache_bytes + entry_bytes > svg_cache_max_bytes)
++    {
++        LeaveCriticalSection(&svg_cache_cs);
++        return;
++    }
++    idx = svg_free_head;
++    e = &svg_cache[idx];
++    svg_free_head = e->lru_next;
++    e->hash1 = h1;
++    e->hash2 = h2;
++    e->xml_len = xml_len;
++    e->w = w;
++    e->h = h;
++    e->img_w_bits = iwb;
++    e->img_h_bits = ihb;
++    e->vp_w_bits = vwb;
++    e->vp_h_bits = vhb;
++    e->pix = d2d_svg_pixels_addref(pix);
++    e->bytes = entry_bytes;
++    e->used = TRUE;
++    e->hash_next = svg_buckets[b];
++    svg_buckets[b] = idx;
++    svg_lru_push_head(idx);
++    svg_cache_bytes += entry_bytes;
++    ++svg_cache_count;
+     LeaveCriticalSection(&svg_cache_cs);
+ }
+ 
+@@ -433,7 +550,8 @@
+     {
+         LONG hits = InterlockedIncrement((LONG *)&svg_cache_hits);
+         if (hits == 1 || hits % 50 == 0)
+-            TRACE_(d2dstat)("svg_cache hit=%ld miss=%lu.\n", hits, svg_cache_misses);
++            TRACE_(d2dstat)("svg_cache hit=%ld miss=%lu count=%u bytes=%zu evict=%lu.\n",
++                    hits, svg_cache_misses, svg_cache_count, svg_cache_bytes, svg_cache_evictions);
+     }
+     else
+     {
+@@ -468,7 +586,8 @@
+ 
+         misses = InterlockedIncrement((LONG *)&svg_cache_misses);
+         if (misses == 1 || misses % 50 == 0)
+-            TRACE_(d2dstat)("svg_cache hit=%lu miss=%ld.\n", svg_cache_hits, misses);
++            TRACE_(d2dstat)("svg_cache hit=%lu miss=%ld count=%u bytes=%zu evict=%lu.\n",
++                    svg_cache_hits, misses, svg_cache_count, svg_cache_bytes, svg_cache_evictions);
+         if (!(pix = calloc(1, sizeof(*pix) + (size_t)w * h * 4)))
+             return;
+         pix->refcount = 1;
+diff -ruN a/dlls/d2d1/wic_render_target.c b/dlls/d2d1/wic_render_target.c
+--- a/dlls/d2d1/wic_render_target.c	2026-12-23 10:40:12
++++ b/dlls/d2d1/wic_render_target.c	2026-12-23 10:40:12
+@@ -178,11 +178,16 @@
+ }
+ 
+ #define WIC_RT_POOL_CAP 128
++#define WIC_RT_POOL_DEFAULT_MAX_BYTES (64u * 1024u * 1024u)
++#define WIC_RT_STAGING_DEFAULT_IDLE_MS 30000u
++#define WIC_RT_SWEEP_INTERVAL_MS 5000u
+ 
+ struct wic_pool_slot
+ {
+     struct d2d_wic_render_target *rt;
+     ULONGLONG last_used;
++    ULONGLONG pooled_tick;
++    size_t bytes;
+ };
+ 
+ static CRITICAL_SECTION wic_pool_cs;
+@@ -195,8 +200,79 @@
+ static CRITICAL_SECTION wic_pool_cs = {&wic_pool_cs_debug, -1, 0, 0, 0, 0};
+ static struct wic_pool_slot wic_rt_pool[WIC_RT_POOL_CAP];
+ static ULONGLONG wic_pool_clock;
++static ULONGLONG wic_last_sweep_tick;
++static ULONGLONG wic_staging_idle_ms = WIC_RT_STAGING_DEFAULT_IDLE_MS;
++static size_t wic_pool_bytes;
++static size_t wic_pool_max_bytes = WIC_RT_POOL_DEFAULT_MAX_BYTES;
++static unsigned int wic_pool_count;
++static INIT_ONCE wic_pool_cfg_once = INIT_ONCE_STATIC_INIT;
+ static LONG wic_pool_hits;
+ 
++static BOOL WINAPI wic_pool_cfg_init(INIT_ONCE *once, void *param, void **context)
++{
++    char buf[32];
++    if (GetEnvironmentVariableA("D2D1_WIC_POOL_MAX_MB", buf, sizeof(buf)) && buf[0])
++    {
++        int mb = atoi(buf);
++        if (mb > 0)
++        {
++            if (mb < 4) mb = 4;
++            if (mb > 512) mb = 512;
++            wic_pool_max_bytes = (size_t)mb * 1024u * 1024u;
++        }
++    }
++    if (GetEnvironmentVariableA("D2D1_WIC_STAGING_IDLE_MS", buf, sizeof(buf)) && buf[0])
++    {
++        int ms = atoi(buf);
++        if (ms >= 0)
++            wic_staging_idle_ms = (ULONGLONG)ms;
++    }
++    return TRUE;
++}
++
++static size_t d2d_wic_rt_bytes(const struct d2d_wic_render_target *rt)
++{
++    size_t base = (size_t)rt->width * (size_t)rt->height * (size_t)(rt->bpp ? rt->bpp : 4u);
++    return rt->readback_texture ? base * 2u : base;
++}
++
++static void d2d_wic_pool_sweep_idle(ULONGLONG now)
++{
++    ID3D10Texture2D *stale[WIC_RT_POOL_CAP];
++    int n_stale = 0, i;
++
++    if (!wic_staging_idle_ms)
++        return;
++    EnterCriticalSection(&wic_pool_cs);
++    if (now - wic_last_sweep_tick < WIC_RT_SWEEP_INTERVAL_MS)
++    {
++        LeaveCriticalSection(&wic_pool_cs);
++        return;
++    }
++    wic_last_sweep_tick = now;
++    for (i = 0; i < WIC_RT_POOL_CAP; ++i)
++    {
++        struct d2d_wic_render_target *rt = wic_rt_pool[i].rt;
++        if (!rt || !rt->readback_texture) continue;
++        if (now - wic_rt_pool[i].pooled_tick >= wic_staging_idle_ms)
++        {
++            size_t new_bytes;
++            stale[n_stale++] = rt->readback_texture;
++            rt->readback_texture = NULL;
++            new_bytes = d2d_wic_rt_bytes(rt);
++            if (wic_pool_bytes >= wic_rt_pool[i].bytes - new_bytes)
++                wic_pool_bytes -= (wic_rt_pool[i].bytes - new_bytes);
++            else
++                wic_pool_bytes = 0;
++            wic_rt_pool[i].bytes = new_bytes;
++        }
++    }
++    LeaveCriticalSection(&wic_pool_cs);
++
++    for (i = 0; i < n_stale; ++i)
++        ID3D10Texture2D_Release(stale[i]);
++}
++
+ static BOOL d2d_wic_pool_enabled(void)
+ {
+     static LONG state = -1;
+@@ -256,6 +332,8 @@
+ 
+     if (!d2d_wic_pool_enabled() || !d3d_device || !bitmap || !desc)
+         return NULL;
++    InitOnceExecuteOnce(&wic_pool_cfg_once, wic_pool_cfg_init, NULL, NULL);
++    d2d_wic_pool_sweep_idle(GetTickCount64());
+     if (FAILED(IWICBitmap_GetSize(bitmap, &w, &h)) || !w || !h || w > 1024 || h > 1024)
+         return NULL;
+     if (FAILED(IWICBitmap_GetPixelFormat(bitmap, &bitmap_format)))
+@@ -281,8 +359,13 @@
+                 rt->pool_dpi_x == dpi_x && rt->pool_dpi_y == dpi_y)
+         {
+             found = rt;
++            if (wic_pool_bytes >= wic_rt_pool[i].bytes) wic_pool_bytes -= wic_rt_pool[i].bytes;
++            else wic_pool_bytes = 0;
++            if (wic_pool_count > 0) --wic_pool_count;
+             wic_rt_pool[i].rt = NULL;
+             wic_rt_pool[i].last_used = 0;
++            wic_rt_pool[i].pooled_tick = 0;
++            wic_rt_pool[i].bytes = 0;
+             break;
+         }
+     }
+@@ -297,7 +380,7 @@
+         found->cpu_svg_pix = NULL;
+         d2d_device_context_reset_wic(found->dxgi_target);
+         if (hits == 1 || hits % 50 == 0)
+-            TRACE_(d2dstat)("wic_rt_pool hits=%ld.\n", hits);
++            TRACE_(d2dstat)("wic_rt_pool hits=%ld count=%u bytes=%zu.\n", hits, wic_pool_count, wic_pool_bytes);
+     }
+     return found;
+ }
+@@ -311,7 +394,9 @@
+ 
+     if (!refcount)
+     {
+-        struct d2d_wic_render_target *evicted = NULL;
++        struct d2d_wic_render_target *evicted[WIC_RT_POOL_CAP];
++        int n_evicted = 0, i;
++        size_t entry_bytes;
+ 
+         d2d_svg_pixels_release(render_target->cpu_svg_pix);
+         render_target->cpu_svg_pix = NULL;
+@@ -321,38 +406,78 @@
+             render_target->bitmap = NULL;
+         }
+ 
++        InitOnceExecuteOnce(&wic_pool_cfg_once, wic_pool_cfg_init, NULL, NULL);
++        entry_bytes = d2d_wic_rt_bytes(render_target);
+         if (d2d_wic_pool_enabled() && render_target->pool_d3d_device &&
+                 render_target->pool_tid == GetCurrentThreadId() &&
+-                render_target->width <= 1024 && render_target->height <= 1024)
++                render_target->width <= 1024 && render_target->height <= 1024 &&
++                entry_bytes <= wic_pool_max_bytes)
+         {
+-            int slot = -1, oldest_slot = 0;
+-            ULONGLONG oldest = (ULONGLONG)-1;
++            ULONGLONG now = GetTickCount64();
++            int slot = -1;
+ 
+             EnterCriticalSection(&wic_pool_cs);
+-            for (int i = 0; i < WIC_RT_POOL_CAP; ++i)
++            while (wic_pool_bytes + entry_bytes > wic_pool_max_bytes && wic_pool_count > 0)
+             {
++                int victim = -1;
++                double best_score = -1.0;
++                for (i = 0; i < WIC_RT_POOL_CAP; ++i)
++                {
++                    double age, score;
++                    if (!wic_rt_pool[i].rt) continue;
++                    age = (double)(wic_pool_clock - wic_rt_pool[i].last_used + 1u);
++                    score = age * (double)(wic_rt_pool[i].bytes ? wic_rt_pool[i].bytes : 1u);
++                    if (score > best_score)
++                    {
++                        best_score = score;
++                        victim = i;
++                    }
++                }
++                if (victim < 0) break;
++                evicted[n_evicted++] = wic_rt_pool[victim].rt;
++                if (wic_pool_bytes >= wic_rt_pool[victim].bytes) wic_pool_bytes -= wic_rt_pool[victim].bytes;
++                else wic_pool_bytes = 0;
++                if (wic_pool_count > 0) --wic_pool_count;
++                wic_rt_pool[victim].rt = NULL;
++                wic_rt_pool[victim].last_used = 0;
++                wic_rt_pool[victim].pooled_tick = 0;
++                wic_rt_pool[victim].bytes = 0;
++            }
++            for (i = 0; i < WIC_RT_POOL_CAP; ++i)
++            {
+                 if (!wic_rt_pool[i].rt)
+                 {
+                     slot = i;
+                     break;
+                 }
+-                if (wic_rt_pool[i].last_used < oldest)
+-                {
+-                    oldest = wic_rt_pool[i].last_used;
+-                    oldest_slot = i;
+-                }
+             }
+             if (slot < 0)
+             {
+-                evicted = wic_rt_pool[oldest_slot].rt;
+-                slot = oldest_slot;
++                ULONGLONG oldest = (ULONGLONG)-1;
++                slot = 0;
++                for (i = 0; i < WIC_RT_POOL_CAP; ++i)
++                {
++                    if (wic_rt_pool[i].last_used < oldest)
++                    {
++                        oldest = wic_rt_pool[i].last_used;
++                        slot = i;
++                    }
++                }
++                evicted[n_evicted++] = wic_rt_pool[slot].rt;
++                if (wic_pool_bytes >= wic_rt_pool[slot].bytes) wic_pool_bytes -= wic_rt_pool[slot].bytes;
++                else wic_pool_bytes = 0;
++                if (wic_pool_count > 0) --wic_pool_count;
+             }
+             wic_rt_pool[slot].rt = render_target;
+             wic_rt_pool[slot].last_used = ++wic_pool_clock;
++            wic_rt_pool[slot].pooled_tick = now;
++            wic_rt_pool[slot].bytes = entry_bytes;
++            wic_pool_bytes += entry_bytes;
++            ++wic_pool_count;
+             LeaveCriticalSection(&wic_pool_cs);
+ 
+-            if (evicted)
+-                d2d_wic_destroy_final(evicted);
++            for (i = 0; i < n_evicted; ++i)
++                d2d_wic_destroy_final(evicted[i]);
+             return 0;
+         }
+ 

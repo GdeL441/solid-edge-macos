@@ -204,6 +204,10 @@ class Bridge:
             raise BridgeError("Bridge exited unexpectedly (see %s)." % LOG)
 
 
+    def batch(self, calls, stop_on_error=True, timeout=180):
+        return self.call("batch", {"calls": list(calls), "stop_on_error": bool(stop_on_error)}, timeout=timeout)
+
+
 bridge = Bridge()
 
 
@@ -315,8 +319,6 @@ IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 
 def t_image(a):
     """Saves the current 3D view as an image (View.SaveAsImage) and returns it to the client."""
-    if a.get("view"):
-        bridge.call("view", {"kind": a["view"]})
     dest = a.get("path")
     if dest:
         dest = os.path.abspath(os.path.expanduser(dest))
@@ -329,7 +331,18 @@ def t_image(a):
     if ext not in IMAGE_TYPES:
         raise BridgeError("Choose image format via extension: .png, .jpg, or .bmp")
     width, height = int(a.get("width", 1024)), int(a.get("height", 768))
-    info = bridge.call("image", {"path": win_path(dest), "width": width, "height": height}, timeout=180)
+    if a.get("view"):
+        results = bridge.batch([
+            {"cmd": "view", "args": {"kind": a["view"]}},
+            {"cmd": "image", "args": {"path": win_path(dest), "width": width, "height": height}},
+        ], stop_on_error=True, timeout=180)
+        if not results or not results[0].get("ok"):
+            raise BridgeError((results[0].get("error") if results else None) or "view failed")
+        if len(results) < 2 or not results[1].get("ok"):
+            raise BridgeError((results[1].get("error") if len(results) > 1 else None) or "image failed")
+        info = results[1].get("result")
+    else:
+        info = bridge.call("image", {"path": win_path(dest), "width": width, "height": height}, timeout=180)
     if not os.path.exists(dest) or os.path.getsize(dest) == 0:
         raise BridgeError("Solid Edge did not write an image (%s)." % json.dumps(info, ensure_ascii=False))
     result = {"path_mac": dest, "width": width, "height": height, "bytes": os.path.getsize(dest)}
@@ -368,10 +381,15 @@ def install_capture():
 
 def _wait(cond, seconds):
     deadline = time.time() + seconds
+    delay = 0.005
     while time.time() < deadline:
         if cond():
             return True
-        time.sleep(0.05)
+        rem = deadline - time.time()
+        if rem <= 0:
+            break
+        time.sleep(min(delay, rem))
+        delay = min(0.05, delay * 2)
     return cond()
 
 
@@ -515,15 +533,18 @@ def t_start(a):
     wait_s = int(a.get("wait_s", 180))
     deadline = time.time() + wait_s
     last_err = None
+    delay = 1.0
     while time.time() < deadline:
-        time.sleep(5)
+        time.sleep(min(delay, max(0.1, deadline - time.time())))
+        delay = min(3.0, delay * 1.5)
         if not solid_edge_running():
             continue
         try:
             return {"running": True, "status": bridge.call("status", timeout=30)}
         except BridgeError as e:
             last_err = str(e)
-            bridge.stop()
+            if not bridge.running():
+                bridge.stop()
     return {"running": solid_edge_running(), "note": "Solid Edge is still starting (%s). Call \"status\" later." % (last_err or "no response")}
 
 

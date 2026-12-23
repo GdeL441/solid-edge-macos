@@ -18,7 +18,8 @@ INTERCEPTED = {
     'glNewList', 'glEndList', 'glPushAttrib', 'glPopAttrib',
     'glClear', 'glDrawArrays', 'glDrawElements', 'glRectf', 'glRectd', 'glRecti', 'glBitmap',
     'glViewport', 'glScissor', 'glGetIntegerv', 'glGetFloatv', 'glReadPixels', 'glTexImage2D', 'glTexSubImage2D',
-    'glCopyTexImage2D', 'glCopyTexSubImage2D', 'glBindTexture',
+    'glCopyTexImage2D', 'glCopyTexSubImage2D', 'glBindTexture', 'glDeleteTextures',
+    'glColorMask', 'glDepthMask', 'glStencilMask',
     # diagnostics / pass-through hooks
     'glGetString', 'wglCreateLayerContext', 'wglDescribeLayerPlane', 'wglSwapLayerBuffers',
     'wglRealizeLayerPalette', 'wglSetLayerPaletteEntries', 'wglGetLayerPaletteEntries',

@@ -1,0 +1,1610 @@
+--- a/dlls/d2d1/svg.c
++++ b/dlls/d2d1/svg.c
+@@ -8,10 +8,12 @@
+ 
+ #include <stdlib.h>
+ #include <string.h>
++#include <ctype.h>
+ #include <math.h>
+ #include <stdio.h>
+ 
+ #include "d2d1_private.h"
++#include "wincodec.h"
+ 
+ #undef strncpy
+ #define NANOSVG_IMPLEMENTATION
+@@ -49,6 +51,7 @@
+ static CRITICAL_SECTION svg_rast_cs;
+ static INIT_ONCE svg_cache_once = INIT_ONCE_STATIC_INIT;
+ static BOOL svg_cache_enabled = TRUE;
++static BOOL svg_images_enabled = TRUE;
+ static NSVGrasterizer *svg_shared_rast;
+ static struct svg_cache_entry svg_cache[SVG_CACHE_CAP];
+ static int svg_buckets[SVG_CACHE_BUCKETS];
+@@ -62,11 +65,13 @@
+ static BOOL WINAPI svg_cache_init(INIT_ONCE *once, void *param, void **context)
+ {
+     const char *e = getenv("D2D1_SVG_CACHE");
++    const char *ie = getenv("D2D1_SVG_IMAGES");
+     const char *mb_env = getenv("D2D1_SVG_CACHE_MAX_MB");
+     int i;
+     InitializeCriticalSection(&svg_cache_cs);
+     InitializeCriticalSection(&svg_rast_cs);
+     svg_cache_enabled = !(e && *e == '0');
++    svg_images_enabled = !(ie && *ie == '0');
+     if (mb_env && *mb_env)
+     {
+         int mb = atoi(mb_env);
+@@ -294,6 +299,8 @@
+     HRESULT (STDMETHODCALLTYPE *CreatePathData)(struct svg_doc *, const float *, UINT32, const void *, UINT32, void **);
+ };
+ 
++struct svg_img_bundle;
++
+ struct svg_doc
+ {
+     const struct svg_doc_vtbl *vtbl;
+@@ -305,9 +312,13 @@
+     ULONGLONG hash1;
+     ULONGLONG hash2;
+     BOOL parse_failed;
++    BOOL img_checked;
++    struct svg_img_bundle *img_bundle;
+     NSVGimage *image;
+ };
+ 
++static void svg_img_bundle_free(struct svg_img_bundle *b);
++
+ static HRESULT STDMETHODCALLTYPE svg_doc_QueryInterface(struct svg_doc *doc, REFIID iid, void **out)
+ {
+     if (IsEqualGUID(iid, &IID_ID2D1SvgDocument_) || IsEqualGUID(iid, &IID_ID2D1Resource)
+@@ -335,6 +346,8 @@
+     {
+         if (doc->image)
+             nsvgDelete(doc->image);
++        if (doc->img_bundle)
++            svg_img_bundle_free(doc->img_bundle);
+         free(doc->xml);
+         if (doc->factory)
+             ID2D1Factory_Release(doc->factory);
+@@ -505,8 +518,1461 @@
+     TRACE("Created SVG document %p, %.8ex%.8e, xml_len %zu.\n", doc, viewport.width, viewport.height, size);
+     *out = doc;
+     return S_OK;
++}
++
++/* ---- Embedded <image> / <defs> / <use> / <clipPath> support (disable with D2D1_SVG_IMAGES=0) ---- */
++static const GUID svg_CLSID_WICImagingFactory =
++    {0xcacaf262, 0x9370, 0x4615, {0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}};
++static const GUID svg_WICPixelFormat32bppPBGRA =
++    {0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10}};
++
++typedef HRESULT (WINAPI *svg_wic_factory_fn)(UINT, IWICImagingFactory **);
++static INIT_ONCE svg_wic_once = INIT_ONCE_STATIC_INIT;
++static svg_wic_factory_fn svg_wic_create_proxy;
++
++static BOOL WINAPI svg_wic_init(INIT_ONCE *once, void *param, void **context)
++{
++    HMODULE wic = LoadLibraryW(L"windowscodecs.dll");
++    if (wic)
++        svg_wic_create_proxy = (svg_wic_factory_fn)GetProcAddress(wic, "WICCreateImagingFactory_Proxy");
++    return TRUE;
++}
++
++static IWICImagingFactory *svg_wic_get_factory(void)
++{
++    IWICImagingFactory *factory = NULL;
++    HRESULT hr = E_FAIL;
++
++    InitOnceExecuteOnce(&svg_wic_once, svg_wic_init, NULL, NULL);
++    if (svg_wic_create_proxy)
++        hr = svg_wic_create_proxy(WINCODEC_SDK_VERSION, &factory);
++    if (FAILED(hr) || !factory)
++        hr = CoCreateInstance(&svg_CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
++                &IID_IWICImagingFactory, (void **)&factory);
++    return SUCCEEDED(hr) ? factory : NULL;
++}
++
++struct svg_str_buf
++{
++    char *data;
++    size_t len;
++    size_t cap;
++    BOOL oom;
++};
++
++static BOOL svg_sb_reserve(struct svg_str_buf *sb, size_t extra)
++{
++    size_t need, ncap;
++    char *nd;
++    if (sb->oom) return FALSE;
++    if (extra > (size_t)-1 - sb->len - 1) { sb->oom = TRUE; return FALSE; }
++    need = sb->len + extra + 1;
++    if (need <= sb->cap) return TRUE;
++    ncap = sb->cap ? sb->cap : 256;
++    while (ncap < need)
++    {
++        if (ncap > (size_t)-1 / 2) { ncap = need; break; }
++        ncap *= 2;
++    }
++    if (!(nd = realloc(sb->data, ncap))) { sb->oom = TRUE; return FALSE; }
++    sb->data = nd;
++    sb->cap = ncap;
++    return TRUE;
++}
++
++static void svg_sb_append_n(struct svg_str_buf *sb, const char *s, size_t n)
++{
++    if (!n || !svg_sb_reserve(sb, n)) return;
++    memcpy(sb->data + sb->len, s, n);
++    sb->len += n;
++    sb->data[sb->len] = '\0';
++}
++
++static void svg_sb_append(struct svg_str_buf *sb, const char *s)
++{
++    svg_sb_append_n(sb, s, strlen(s));
++}
++
++static void svg_sb_free(struct svg_str_buf *sb)
++{
++    free(sb->data);
++    sb->data = NULL;
++    sb->len = sb->cap = 0;
++}
++
++static void svg_xf_ident(float m[6])
++{
++    m[0] = 1.0f; m[1] = 0.0f; m[2] = 0.0f;
++    m[3] = 1.0f; m[4] = 0.0f; m[5] = 0.0f;
++}
++
++static void svg_xf_mul(float out[6], const float a[6], const float b[6])
++{
++    float r[6];
++    r[0] = a[0] * b[0] + a[2] * b[1];
++    r[1] = a[1] * b[0] + a[3] * b[1];
++    r[2] = a[0] * b[2] + a[2] * b[3];
++    r[3] = a[1] * b[2] + a[3] * b[3];
++    r[4] = a[0] * b[4] + a[2] * b[5] + a[4];
++    r[5] = a[1] * b[4] + a[3] * b[5] + a[5];
++    memcpy(out, r, sizeof(r));
++}
++
++static BOOL svg_xf_inv(float inv[6], const float m[6])
++{
++    double det = (double)m[0] * (double)m[3] - (double)m[1] * (double)m[2];
++    double invd;
++    if (fabs(det) < 1e-12) return FALSE;
++    invd = 1.0 / det;
++    inv[0] = (float)(m[3] * invd);
++    inv[1] = (float)(-m[1] * invd);
++    inv[2] = (float)(-m[2] * invd);
++    inv[3] = (float)(m[0] * invd);
++    inv[4] = (float)(((double)m[2] * m[5] - (double)m[3] * m[4]) * invd);
++    inv[5] = (float)(((double)m[1] * m[4] - (double)m[0] * m[5]) * invd);
++    return TRUE;
++}
++
++static int svg_parse_floats(const char *s, const char *end, float *vals, int max_vals)
++{
++    int n = 0;
++    while (s < end && n < max_vals)
++    {
++        char *next = NULL;
++        while (s < end && (isspace((unsigned char)*s) || *s == ',')) ++s;
++        if (s >= end) break;
++        vals[n] = strtof(s, &next);
++        if (next == s || next > end) break;
++        s = next;
++        ++n;
++    }
++    return n;
++}
++
++static void svg_xf_parse(const char *s, float out[6])
++{
++    const char *p = s;
++    svg_xf_ident(out);
++    if (!s) return;
++    while (*p)
++    {
++        const char *name_start, *open, *close;
++        size_t name_len;
++        float vals[6], op[6];
++        int nv;
++
++        while (*p && (isspace((unsigned char)*p) || *p == ',')) ++p;
++        if (!*p) break;
++        name_start = p;
++        while (*p && isalpha((unsigned char)*p)) ++p;
++        name_len = (size_t)(p - name_start);
++        while (*p && isspace((unsigned char)*p)) ++p;
++        if (*p != '(') break;
++        open = p + 1;
++        close = strchr(open, ')');
++        if (!close) break;
++        nv = svg_parse_floats(open, close, vals, 6);
++        svg_xf_ident(op);
++        if (name_len == 9 && !strncmp(name_start, "translate", 9) && nv >= 1)
++        {
++            op[4] = vals[0];
++            op[5] = (nv >= 2) ? vals[1] : 0.0f;
++        }
++        else if (name_len == 5 && !strncmp(name_start, "scale", 5) && nv >= 1)
++        {
++            op[0] = vals[0];
++            op[3] = (nv >= 2) ? vals[1] : vals[0];
++        }
++        else if (name_len == 6 && !strncmp(name_start, "matrix", 6) && nv == 6)
++        {
++            memcpy(op, vals, sizeof(op));
++        }
++        else if (name_len == 6 && !strncmp(name_start, "rotate", 6) && nv >= 1)
++        {
++            float rad = vals[0] * (3.14159265358979323846f / 180.0f);
++            float cs = cosf(rad), sn = sinf(rad);
++            if (nv >= 3)
++            {
++                float t1[6] = {1, 0, 0, 1, vals[1], vals[2]};
++                float rt[6] = {cs, sn, -sn, cs, 0, 0};
++                float t2[6] = {1, 0, 0, 1, -vals[1], -vals[2]};
++                svg_xf_mul(op, t1, rt);
++                svg_xf_mul(op, op, t2);
++            }
++            else
++            {
++                op[0] = cs; op[1] = sn; op[2] = -sn; op[3] = cs;
++            }
++        }
++        else if (name_len == 5 && !strncmp(name_start, "skewX", 5) && nv >= 1)
++        {
++            op[2] = tanf(vals[0] * (3.14159265358979323846f / 180.0f));
++        }
++        else if (name_len == 5 && !strncmp(name_start, "skewY", 5) && nv >= 1)
++        {
++            op[1] = tanf(vals[0] * (3.14159265358979323846f / 180.0f));
++        }
++        svg_xf_mul(out, out, op);
++        p = close + 1;
++    }
++}
++
++static BOOL svg_find_attr(const char *start, const char *end, const char *attr_name,
++        const char **val_start, size_t *val_len)
++{
++    size_t nlen = strlen(attr_name);
++    const char *p = start;
++    while (p < end)
++    {
++        const char *ns, *ne, *vs;
++        char q;
++        while (p < end && isspace((unsigned char)*p)) ++p;
++        if (p >= end || *p == '/' || *p == '>') break;
++        ns = p;
++        while (p < end && !isspace((unsigned char)*p) && *p != '=' && *p != '/' && *p != '>') ++p;
++        ne = p;
++        while (p < end && isspace((unsigned char)*p)) ++p;
++        if (p >= end || *p != '=') continue;
++        ++p;
++        while (p < end && isspace((unsigned char)*p)) ++p;
++        if (p >= end) break;
++        if (*p == '"' || *p == '\'')
++        {
++            q = *p++;
++            vs = p;
++            while (p < end && *p != q) ++p;
++            if ((size_t)(ne - ns) == nlen && !strncmp(ns, attr_name, nlen))
++            {
++                *val_start = vs;
++                *val_len = (size_t)(p - vs);
++                return TRUE;
++            }
++            if (p < end) ++p;
++        }
++        else
++        {
++            vs = p;
++            while (p < end && !isspace((unsigned char)*p) && *p != '/' && *p != '>') ++p;
++            if ((size_t)(ne - ns) == nlen && !strncmp(ns, attr_name, nlen))
++            {
++                *val_start = vs;
++                *val_len = (size_t)(p - vs);
++                return TRUE;
++            }
++        }
++    }
++    return FALSE;
++}
++
++static void svg_copy_attr(const char *src, size_t len, char *dst, size_t dst_cap)
++{
++    size_t n = len < dst_cap - 1 ? len : dst_cap - 1;
++    memcpy(dst, src, n);
++    dst[n] = '\0';
++}
++
++static BOOL svg_extract_url_id(const char *s, size_t len, char *out_id, size_t out_cap)
++{
++    const char *p = s, *end = s + len, *hash, *ie;
++    size_t n;
++    while (p + 4 <= end && strncmp(p, "url(", 4) != 0) ++p;
++    if (p + 4 > end) return FALSE;
++    p += 4;
++    while (p < end && (isspace((unsigned char)*p) || *p == '"' || *p == '\'')) ++p;
++    if (p >= end || *p != '#') return FALSE;
++    hash = p + 1;
++    ie = hash;
++    while (ie < end && *ie != ')' && *ie != '"' && *ie != '\'' && !isspace((unsigned char)*ie)) ++ie;
++    n = (size_t)(ie - hash);
++    if (!n || n >= out_cap) return FALSE;
++    memcpy(out_id, hash, n);
++    out_id[n] = '\0';
++    return TRUE;
++}
++
++static BOOL svg_extract_style_prop(const char *style, size_t slen, const char *prop,
++        const char **val_out, size_t *val_len_out)
++{
++    size_t plen = strlen(prop);
++    const char *p = style, *end = style + slen;
++    while (p < end)
++    {
++        const char *ns, *ne, *vs, *ve;
++        while (p < end && (isspace((unsigned char)*p) || *p == ';')) ++p;
++        ns = p;
++        while (p < end && *p != ':' && *p != ';') ++p;
++        ne = p;
++        while (ne > ns && isspace((unsigned char)ne[-1])) --ne;
++        if (p >= end || *p != ':') { while (p < end && *p != ';') ++p; continue; }
++        ++p;
++        while (p < end && isspace((unsigned char)*p)) ++p;
++        vs = p;
++        while (p < end && *p != ';') ++p;
++        ve = p;
++        while (ve > vs && isspace((unsigned char)ve[-1])) --ve;
++        if ((size_t)(ne - ns) == plen && !strncmp(ns, prop, plen))
++        {
++            *val_out = vs;
++            *val_len_out = (size_t)(ve - vs);
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++struct svg_clip_def
++{
++    char id[64];
++    const char *body_start;
++    size_t body_len;
++    float def_xform[6];
++    BOOL is_simple_rect;
++    float rx, ry, rw, rh;
++};
++
++struct svg_clip_ref
++{
++    char id[64];
++    float xform[6];
++};
++
++struct svg_img_src
++{
++    const char *b64;
++    size_t b64_len;
++    unsigned char *bgra;
++    unsigned int iw, ih;
++    BOOL decode_tried;
++};
++
++struct svg_def_img
++{
++    char id[64];
++    int src_idx;
++    float x, y, w, h;
++    float xform[6];
++    float opacity;
++};
++
++struct svg_img_draw
++{
++    int src_idx;
++    float x, y, w, h;
++    float xform[6];
++    float opacity;
++    struct svg_clip_ref *clips;
++    int clip_count;
++};
++
++struct svg_img_bundle
++{
++    char *marked_xml;
++    struct svg_clip_def *clips;
++    int clip_count, clip_cap;
++    struct svg_img_src *srcs;
++    int src_count, src_cap;
++    struct svg_def_img *def_imgs;
++    int def_img_count, def_img_cap;
++    struct svg_img_draw *draws;
++    int draw_count, draw_cap;
++    BOOL has_viewbox;
++    float vb_x, vb_y, vb_w, vb_h;
++};
++
++static void svg_img_bundle_free(struct svg_img_bundle *b)
++{
++    int i;
++    if (!b) return;
++    free(b->marked_xml);
++    free(b->clips);
++    for (i = 0; i < b->src_count; ++i)
++        free(b->srcs[i].bgra);
++    free(b->srcs);
++    free(b->def_imgs);
++    for (i = 0; i < b->draw_count; ++i)
++        free(b->draws[i].clips);
++    free(b->draws);
++    free(b);
+ }
+ 
++static int svg_bundle_add_src(struct svg_img_bundle *b, const char *b64, size_t b64_len)
++{
++    int i;
++    for (i = 0; i < b->src_count; ++i)
++    {
++        if (b->srcs[i].b64 == b64 && b->srcs[i].b64_len == b64_len)
++            return i;
++    }
++    if (b->src_count == b->src_cap)
++    {
++        int ncap = b->src_cap ? b->src_cap * 2 : 8;
++        struct svg_img_src *ns = realloc(b->srcs, (size_t)ncap * sizeof(*ns));
++        if (!ns) return -1;
++        b->srcs = ns;
++        b->src_cap = ncap;
++    }
++    i = b->src_count++;
++    memset(&b->srcs[i], 0, sizeof(b->srcs[i]));
++    b->srcs[i].b64 = b64;
++    b->srcs[i].b64_len = b64_len;
++    return i;
++}
++
++static void svg_check_simple_clip_rect(struct svg_clip_def *cd)
++{
++    const char *p = cd->body_start, *end = cd->body_start + cd->body_len;
++    int shape_count = 0;
++    const char *vs;
++    size_t vl;
++    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
++    char buf[64];
++
++    cd->is_simple_rect = FALSE;
++    if (cd->def_xform[0] != 1.0f || cd->def_xform[1] != 0.0f || cd->def_xform[2] != 0.0f ||
++        cd->def_xform[3] != 1.0f || cd->def_xform[4] != 0.0f || cd->def_xform[5] != 0.0f)
++        return;
++    while (p < end)
++    {
++        const char *ts, *te, *as, *ae;
++        char tname[32];
++        while (p < end && isspace((unsigned char)*p)) ++p;
++        if (p >= end) break;
++        if (*p != '<') return;
++        if (p + 4 <= end && !strncmp(p, "<!--", 4))
++        {
++            const char *ce = strstr(p + 4, "-->");
++            if (!ce || ce + 3 > end) return;
++            p = ce + 3;
++            continue;
++        }
++        if (p + 1 < end && p[1] == '/') return;
++        ++p;
++        ts = p;
++        while (p < end && !isspace((unsigned char)*p) && *p != '/' && *p != '>') ++p;
++        te = p;
++        svg_copy_attr(ts, (size_t)(te - ts), tname, sizeof(tname));
++        as = p;
++        while (p < end && *p != '>')
++        {
++            if (*p == '"' || *p == '\'')
++            {
++                char q = *p++;
++                while (p < end && *p != q) ++p;
++                if (p < end) ++p;
++            }
++            else ++p;
++        }
++        if (p >= end) return;
++        ae = (p > as && p[-1] == '/') ? p - 1 : p;
++        ++p;
++        if (strcmp(tname, "rect") != 0) return;
++        if (++shape_count != 1) return;
++        if (svg_find_attr(as, ae, "transform", &vs, &vl) && vl > 0) return;
++        if (svg_find_attr(as, ae, "rx", &vs, &vl) && vl > 0) return;
++        if (svg_find_attr(as, ae, "ry", &vs, &vl) && vl > 0) return;
++        if (svg_find_attr(as, ae, "x", &vs, &vl)) { svg_copy_attr(vs, vl, buf, sizeof(buf)); x = strtof(buf, NULL); }
++        if (svg_find_attr(as, ae, "y", &vs, &vl)) { svg_copy_attr(vs, vl, buf, sizeof(buf)); y = strtof(buf, NULL); }
++        if (svg_find_attr(as, ae, "width", &vs, &vl)) { svg_copy_attr(vs, vl, buf, sizeof(buf)); w = strtof(buf, NULL); }
++        if (svg_find_attr(as, ae, "height", &vs, &vl)) { svg_copy_attr(vs, vl, buf, sizeof(buf)); h = strtof(buf, NULL); }
++        /* If not self-closing, skip matching </rect> */
++        if (ae == p - 1)
++        {
++            while (p < end && isspace((unsigned char)*p)) ++p;
++            if (p + 7 <= end && !strncmp(p, "</rect>", 7)) p += 7;
++        }
++    }
++    if (shape_count == 1 && w > 0.0f && h > 0.0f)
++    {
++        cd->is_simple_rect = TRUE;
++        cd->rx = x; cd->ry = y; cd->rw = w; cd->rh = h;
++    }
++}
++
++static BOOL svg_find_data_b64(const char *val, size_t val_len, const char **b64_out, size_t *len_out)
++{
++    const char *p, *end = val + val_len;
++    if (val_len < 20 || strncmp(val, "data:image/", 11) != 0) return FALSE;
++    for (p = val + 11; p + 8 <= end; ++p)
++    {
++        if (!strncmp(p, ";base64,", 8))
++        {
++            *b64_out = p + 8;
++            *len_out = (size_t)(end - (p + 8));
++            return (*len_out > 0);
++        }
++    }
++    return FALSE;
++}
++
++static struct svg_img_bundle *svg_img_bundle_parse(const char *xml, size_t xml_len)
++{
++    struct
++    {
++        char tag[32];
++        BOOL is_defs_like;
++        float xform[6];
++        float opacity;
++        int clip_depth;
++        BOOL is_clip_def;
++        char clip_id[64];
++        size_t clip_body_start;
++        float clip_xform[6];
++    } stack[64];
++    struct svg_clip_ref clip_stack[64];
++    int depth = 0, defs_depth = 0, clip_depth = 0;
++    struct svg_str_buf out = {0};
++    struct svg_img_bundle *b;
++    const char *p = xml, *end = xml + xml_len;
++    BOOL seen_root_svg = FALSE;
++    int skip_close_depth = 0;
++    char skip_close_tag[32] = {0};
++
++    if (!(b = calloc(1, sizeof(*b)))) return NULL;
++    svg_sb_reserve(&out, xml_len + 256);
++
++    while (p < end)
++    {
++        const char *tag_start, *name_start, *name_end, *attr_start, *attr_end, *tag_end;
++        BOOL is_close = FALSE, self_close = FALSE;
++        char tag[32];
++
++        if (*p != '<')
++        {
++            const char *txt = p;
++            while (p < end && *p != '<') ++p;
++            if (!skip_close_depth)
++                svg_sb_append_n(&out, txt, (size_t)(p - txt));
++            continue;
++        }
++        tag_start = p;
++        /* Comments */
++        if (p + 4 <= end && !strncmp(p, "<!--", 4))
++        {
++            const char *ce = p + 4;
++            while (ce + 3 <= end && strncmp(ce, "-->", 3) != 0) ++ce;
++            p = (ce + 3 <= end) ? ce + 3 : end;
++            if (!skip_close_depth) svg_sb_append_n(&out, tag_start, (size_t)(p - tag_start));
++            continue;
++        }
++        /* CDATA */
++        if (p + 9 <= end && !strncmp(p, "<![CDATA[", 9))
++        {
++            const char *ce = p + 9;
++            while (ce + 3 <= end && strncmp(ce, "]]>", 3) != 0) ++ce;
++            p = (ce + 3 <= end) ? ce + 3 : end;
++            if (!skip_close_depth) svg_sb_append_n(&out, tag_start, (size_t)(p - tag_start));
++            continue;
++        }
++        /* Processing instruction or DOCTYPE */
++        if (p + 1 < end && (p[1] == '?' || p[1] == '!'))
++        {
++            while (p < end && *p != '>') ++p;
++            if (p < end) ++p;
++            if (!skip_close_depth) svg_sb_append_n(&out, tag_start, (size_t)(p - tag_start));
++            continue;
++        }
++        /* Closing tag */
++        if (p + 1 < end && p[1] == '/')
++        {
++            is_close = TRUE;
++            p += 2;
++            while (p < end && isspace((unsigned char)*p)) ++p;
++            name_start = p;
++            while (p < end && !isspace((unsigned char)*p) && *p != '>') ++p;
++            name_end = p;
++            while (p < end && *p != '>') ++p;
++            if (p < end) ++p;
++            tag_end = p;
++            svg_copy_attr(name_start, (size_t)(name_end - name_start), tag, sizeof(tag));
++
++            if (skip_close_depth > 0 && !strcmp(tag, skip_close_tag))
++            {
++                --skip_close_depth;
++                continue;
++            }
++            if (skip_close_depth > 0) continue;
++
++            if (depth > 0 && !strcmp(stack[depth - 1].tag, tag))
++            {
++                --depth;
++                if (stack[depth].is_clip_def && b->clip_count < 256)
++                {
++                    if (b->clip_count == b->clip_cap)
++                    {
++                        int ncap = b->clip_cap ? b->clip_cap * 2 : 16;
++                        struct svg_clip_def *nc = realloc(b->clips, (size_t)ncap * sizeof(*nc));
++                        if (nc) { b->clips = nc; b->clip_cap = ncap; }
++                    }
++                    if (b->clip_count < b->clip_cap && stack[depth].clip_id[0])
++                    {
++                        struct svg_clip_def *cd = &b->clips[b->clip_count++];
++                        memset(cd, 0, sizeof(*cd));
++                        memcpy(cd->id, stack[depth].clip_id, sizeof(cd->id));
++                        cd->body_start = xml + stack[depth].clip_body_start;
++                        cd->body_len = (size_t)(tag_start - cd->body_start);
++                        memcpy(cd->def_xform, stack[depth].clip_xform, sizeof(cd->def_xform));
++                        svg_check_simple_clip_rect(cd);
++                    }
++                }
++                if (stack[depth].is_defs_like && defs_depth > 0) --defs_depth;
++                clip_depth = stack[depth].clip_depth;
++            }
++            svg_sb_append_n(&out, tag_start, (size_t)(tag_end - tag_start));
++            continue;
++        }
++        /* Opening / self-closing tag */
++        ++p;
++        while (p < end && isspace((unsigned char)*p)) ++p;
++        name_start = p;
++        while (p < end && !isspace((unsigned char)*p) && *p != '/' && *p != '>') ++p;
++        name_end = p;
++        attr_start = p;
++        while (p < end && *p != '>')
++        {
++            if (*p == '"' || *p == '\'')
++            {
++                char q = *p++;
++                while (p < end && *p != q) ++p;
++                if (p < end) ++p;
++            }
++            else ++p;
++        }
++        attr_end = p;
++        if (attr_end > attr_start && attr_end[-1] == '/')
++        {
++            self_close = TRUE;
++            --attr_end;
++        }
++        if (p < end) ++p;
++        tag_end = p;
++        svg_copy_attr(name_start, (size_t)(name_end - name_start), tag, sizeof(tag));
++
++        if (skip_close_depth > 0)
++        {
++            if (!self_close && !strcmp(tag, skip_close_tag)) ++skip_close_depth;
++            continue;
++        }
++
++        float parent_xf[6], cur_xf[6];
++        float parent_op = 1.0f, cur_op = 1.0f;
++        int saved_clip_depth = clip_depth;
++        const char *vs;
++        size_t vl;
++        char tmpbuf[256];
++
++        if (depth > 0)
++        {
++            memcpy(parent_xf, stack[depth - 1].xform, sizeof(parent_xf));
++            parent_op = stack[depth - 1].opacity;
++        }
++        else
++            svg_xf_ident(parent_xf);
++        memcpy(cur_xf, parent_xf, sizeof(cur_xf));
++
++        if (svg_find_attr(attr_start, attr_end, "transform", &vs, &vl) && vl > 0 && vl < sizeof(tmpbuf))
++        {
++            float local_xf[6];
++            svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf));
++            svg_xf_parse(tmpbuf, local_xf);
++            svg_xf_mul(cur_xf, parent_xf, local_xf);
++        }
++        if (svg_find_attr(attr_start, attr_end, "opacity", &vs, &vl) && vl > 0 && vl < 64)
++        {
++            svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf));
++            cur_op = strtof(tmpbuf, NULL);
++            if (cur_op < 0.0f) cur_op = 0.0f;
++            if (cur_op > 1.0f) cur_op = 1.0f;
++        }
++        else if (svg_find_attr(attr_start, attr_end, "style", &vs, &vl))
++        {
++            const char *pv;
++            size_t pl;
++            if (svg_extract_style_prop(vs, vl, "opacity", &pv, &pl) && pl > 0 && pl < 64)
++            {
++                svg_copy_attr(pv, pl, tmpbuf, sizeof(tmpbuf));
++                cur_op = strtof(tmpbuf, NULL);
++                if (cur_op < 0.0f) cur_op = 0.0f;
++                if (cur_op > 1.0f) cur_op = 1.0f;
++            }
++        }
++        cur_op *= parent_op;
++
++        if (!seen_root_svg && !strcmp(tag, "svg"))
++        {
++            seen_root_svg = TRUE;
++            if (svg_find_attr(attr_start, attr_end, "viewBox", &vs, &vl) && vl > 0)
++            {
++                float vbf[4];
++                if (svg_parse_floats(vs, vs + vl, vbf, 4) == 4 && vbf[2] > 0.0f && vbf[3] > 0.0f)
++                {
++                    b->has_viewbox = TRUE;
++                    b->vb_x = vbf[0]; b->vb_y = vbf[1];
++                    b->vb_w = vbf[2]; b->vb_h = vbf[3];
++                }
++            }
++        }
++
++        /* Collect clip-path attribute (direct or inside style="...") */
++        {
++            char cid[64] = {0};
++            if (svg_find_attr(attr_start, attr_end, "clip-path", &vs, &vl))
++                svg_extract_url_id(vs, vl, cid, sizeof(cid));
++            else if (svg_find_attr(attr_start, attr_end, "style", &vs, &vl))
++            {
++                const char *pv;
++                size_t pl;
++                if (svg_extract_style_prop(vs, vl, "clip-path", &pv, &pl))
++                    svg_extract_url_id(pv, pl, cid, sizeof(cid));
++            }
++            if (cid[0] && clip_depth < 64)
++            {
++                memcpy(clip_stack[clip_depth].id, cid, sizeof(cid));
++                memcpy(clip_stack[clip_depth].xform, cur_xf, sizeof(cur_xf));
++                ++clip_depth;
++            }
++        }
++
++        /* Handle <image> */
++        if (!strcmp(tag, "image"))
++        {
++            const char *hv = NULL, *b64 = NULL;
++            size_t hl = 0, b64_len = 0;
++            BOOL has_href = svg_find_attr(attr_start, attr_end, "xlink:href", &hv, &hl) ||
++                            svg_find_attr(attr_start, attr_end, "href", &hv, &hl);
++            if (has_href && svg_find_data_b64(hv, hl, &b64, &b64_len))
++            {
++                float ix = 0.0f, iy = 0.0f, iw = 0.0f, ih = 0.0f;
++                char idbuf[64] = {0};
++                int src_idx;
++                if (svg_find_attr(attr_start, attr_end, "id", &vs, &vl))
++                    svg_copy_attr(vs, vl, idbuf, sizeof(idbuf));
++                if (svg_find_attr(attr_start, attr_end, "x", &vs, &vl) && vl < 64)
++                { svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf)); ix = strtof(tmpbuf, NULL); }
++                if (svg_find_attr(attr_start, attr_end, "y", &vs, &vl) && vl < 64)
++                { svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf)); iy = strtof(tmpbuf, NULL); }
++                if (svg_find_attr(attr_start, attr_end, "width", &vs, &vl) && vl < 64)
++                { svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf)); iw = strtof(tmpbuf, NULL); }
++                if (svg_find_attr(attr_start, attr_end, "height", &vs, &vl) && vl < 64)
++                { svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf)); ih = strtof(tmpbuf, NULL); }
++
++                src_idx = svg_bundle_add_src(b, b64, b64_len);
++                if (src_idx >= 0 && idbuf[0])
++                {
++                    if (b->def_img_count == b->def_img_cap)
++                    {
++                        int ncap = b->def_img_cap ? b->def_img_cap * 2 : 8;
++                        struct svg_def_img *nd = realloc(b->def_imgs, (size_t)ncap * sizeof(*nd));
++                        if (nd) { b->def_imgs = nd; b->def_img_cap = ncap; }
++                    }
++                    if (b->def_img_count < b->def_img_cap)
++                    {
++                        struct svg_def_img *di = &b->def_imgs[b->def_img_count++];
++                        memcpy(di->id, idbuf, sizeof(di->id));
++                        di->src_idx = src_idx;
++                        di->x = ix; di->y = iy; di->w = iw; di->h = ih;
++                        if (defs_depth > 0)
++                        {
++                            svg_xf_ident(di->xform);
++                            if (svg_find_attr(attr_start, attr_end, "transform", &vs, &vl) && vl > 0 && vl < sizeof(tmpbuf))
++                            {
++                                svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf));
++                                svg_xf_parse(tmpbuf, di->xform);
++                            }
++                            di->opacity = 1.0f;
++                        }
++                        else
++                        {
++                            memcpy(di->xform, cur_xf, sizeof(di->xform));
++                            di->opacity = cur_op;
++                        }
++                    }
++                }
++                if (src_idx >= 0 && defs_depth == 0)
++                {
++                    int draw_idx;
++                    char marker[160];
++                    if (b->draw_count == b->draw_cap)
++                    {
++                        int ncap = b->draw_cap ? b->draw_cap * 2 : 8;
++                        struct svg_img_draw *nd = realloc(b->draws, (size_t)ncap * sizeof(*nd));
++                        if (nd) { b->draws = nd; b->draw_cap = ncap; }
++                    }
++                    if (b->draw_count < b->draw_cap)
++                    {
++                        struct svg_img_draw *dr = &b->draws[draw_idx = b->draw_count++];
++                        memset(dr, 0, sizeof(*dr));
++                        dr->src_idx = src_idx;
++                        dr->x = ix; dr->y = iy; dr->w = iw; dr->h = ih;
++                        memcpy(dr->xform, cur_xf, sizeof(dr->xform));
++                        dr->opacity = cur_op;
++                        if (clip_depth > 0)
++                        {
++                            dr->clips = malloc((size_t)clip_depth * sizeof(*dr->clips));
++                            if (dr->clips)
++                            {
++                                memcpy(dr->clips, clip_stack, (size_t)clip_depth * sizeof(*dr->clips));
++                                dr->clip_count = clip_depth;
++                            }
++                        }
++                        snprintf(marker, sizeof(marker),
++                                "<rect id=\"__se_img_%d__\" x=\"%g\" y=\"%g\" width=\"0.001\" height=\"0.001\" fill=\"#000\" fill-opacity=\"0\" visibility=\"visible\"/>",
++                                draw_idx, b->vb_x, b->vb_y);
++                        svg_sb_append(&out, marker);
++                        clip_depth = saved_clip_depth;
++                        if (!self_close)
++                        {
++                            skip_close_depth = 1;
++                            strcpy(skip_close_tag, "image");
++                        }
++                        continue;
++                    }
++                }
++            }
++            clip_depth = saved_clip_depth;
++            svg_sb_append_n(&out, tag_start, (size_t)(tag_end - tag_start));
++            continue;
++        }
++
++        /* Handle <use xlink:href="#id"/> referencing a <defs><image id="..."/> */
++        if (!strcmp(tag, "use") && defs_depth == 0)
++        {
++            const char *hv = NULL;
++            size_t hl = 0;
++            BOOL has_href = svg_find_attr(attr_start, attr_end, "xlink:href", &hv, &hl) ||
++                            svg_find_attr(attr_start, attr_end, "href", &hv, &hl);
++            if (has_href && hl > 1 && hv[0] == '#')
++            {
++                char refid[64];
++                int k, found = -1;
++                svg_copy_attr(hv + 1, hl - 1, refid, sizeof(refid));
++                for (k = 0; k < b->def_img_count; ++k)
++                {
++                    if (!strcmp(b->def_imgs[k].id, refid)) { found = k; break; }
++                }
++                if (found >= 0)
++                {
++                    struct svg_def_img *di = &b->def_imgs[found];
++                    float ux = 0.0f, uy = 0.0f, uw = 0.0f, uh = 0.0f;
++                    BOOL has_uw = FALSE, has_uh = FALSE;
++                    float txy[6], combined[6];
++                    int draw_idx;
++                    char marker[160];
++
++                    if (svg_find_attr(attr_start, attr_end, "x", &vs, &vl) && vl < 64)
++                    { svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf)); ux = strtof(tmpbuf, NULL); }
++                    if (svg_find_attr(attr_start, attr_end, "y", &vs, &vl) && vl < 64)
++                    { svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf)); uy = strtof(tmpbuf, NULL); }
++                    if (svg_find_attr(attr_start, attr_end, "width", &vs, &vl) && vl < 64)
++                    { svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf)); uw = strtof(tmpbuf, NULL); has_uw = (uw > 0.0f); }
++                    if (svg_find_attr(attr_start, attr_end, "height", &vs, &vl) && vl < 64)
++                    { svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf)); uh = strtof(tmpbuf, NULL); has_uh = (uh > 0.0f); }
++
++                    svg_xf_ident(txy);
++                    txy[4] = ux; txy[5] = uy;
++                    svg_xf_mul(combined, cur_xf, txy);
++                    svg_xf_mul(combined, combined, di->xform);
++
++                    if (b->draw_count == b->draw_cap)
++                    {
++                        int ncap = b->draw_cap ? b->draw_cap * 2 : 8;
++                        struct svg_img_draw *nd = realloc(b->draws, (size_t)ncap * sizeof(*nd));
++                        if (nd) { b->draws = nd; b->draw_cap = ncap; }
++                    }
++                    if (b->draw_count < b->draw_cap)
++                    {
++                        struct svg_img_draw *dr = &b->draws[draw_idx = b->draw_count++];
++                        memset(dr, 0, sizeof(*dr));
++                        dr->src_idx = di->src_idx;
++                        dr->x = di->x; dr->y = di->y;
++                        dr->w = has_uw ? uw : di->w;
++                        dr->h = has_uh ? uh : di->h;
++                        memcpy(dr->xform, combined, sizeof(dr->xform));
++                        dr->opacity = cur_op * di->opacity;
++                        if (clip_depth > 0)
++                        {
++                            dr->clips = malloc((size_t)clip_depth * sizeof(*dr->clips));
++                            if (dr->clips)
++                            {
++                                memcpy(dr->clips, clip_stack, (size_t)clip_depth * sizeof(*dr->clips));
++                                dr->clip_count = clip_depth;
++                            }
++                        }
++                        snprintf(marker, sizeof(marker),
++                                "<rect id=\"__se_img_%d__\" x=\"%g\" y=\"%g\" width=\"0.001\" height=\"0.001\" fill=\"#000\" fill-opacity=\"0\" visibility=\"visible\"/>",
++                                draw_idx, b->vb_x, b->vb_y);
++                        svg_sb_append(&out, marker);
++                        clip_depth = saved_clip_depth;
++                        if (!self_close)
++                        {
++                            skip_close_depth = 1;
++                            strcpy(skip_close_tag, "use");
++                        }
++                        continue;
++                    }
++                }
++            }
++        }
++
++        if (!self_close && depth < 64)
++        {
++            BOOL is_defs = (!strcmp(tag, "defs") || !strcmp(tag, "mask") ||
++                            !strcmp(tag, "clipPath") || !strcmp(tag, "pattern") ||
++                            !strcmp(tag, "symbol"));
++            memset(&stack[depth], 0, sizeof(stack[depth]));
++            svg_copy_attr(tag, strlen(tag), stack[depth].tag, sizeof(stack[depth].tag));
++            stack[depth].is_defs_like = is_defs;
++            if (is_defs) ++defs_depth;
++            memcpy(stack[depth].xform, cur_xf, sizeof(cur_xf));
++            stack[depth].opacity = cur_op;
++            stack[depth].clip_depth = saved_clip_depth;
++            if (!strcmp(tag, "clipPath"))
++            {
++                stack[depth].is_clip_def = TRUE;
++                stack[depth].clip_body_start = (size_t)(tag_end - xml);
++                svg_xf_ident(stack[depth].clip_xform);
++                if (svg_find_attr(attr_start, attr_end, "id", &vs, &vl))
++                    svg_copy_attr(vs, vl, stack[depth].clip_id, sizeof(stack[depth].clip_id));
++                if (svg_find_attr(attr_start, attr_end, "transform", &vs, &vl) && vl > 0 && vl < sizeof(tmpbuf))
++                {
++                    svg_copy_attr(vs, vl, tmpbuf, sizeof(tmpbuf));
++                    svg_xf_parse(tmpbuf, stack[depth].clip_xform);
++                }
++            }
++            ++depth;
++        }
++        else
++        {
++            clip_depth = saved_clip_depth;
++        }
++
++        svg_sb_append_n(&out, tag_start, (size_t)(tag_end - tag_start));
++    }
++
++    if (out.oom || b->draw_count == 0)
++    {
++        svg_sb_free(&out);
++        svg_img_bundle_free(b);
++        return NULL;
++    }
++    b->marked_xml = out.data;
++    return b;
++}
++
++static signed char svg_b64_lut[256];
++static INIT_ONCE svg_b64_once = INIT_ONCE_STATIC_INIT;
++
++static BOOL WINAPI svg_b64_lut_init(INIT_ONCE *once, void *param, void **context)
++{
++    int k;
++    for (k = 0; k < 256; ++k) svg_b64_lut[k] = -1;
++    for (k = 'A'; k <= 'Z'; ++k) svg_b64_lut[k] = (signed char)(k - 'A');
++    for (k = 'a'; k <= 'z'; ++k) svg_b64_lut[k] = (signed char)(k - 'a' + 26);
++    for (k = '0'; k <= '9'; ++k) svg_b64_lut[k] = (signed char)(k - '0' + 52);
++    svg_b64_lut['+'] = 62;
++    svg_b64_lut['/'] = 63;
++    return TRUE;
++}
++
++static unsigned char *svg_b64_decode(const char *s, size_t len, size_t *out_len)
++{
++    unsigned char *buf;
++    size_t i, o = 0;
++    unsigned int acc = 0;
++    int bits = 0;
++
++    if (!s || !len) return NULL;
++    InitOnceExecuteOnce(&svg_b64_once, svg_b64_lut_init, NULL, NULL);
++    if (!(buf = malloc((len / 4 + 1) * 3 + 4))) return NULL;
++    for (i = 0; i < len; ++i)
++    {
++        unsigned char c = (unsigned char)s[i];
++        signed char v;
++        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
++        if (c == '=') break;
++        v = svg_b64_lut[c];
++        if (v < 0) continue;
++        acc = (acc << 6) | (unsigned int)v;
++        bits += 6;
++        if (bits >= 8)
++        {
++            bits -= 8;
++            buf[o++] = (unsigned char)((acc >> bits) & 0xff);
++        }
++    }
++    if (!o) { free(buf); return NULL; }
++    *out_len = o;
++    return buf;
++}
++
++static BOOL svg_decode_img_src(struct svg_img_src *src)
++{
++    IWICImagingFactory *factory = NULL;
++    IWICStream *wic_stream = NULL;
++    IWICBitmapDecoder *decoder = NULL;
++    IWICBitmapFrameDecode *frame = NULL;
++    IWICFormatConverter *conv = NULL;
++    unsigned char *raw = NULL, *bgra = NULL;
++    size_t raw_len = 0;
++    UINT iw = 0, ih = 0;
++    HRESULT hr;
++
++    if (src->decode_tried) return (src->bgra != NULL);
++    src->decode_tried = TRUE;
++
++    raw = svg_b64_decode(src->b64, src->b64_len, &raw_len);
++    if (!raw || raw_len == 0 || raw_len > 0x10000000u) goto done;
++    factory = svg_wic_get_factory();
++    if (!factory) goto done;
++    if (FAILED(hr = IWICImagingFactory_CreateStream(factory, &wic_stream))) goto done;
++    if (FAILED(hr = IWICStream_InitializeFromMemory(wic_stream, raw, (DWORD)raw_len))) goto done;
++    if (FAILED(hr = IWICImagingFactory_CreateDecoderFromStream(factory, (IStream *)wic_stream, NULL,
++            WICDecodeMetadataCacheOnLoad, &decoder))) goto done;
++    if (FAILED(hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame))) goto done;
++    if (FAILED(hr = IWICImagingFactory_CreateFormatConverter(factory, &conv))) goto done;
++    if (FAILED(hr = IWICFormatConverter_Initialize(conv, (IWICBitmapSource *)frame,
++            &svg_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom)))
++        goto done;
++    if (FAILED(hr = IWICFormatConverter_GetSize(conv, &iw, &ih)) || !iw || !ih || iw > 4096 || ih > 4096)
++        goto done;
++    if (!(bgra = malloc((size_t)iw * ih * 4))) goto done;
++    if (FAILED(hr = IWICFormatConverter_CopyPixels(conv, NULL, iw * 4, iw * ih * 4, bgra)))
++    {
++        free(bgra);
++        bgra = NULL;
++        goto done;
++    }
++    src->bgra = bgra;
++    src->iw = iw;
++    src->ih = ih;
++
++done:
++    if (conv) IWICFormatConverter_Release(conv);
++    if (frame) IWICBitmapFrameDecode_Release(frame);
++    if (decoder) IWICBitmapDecoder_Release(decoder);
++    if (wic_stream) IWICStream_Release(wic_stream);
++    if (factory) IWICImagingFactory_Release(factory);
++    free(raw);
++    return (src->bgra != NULL);
++}
++
++static void svg_append_sanitized_clip_xml(struct svg_str_buf *sb, const char *body, size_t len)
++{
++    const char *p = body, *end = body + len;
++    while (p < end)
++    {
++        if (*p != '<')
++        {
++            const char *t = p;
++            while (p < end && *p != '<') ++p;
++            svg_sb_append_n(sb, t, (size_t)(p - t));
++            continue;
++        }
++        if (p + 1 < end && (p[1] == '/' || p[1] == '!' || p[1] == '?'))
++        {
++            const char *t = p;
++            while (p < end && *p != '>') ++p;
++            if (p < end) ++p;
++            svg_sb_append_n(sb, t, (size_t)(p - t));
++            continue;
++        }
++        const char *tag_s = p++;
++        while (p < end && !isspace((unsigned char)*p) && *p != '/' && *p != '>') ++p;
++        svg_sb_append_n(sb, tag_s, (size_t)(p - tag_s));
++
++        while (p < end && *p != '>')
++        {
++            const char *ws_s = p, *ns, *ne, *vs, *ve;
++            char aname[64];
++            BOOL drop;
++            while (p < end && isspace((unsigned char)*p)) ++p;
++            if (p >= end || *p == '>') break;
++            if (*p == '/') { svg_sb_append_n(sb, "/", 1); ++p; break; }
++            ns = p;
++            while (p < end && !isspace((unsigned char)*p) && *p != '=' && *p != '/' && *p != '>') ++p;
++            ne = p;
++            while (p < end && isspace((unsigned char)*p)) ++p;
++            if (p >= end || *p != '=')
++            {
++                svg_sb_append_n(sb, ws_s, (size_t)(p - ws_s));
++                continue;
++            }
++            ++p;
++            while (p < end && isspace((unsigned char)*p)) ++p;
++            vs = p;
++            if (p < end && (*p == '"' || *p == '\''))
++            {
++                char q = *p++;
++                while (p < end && *p != q) ++p;
++                if (p < end) ++p;
++            }
++            else
++            {
++                while (p < end && !isspace((unsigned char)*p) && *p != '/' && *p != '>') ++p;
++            }
++            ve = p;
++            svg_copy_attr(ns, (size_t)(ne - ns), aname, sizeof(aname));
++            drop = (!strcmp(aname, "style") || !strcmp(aname, "class") ||
++                    !strcmp(aname, "fill") || !strcmp(aname, "stroke") ||
++                    !strcmp(aname, "fill-opacity") || !strcmp(aname, "stroke-opacity") ||
++                    !strcmp(aname, "opacity") || !strcmp(aname, "stroke-width"));
++            if (!drop)
++                svg_sb_append_n(sb, ws_s, (size_t)(ve - ws_s));
++        }
++        if (p < end && *p == '>') { svg_sb_append_n(sb, ">", 1); ++p; }
++    }
++}
++
++static void svg_composite_rgba_over_bgra(unsigned char *dst_bgra, const unsigned char *src_rgba, size_t count)
++{
++    size_t i;
++    for (i = 0; i < count; ++i)
++    {
++        const unsigned char *s = src_rgba + i * 4;
++        unsigned char *d = dst_bgra + i * 4;
++        unsigned int a = s[3];
++        if (!a) continue;
++        if (a == 255)
++        {
++            d[0] = s[2];
++            d[1] = s[1];
++            d[2] = s[0];
++            d[3] = 255;
++        }
++        else
++        {
++            unsigned int sr = (s[0] * a + 127) / 255;
++            unsigned int sg = (s[1] * a + 127) / 255;
++            unsigned int sb = (s[2] * a + 127) / 255;
++            unsigned int inv = 255 - a;
++            d[0] = (unsigned char)(sb + (d[0] * inv + 127) / 255);
++            d[1] = (unsigned char)(sg + (d[1] * inv + 127) / 255);
++            d[2] = (unsigned char)(sr + (d[2] * inv + 127) / 255);
++            d[3] = (unsigned char)(a + (d[3] * inv + 127) / 255);
++        }
++    }
++}
++
++static void svg_sample_bilinear_bgra(const unsigned char *img, unsigned int iw, unsigned int ih,
++        float u, float v, float out_bgra[4])
++{
++    float fx = u - 0.5f, fy = v - 0.5f;
++    int x0, y0, x1, y1;
++    float wx, wy, w00, w10, w01, w11;
++    const unsigned char *p00, *p10, *p01, *p11;
++    int c;
++
++    if (fx < 0.0f) fx = 0.0f;
++    if (fy < 0.0f) fy = 0.0f;
++    if (fx > (float)(iw - 1)) fx = (float)(iw - 1);
++    if (fy > (float)(ih - 1)) fy = (float)(ih - 1);
++    x0 = (int)floorf(fx);
++    y0 = (int)floorf(fy);
++    x1 = (x0 + 1 < (int)iw) ? x0 + 1 : x0;
++    y1 = (y0 + 1 < (int)ih) ? y0 + 1 : y0;
++    wx = fx - (float)x0;
++    wy = fy - (float)y0;
++    w00 = (1.0f - wx) * (1.0f - wy);
++    w10 = wx * (1.0f - wy);
++    w01 = (1.0f - wx) * wy;
++    w11 = wx * wy;
++    p00 = img + ((size_t)y0 * iw + x0) * 4;
++    p10 = img + ((size_t)y0 * iw + x1) * 4;
++    p01 = img + ((size_t)y1 * iw + x0) * 4;
++    p11 = img + ((size_t)y1 * iw + x1) * 4;
++    for (c = 0; c < 4; ++c)
++        out_bgra[c] = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
++}
++
++static void svg_composite_image_item(struct svg_img_bundle *b, int draw_idx,
++        const float svg_to_px[6], float img_w, float img_h, float tx, float ty, float scale,
++        unsigned char *dst_bgra, unsigned int w, unsigned int h)
++{
++    struct svg_img_draw *dr = &b->draws[draw_idx];
++    struct svg_img_src *src;
++    float local[6], m[6], inv[6];
++    float cx[4], cy[4], fminx, fmaxx, fminy, fmaxy;
++    int bx0, by0, bx1, by1, i, bw, bh, px, py;
++    const struct svg_clip_def *mask_defs[16];
++    const struct svg_clip_ref *mask_refs[16];
++    int mask_count = 0;
++    unsigned char *clip_mask = NULL;
++
++    if (dr->src_idx < 0 || dr->src_idx >= b->src_count || dr->opacity <= 0.0f) return;
++    src = &b->srcs[dr->src_idx];
++    if (!svg_decode_img_src(src) || !src->iw || !src->ih) return;
++    if (dr->w <= 0.0f || dr->h <= 0.0f) return;
++
++    local[0] = dr->w / (float)src->iw;
++    local[1] = 0.0f;
++    local[2] = 0.0f;
++    local[3] = dr->h / (float)src->ih;
++    local[4] = dr->x;
++    local[5] = dr->y;
++    svg_xf_mul(m, dr->xform, local);
++    svg_xf_mul(m, svg_to_px, m);
++    if (!svg_xf_inv(inv, m)) return;
++
++    cx[0] = m[4];
++    cy[0] = m[5];
++    cx[1] = m[0] * src->iw + m[4];
++    cy[1] = m[1] * src->iw + m[5];
++    cx[2] = m[2] * src->ih + m[4];
++    cy[2] = m[3] * src->ih + m[5];
++    cx[3] = m[0] * src->iw + m[2] * src->ih + m[4];
++    cy[3] = m[1] * src->iw + m[3] * src->ih + m[5];
++    fminx = fmaxx = cx[0];
++    fminy = fmaxy = cy[0];
++    for (i = 1; i < 4; ++i)
++    {
++        if (cx[i] < fminx) fminx = cx[i];
++        if (cx[i] > fmaxx) fmaxx = cx[i];
++        if (cy[i] < fminy) fminy = cy[i];
++        if (cy[i] > fmaxy) fmaxy = cy[i];
++    }
++    bx0 = (int)floorf(fminx);
++    by0 = (int)floorf(fminy);
++    bx1 = (int)ceilf(fmaxx);
++    by1 = (int)ceilf(fmaxy);
++    if (bx0 < 0) bx0 = 0;
++    if (by0 < 0) by0 = 0;
++    if (bx1 > (int)w) bx1 = (int)w;
++    if (by1 > (int)h) by1 = (int)h;
++
++    for (i = 0; i < dr->clip_count; ++i)
++    {
++        int k;
++        struct svg_clip_def *cd = NULL;
++        for (k = 0; k < b->clip_count; ++k)
++        {
++            if (!strcmp(b->clips[k].id, dr->clips[i].id)) { cd = &b->clips[k]; break; }
++        }
++        if (!cd) continue;
++        if (cd->is_simple_rect && fabsf(dr->clips[i].xform[1]) < 1e-6f && fabsf(dr->clips[i].xform[2]) < 1e-6f &&
++            dr->clips[i].xform[0] > 0.0f && dr->clips[i].xform[3] > 0.0f)
++        {
++            float cm[6], rx0, ry0, rx1, ry1;
++            int ix0, iy0, ix1, iy1;
++            svg_xf_mul(cm, svg_to_px, dr->clips[i].xform);
++            rx0 = cm[0] * cd->rx + cm[4];
++            ry0 = cm[3] * cd->ry + cm[5];
++            rx1 = cm[0] * (cd->rx + cd->rw) + cm[4];
++            ry1 = cm[3] * (cd->ry + cd->rh) + cm[5];
++            ix0 = (int)floorf(rx0);
++            iy0 = (int)floorf(ry0);
++            ix1 = (int)ceilf(rx1);
++            iy1 = (int)ceilf(ry1);
++            if (ix0 > bx0) bx0 = ix0;
++            if (iy0 > by0) by0 = iy0;
++            if (ix1 < bx1) bx1 = ix1;
++            if (iy1 < by1) by1 = iy1;
++            if (fabsf(rx0 - roundf(rx0)) <= 0.02f && fabsf(ry0 - roundf(ry0)) <= 0.02f &&
++                fabsf(rx1 - roundf(rx1)) <= 0.02f && fabsf(ry1 - roundf(ry1)) <= 0.02f)
++                continue;
++        }
++        if (mask_count < 16)
++        {
++            mask_defs[mask_count] = cd;
++            mask_refs[mask_count] = &dr->clips[i];
++            ++mask_count;
++        }
++    }
++
++    if (bx0 >= bx1 || by0 >= by1) return;
++    bw = bx1 - bx0;
++    bh = by1 - by0;
++
++    if (mask_count > 0)
++    {
++        unsigned char *tmp_rgba = malloc((size_t)bw * bh * 4);
++        clip_mask = malloc((size_t)bw * bh);
++        if (tmp_rgba && clip_mask)
++        {
++            memset(clip_mask, 255, (size_t)bw * bh);
++            for (i = 0; i < mask_count; ++i)
++            {
++                struct svg_str_buf csb = {0};
++                char hdr[256];
++                float cm[6];
++                NSVGimage *cimg;
++                size_t k;
++
++                if (b->has_viewbox)
++                    snprintf(hdr, sizeof(hdr), "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"%g %g %g %g\" width=\"%g\" height=\"%g\">",
++                            b->vb_x, b->vb_y, b->vb_w, b->vb_h, img_w, img_h);
++                else
++                    snprintf(hdr, sizeof(hdr), "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%g\" height=\"%g\">", img_w, img_h);
++                svg_sb_append(&csb, hdr);
++                svg_xf_mul(cm, mask_refs[i]->xform, mask_defs[i]->def_xform);
++                snprintf(hdr, sizeof(hdr), "<g transform=\"matrix(%g %g %g %g %g %g)\" fill=\"#ffffff\" stroke=\"none\">",
++                        cm[0], cm[1], cm[2], cm[3], cm[4], cm[5]);
++                svg_sb_append(&csb, hdr);
++                svg_append_sanitized_clip_xml(&csb, mask_defs[i]->body_start, mask_defs[i]->body_len);
++                svg_sb_append(&csb, "</g></svg>");
++                if (!csb.oom && csb.data)
++                {
++                    cimg = nsvgParse(csb.data, "px", 96.0f);
++                    if (cimg)
++                    {
++                        NSVGrasterizer *rast;
++                        EnterCriticalSection(&svg_rast_cs);
++                        if (!svg_shared_rast) svg_shared_rast = nsvgCreateRasterizer();
++                        rast = svg_shared_rast;
++                        if (rast)
++                            nsvgRasterize(rast, cimg, tx - (float)bx0, ty - (float)by0, scale, tmp_rgba, bw, bh, bw * 4);
++                        LeaveCriticalSection(&svg_rast_cs);
++                        nsvgDelete(cimg);
++                        if (rast)
++                        {
++                            for (k = 0; k < (size_t)bw * bh; ++k)
++                                clip_mask[k] = (unsigned char)((clip_mask[k] * tmp_rgba[k * 4 + 3] + 127) / 255);
++                        }
++                    }
++                }
++                svg_sb_free(&csb);
++            }
++        }
++        free(tmp_rgba);
++    }
++
++    for (py = by0; py < by1; ++py)
++    {
++        unsigned char *drow = dst_bgra + (size_t)py * w * 4;
++        const unsigned char *mrow = clip_mask ? (clip_mask + (size_t)(py - by0) * bw) : NULL;
++        float sy = (float)py + 0.5f;
++        for (px = bx0; px < bx1; ++px)
++        {
++            unsigned int ca = mrow ? mrow[px - bx0] : 255u;
++            float sx = (float)px + 0.5f;
++            float u, v, smp[4], mul, sb, sg, sr, sa;
++            unsigned char *d;
++
++            if (!ca) continue;
++            u = inv[0] * sx + inv[2] * sy + inv[4];
++            v = inv[1] * sx + inv[3] * sy + inv[5];
++            if (u < 0.0f || v < 0.0f || u >= (float)src->iw || v >= (float)src->ih) continue;
++            svg_sample_bilinear_bgra(src->bgra, src->iw, src->ih, u, v, smp);
++            mul = ((float)ca / 255.0f) * dr->opacity;
++            sb = smp[0] * mul;
++            sg = smp[1] * mul;
++            sr = smp[2] * mul;
++            sa = smp[3] * mul;
++            if (sa <= 0.5f) continue;
++            d = drow + (size_t)px * 4;
++            if (sa >= 254.5f)
++            {
++                d[0] = (unsigned char)(sb > 255.0f ? 255.0f : sb + 0.5f);
++                d[1] = (unsigned char)(sg > 255.0f ? 255.0f : sg + 0.5f);
++                d[2] = (unsigned char)(sr > 255.0f ? 255.0f : sr + 0.5f);
++                d[3] = 255;
++            }
++            else
++            {
++                float inva = (255.0f - sa) / 255.0f;
++                float ob = sb + d[0] * inva;
++                float og = sg + d[1] * inva;
++                float or_ = sr + d[2] * inva;
++                float oa = sa + d[3] * inva;
++                d[0] = (unsigned char)(ob > 255.0f ? 255.0f : ob + 0.5f);
++                d[1] = (unsigned char)(og > 255.0f ? 255.0f : og + 0.5f);
++                d[2] = (unsigned char)(or_ > 255.0f ? 255.0f : or_ + 0.5f);
++                d[3] = (unsigned char)(oa > 255.0f ? 255.0f : oa + 0.5f);
++            }
++        }
++    }
++    free(clip_mask);
++}
++
++static BOOL svg_rasterize_layered(struct svg_doc *doc, float tx, float ty, float scale,
++        unsigned char *dst_bgra, unsigned int w, unsigned int h)
++{
++    struct svg_img_bundle *b = doc->img_bundle;
++    unsigned char *tmp_rgba;
++    float svg_to_px[6];
++    NSVGshape *s, *seg_head = NULL, *seg_tail = NULL;
++    float img_w = doc->image->width, img_h = doc->image->height;
++
++    if (img_w <= 0.0f || img_h <= 0.0f)
++    {
++        img_w = doc->viewport.width;
++        img_h = doc->viewport.height;
++    }
++    if (!(tmp_rgba = malloc((size_t)w * h * 4))) return FALSE;
++    memset(dst_bgra, 0, (size_t)w * h * 4);
++
++    if (b->has_viewbox && b->vb_w > 0.0f && b->vb_h > 0.0f)
++    {
++        float vb_s = fminf(img_w / b->vb_w, img_h / b->vb_h);
++        float vb_tx = -b->vb_x + (img_w - b->vb_w * vb_s) * 0.5f / vb_s;
++        float vb_ty = -b->vb_y + (img_h - b->vb_h * vb_s) * 0.5f / vb_s;
++        float ts = vb_s * scale;
++        svg_to_px[0] = ts; svg_to_px[1] = 0.0f;
++        svg_to_px[2] = 0.0f; svg_to_px[3] = ts;
++        svg_to_px[4] = vb_tx * ts + tx;
++        svg_to_px[5] = vb_ty * ts + ty;
++    }
++    else
++    {
++        svg_to_px[0] = scale; svg_to_px[1] = 0.0f;
++        svg_to_px[2] = 0.0f; svg_to_px[3] = scale;
++        svg_to_px[4] = tx; svg_to_px[5] = ty;
++    }
++
++    s = doc->image->shapes;
++    while (s)
++    {
++        BOOL is_marker = (!strncmp(s->id, "__se_img_", 9));
++        if (!is_marker)
++        {
++            if (!seg_head) seg_head = s;
++            seg_tail = s;
++            s = s->next;
++            continue;
++        }
++        if (seg_head)
++        {
++            NSVGshape *saved_next = seg_tail->next;
++            NSVGshape *saved_root = doc->image->shapes;
++            NSVGrasterizer *rast;
++            seg_tail->next = NULL;
++            doc->image->shapes = seg_head;
++            EnterCriticalSection(&svg_rast_cs);
++            if (!svg_shared_rast) svg_shared_rast = nsvgCreateRasterizer();
++            rast = svg_shared_rast;
++            if (rast)
++                nsvgRasterize(rast, doc->image, tx, ty, scale, tmp_rgba, w, h, w * 4);
++            LeaveCriticalSection(&svg_rast_cs);
++            seg_tail->next = saved_next;
++            doc->image->shapes = saved_root;
++            seg_head = seg_tail = NULL;
++            if (!rast) { free(tmp_rgba); return FALSE; }
++            svg_composite_rgba_over_bgra(dst_bgra, tmp_rgba, (size_t)w * h);
++        }
++        svg_composite_image_item(b, atoi(s->id + 9), svg_to_px, img_w, img_h, tx, ty, scale, dst_bgra, w, h);
++        s = s->next;
++    }
++    if (seg_head)
++    {
++        NSVGshape *saved_next = seg_tail->next;
++        NSVGshape *saved_root = doc->image->shapes;
++        NSVGrasterizer *rast;
++        seg_tail->next = NULL;
++        doc->image->shapes = seg_head;
++        EnterCriticalSection(&svg_rast_cs);
++        if (!svg_shared_rast) svg_shared_rast = nsvgCreateRasterizer();
++        rast = svg_shared_rast;
++        if (rast)
++            nsvgRasterize(rast, doc->image, tx, ty, scale, tmp_rgba, w, h, w * 4);
++        LeaveCriticalSection(&svg_rast_cs);
++        seg_tail->next = saved_next;
++        doc->image->shapes = saved_root;
++        if (!rast) { free(tmp_rgba); return FALSE; }
++        svg_composite_rgba_over_bgra(dst_bgra, tmp_rgba, (size_t)w * h);
++    }
++
++    free(tmp_rgba);
++    return TRUE;
++}
++
+ void d2d_svg_document_draw(ID2D1RenderTarget *rt, void *iface)
+ {
+     struct svg_doc *doc = unsafe_svg_doc(iface);
+@@ -556,9 +2022,16 @@
+     else
+     {
+         LONG misses;
++        if (!doc->img_checked)
++        {
++            doc->img_checked = TRUE;
++            if (svg_images_enabled && strstr(doc->xml, "<image"))
++                doc->img_bundle = svg_img_bundle_parse(doc->xml, doc->xml_len);
++        }
+         if (!doc->image)
+         {
+-            char *tmp = strdup(doc->xml);
++            const char *src_xml = doc->img_bundle ? doc->img_bundle->marked_xml : doc->xml;
++            char *tmp = strdup(src_xml);
+             if (tmp)
+             {
+                 doc->image = nsvgParse(tmp, "px", 96.0f);
+@@ -594,29 +2067,41 @@
+         pix->w = w;
+         pix->h = h;
+         pixels = pix->data;
+-        EnterCriticalSection(&svg_rast_cs);
+-        if (!svg_shared_rast)
+-            svg_shared_rast = nsvgCreateRasterizer();
+-        rast = svg_shared_rast;
+-        if (rast)
+-            nsvgRasterize(rast, doc->image, tx, ty, scale, pixels, w, h, w * 4);
+-        LeaveCriticalSection(&svg_rast_cs);
+-        if (!rast)
++
++        if (doc->img_bundle)
+         {
+-            d2d_svg_pixels_release(pix);
+-            return;
++            if (!svg_rasterize_layered(doc, tx, ty, scale, pixels, w, h))
++            {
++                d2d_svg_pixels_release(pix);
++                return;
++            }
+         }
+-
+-        /* RGBA straight -> BGRA premultiplied. */
+-        for (i = 0; i < w * h; ++i)
++        else
+         {
+-            unsigned char *p = pixels + i * 4;
+-            unsigned int r = p[0], g = p[1], b = p[2], a = p[3];
++            EnterCriticalSection(&svg_rast_cs);
++            if (!svg_shared_rast)
++                svg_shared_rast = nsvgCreateRasterizer();
++            rast = svg_shared_rast;
++            if (rast)
++                nsvgRasterize(rast, doc->image, tx, ty, scale, pixels, w, h, w * 4);
++            LeaveCriticalSection(&svg_rast_cs);
++            if (!rast)
++            {
++                d2d_svg_pixels_release(pix);
++                return;
++            }
+ 
+-            p[0] = (b * a + 127) / 255;
+-            p[1] = (g * a + 127) / 255;
+-            p[2] = (r * a + 127) / 255;
+-            p[3] = a;
++            /* RGBA straight -> BGRA premultiplied. */
++            for (i = 0; i < w * h; ++i)
++            {
++                unsigned char *p = pixels + i * 4;
++                unsigned int r = p[0], g = p[1], b = p[2], a = p[3];
++
++                p[0] = (b * a + 127) / 255;
++                p[1] = (g * a + 127) / 255;
++                p[2] = (r * a + 127) / 255;
++                p[3] = a;
++            }
+         }
+         if (svg_cache_enabled)
+             svg_cache_insert(doc->hash1, doc->hash2, doc->xml_len, w, h, 0.0f, 0.0f, doc->viewport, pix);
