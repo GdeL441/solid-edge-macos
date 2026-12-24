@@ -1,6 +1,7 @@
 /* Checks that the wrapper's fast paths give the same result as the plain OpenGL calls:
  *  - the depth read-back cache (MEMDC_GL_DEPTH_CACHE) after every way to change the depth buffer
  *  - depth copied into the window right after a present, as Solid Edge does before it draws a selection
+ *  - an anti-aliased framebuffer read back as Solid Edge does for the preview it saves in a file
  *  - the reused texture for glDrawPixels (MEMDC_GL_FAST_DRAWPIX) with state set that glDrawPixels must ignore
  * No Solid Edge needed: tests/run-cache-test.sh */
 #include <windows.h>
@@ -30,6 +31,7 @@ static void (APIENTRY *bind_framebuffer)(GLenum, GLuint);
 static void (APIENTRY *gen_renderbuffers)(GLsizei, GLuint *);
 static void (APIENTRY *bind_renderbuffer)(GLenum, GLuint);
 static void (APIENTRY *renderbuffer_storage)(GLenum, GLenum, GLsizei, GLsizei);
+static void (APIENTRY *renderbuffer_storage_ms)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
 static void (APIENTRY *framebuffer_renderbuffer)(GLenum, GLenum, GLenum, GLuint);
 static void (APIENTRY *blit_framebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 static int failures;
@@ -110,6 +112,49 @@ static void check_copied_depth(const char *what, GLbitfield mask, int front)
            ok ? "ok  " : "FAIL", what, behind[0], behind[1], behind[2], before[0], before[1], before[2]);
 }
 
+/* The order of Visual.dll for a preview: draw into a multisampled framebuffer object, copy it to a plain one, read that
+ * back. Solid Edge asks for up to 8 samples whatever the GPU can do. */
+static void check_preview(int samples)
+{
+    enum { W = 243, H = 178 };
+    static GLubyte got[(W * 3 + 3) / 4 * 4 * H];
+    const GLenum formats[2] = { 0x8058 /* GL_RGBA8 */, 0x88F0 /* GL_DEPTH24_STENCIL8 */ };
+    const int middle = H / 2 * ((W * 3 + 3) / 4 * 4) + W / 2 * 3;
+    GLuint fbo[2], rb[2];
+    GLint max = 0;
+    GLenum error;
+    int i, k, ok;
+    while (glGetError()) {}
+    glGetIntegerv(0x8D57 /* GL_MAX_SAMPLES */, &max);
+    gen_framebuffers(2, fbo);
+    for (i = 0; i < 2; i++)
+    {
+        gen_renderbuffers(2, rb);
+        bind_framebuffer(0x8D40, fbo[i]);
+        for (k = 0; k < 2; k++)
+        {
+            bind_renderbuffer(0x8D41, rb[k]);
+            if (i) renderbuffer_storage_ms(0x8D41, samples, formats[k], W, H);
+            else renderbuffer_storage(0x8D41, formats[k], W, H);
+            framebuffer_renderbuffer(0x8D40, k ? 0x821A /* GL_DEPTH_STENCIL_ATTACHMENT */ : 0x8CE0, 0x8D41, rb[k]);
+        }
+    }
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glColor3f(0, 1, 0); rectangle(0);
+    bind_framebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, fbo[0]);
+    bind_framebuffer(0x8CA8, fbo[1]);
+    blit_framebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    bind_framebuffer(0x8D40, fbo[0]);
+    glReadPixels(0, 0, W, H, 0x80E0 /* GL_BGR */, GL_UNSIGNED_BYTE, got);
+    bind_framebuffer(0x8D40, 0);
+    glColor3f(1, 1, 1);
+    error = glGetError();
+    ok = !error && !got[middle] && got[middle + 1] == 255 && !got[middle + 2];
+    failures += !ok;
+    printf("%s  preview, %2d samples asked, GPU limit %d %9s blue,green,red %d,%d,%d (expected 0,255,0), error %#x\n",
+           ok ? "ok  " : "FAIL", samples, max, "", got[middle], got[middle + 1], got[middle + 2], error);
+}
+
 static void check_drawpixels(const char *what)
 {
     static DWORD src[TILE * TILE], got[TILE * TILE];
@@ -170,6 +215,7 @@ int main(void)
     LOAD(gen_renderbuffers, "glGenRenderbuffers");
     LOAD(bind_renderbuffer, "glBindRenderbuffer");
     LOAD(renderbuffer_storage, "glRenderbufferStorage");
+    LOAD(renderbuffer_storage_ms, "glRenderbufferStorageMultisample");
     LOAD(framebuffer_renderbuffer, "glFramebufferRenderbuffer");
     LOAD(blit_framebuffer, "glBlitFramebuffer");
 #undef LOAD
@@ -223,6 +269,12 @@ int main(void)
         check_copied_depth("after SwapBuffers", cd, 0);
         check_copied_depth("with stencil, after glFlush", cd | GL_STENCIL_BUFFER_BIT, 1);
         check_copied_depth("with stencil, after SwapBuffers", cd | GL_STENCIL_BUFFER_BIT, 0);
+        if (renderbuffer_storage_ms)
+        {
+            check_preview(2);
+            check_preview(4);
+            check_preview(8);
+        }
     }
 
     glDisable(GL_DEPTH_TEST);

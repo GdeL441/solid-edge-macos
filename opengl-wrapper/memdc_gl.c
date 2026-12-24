@@ -283,6 +283,7 @@ static BOOL fast_render_keys = TRUE;
 static BOOL fast_drawpix = TRUE;
 static BOOL depth_cache = TRUE;
 static BOOL depth_copy_fix = TRUE;
+static BOOL samples_fix = TRUE;
 static int wmgl_coalesce_ms = 4;
 static volatile LONG perf_front_msg, perf_front_timer;   /* delayed front presents: after the message, by the timer */
 static volatile LONGLONG perf_front_wait_qpc, perf_front_wait_max;
@@ -9794,8 +9795,22 @@ static void handle_rb_storage(int v, GLenum target, GLenum ifmt, GLsizei w, GLsi
     r_RBStorage[v](target, ifmt, w, h);
 }
 
+/* Solid Edge takes the sample count from the display style (up to 8) and never asks for the limit. Apple GPUs may stop
+ * at 4: the call then fails, the framebuffer stays incomplete, and the preview is saved from memory that was never
+ * drawn to (magenta). */
+static GLsizei clamp_samples(GLsizei samples)
+{
+    GLint max = 0;
+    if (!samples_fix || samples <= 1) return samples;
+    r_glGetIntegerv(0x8D57 /* GL_MAX_SAMPLES */, &max);
+    if (max < 1 || samples <= max) return samples;
+    TRACE("glRenderbufferStorageMultisample: %d samples asked, %d possible\n", samples, max);
+    return max;
+}
+
 static void handle_rb_storage_ms(int v, GLenum target, GLsizei samples, GLenum ifmt, GLsizei w, GLsizei h)
 {
+    samples = clamp_samples(samples);
     if (is_scaled_ctx() && target == GL_RENDERBUFFER_)
     {
         struct gl_scale_state *st = cur_glstate();
@@ -9883,7 +9898,7 @@ static PROC fbo_scale_proc(const char *name, PROC p)
     static const PROC fn_FBRB[3]       = { (PROC)w_FBRB_core, (PROC)w_FBRB_arb, (PROC)w_FBRB_ext };
     static const PROC fn_FBTex2D[3]    = { (PROC)w_FBTex2D_core, (PROC)w_FBTex2D_arb, (PROC)w_FBTex2D_ext };
     int i;
-    if ((!vp_scale_half && !readpix_cache && !fast_bufregion && !fast_hilite && !depth_cache) || !p) return NULL;
+    if ((!vp_scale_half && !readpix_cache && !fast_bufregion && !fast_hilite && !depth_cache && !samples_fix) || !p) return NULL;
     for (i = 0; i < 3; i++)
     {
         char buf[64];
@@ -10089,6 +10104,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *fdp = getenv("MEMDC_GL_FAST_DRAWPIX");
         const char *dpc = getenv("MEMDC_GL_DEPTH_CACHE");
         const char *dcf = getenv("MEMDC_GL_DEPTH_COPY_FIX");
+        const char *spf = getenv("MEMDC_GL_SAMPLES_FIX");
         const char *wcms = getenv("MEMDC_GL_WMGL_COALESCE_MS");
         const char *hl = getenv("MEMDC_GL_HANGLOG");
         const char *dl = getenv("MEMDC_GL_DEBUG_LAYERED");
@@ -10133,6 +10149,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         fast_drawpix = !(fdp && *fdp == '0');
         depth_cache = !(dpc && *dpc == '0');
         depth_copy_fix = !(dcf && *dcf == '0');
+        samples_fix = !(spf && *spf == '0');
         if (wcms && *wcms)
         {
             int ms = atoi(wcms);
