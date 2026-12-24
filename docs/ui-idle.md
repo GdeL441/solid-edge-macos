@@ -103,7 +103,7 @@ Now the panel in the bar keeps its old picture (`WM_SETREDRAW`) from the first c
 is painted once. It ends as well when no message is waiting, and after 300 ms at the latest. `WM_SETREDRAW` makes the panel count as hidden, and
 Solid Edge looks at that when it lays out the bar, so its modules get the answer they would get otherwise. This is for
 `partDcx.dll` and `partDcxdm.dll` only. In a test program the bar is painted once at the new height instead of twice.
-**Not tried in Solid Edge yet.** `MEMDC_GL_PANEL_HOLD=0` switches it off. With the timeline on, the log says
+In Solid Edge on the Mac the bar is now painted once per change, mostly 30 to 110 ms after the first one. `MEMDC_GL_PANEL_HOLD=0` switches it off. With the timeline on, the log says
 `command bar painted once`.
 
 ## The start page (`opengl-wrapper/ui_web.h`)
@@ -118,7 +118,8 @@ wrapper is loaded, with a view that is never shown, and lets go of it 5 s after 
 uses the same folder and language as `jengine.dll`; otherwise the browser is not shared. Test program on Linux with
 Wine 11.23, the same WebView2 and Solid Edge's page: loaded 1.3 to 1.6 s after asking before, 0.5 to 0.7 s after.
 `MEMDC_GL_WEB_EARLY=0` switches it off. With the timeline on, the log says when the early browser was ready and when Solid Edge
-asked for it. **Not tried in Solid Edge yet.** `./opengl-wrapper/tests/run-ui-web-test.sh` runs the test program.
+asked for it. In Solid Edge on the Mac the browser is ready 5 to 8 seconds before the page asks
+for it, and the page comes up clearly sooner. `./opengl-wrapper/tests/run-ui-web-test.sh` runs the test program.
 
 The Discover tab next to it is a page on Siemens' site and is loaded when it is clicked. It is not changed by this.
 
@@ -140,7 +141,7 @@ The list under "Type to find tools" is Wine's autocomplete in `shell32.dll`. It 
 box is a rich edit control (`RichEdit50W`), which answers 0 in Wine, so the list was drawn in the System font: small, bold and
 not scaled for the screen. Now, each time the list is about to show, it gets a font made from the format of the text in the box,
 rows of that height, and room for about 32 characters. A list whose edit control has a font of its own is left alone.
-Checked with a test program on Linux with Wine 9.0 (`tests/ui_suggest_test.c`), not yet in Solid Edge.
+Checked with a test program on Linux with Wine 9.0 (`tests/ui_suggest_test.c`) and in Solid Edge on the Mac.
 `MEMDC_GL_SUGGEST_FONT=0` switches it off. With the timeline on, the log says `list of found tools: 24 pixel font`.
 
 ## Not solved by this
