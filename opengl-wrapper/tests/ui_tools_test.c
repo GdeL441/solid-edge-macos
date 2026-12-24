@@ -2,7 +2,8 @@
  * work area counts as on the screen. Run it with tests/run-ui-idle-test.sh. */
 #include "../ui_tools.h"
 
-static int failures, fired, fired_long, mode;
+static int failures, fired, fired_long, mode, wait_ms = 15;
+static BOOL lets_run;
 static HWND wnd;
 #define CHECK(cond) do { if (!(cond)) { failures++; printf("FAILED line %d: %s\n", __LINE__, #cond); } } while (0)
 
@@ -14,14 +15,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     {
         ui_tools_KillTimer(h, 1);
         if (mode == KILL_THEN_KILL) CHECK(!ui_tools_KillTimer(h, 1));
-        if (mode == RESTART) CHECK(ui_tools_SetTimer(h, 1, 15, NULL));
+        if (mode == RESTART) CHECK(ui_tools_SetTimer(h, 1, wait_ms, NULL));
         ui_tools_KillTimer(h, 2);
-        ui_tools_SetTimer(h, 2, 60, NULL);
+        ui_tools_SetTimer(h, 2, 100, NULL);
         return 0;
     }
     if (m == WM_TIMER)
     {
-        if (w == 1) { fired++; ui_tools_KillTimer(h, 1); }
+        if (w == 1) { fired++; if (!lets_run) ui_tools_KillTimer(h, 1); }
         if (w == 2) { fired_long++; ui_tools_KillTimer(h, 2); }
         return 0;
     }
@@ -81,6 +82,27 @@ int main(void)
     CHECK(fired <= 1 && fired_long == 1);                /* once after the last move, then no more */
     run(200, FALSE);
     CHECK(!fired && !fired_long);
+
+    for (wait_ms = 30; wait_ms <= 40; wait_ms += 10)     /* sketch commands and the measure tool */
+    {
+        run(200, FALSE);
+        run(1000, TRUE);
+        printf("%d ms timer: fired %d times\n", wait_ms, fired);
+        CHECK(fired >= 20);
+        run(200, FALSE);
+        CHECK(fired <= 1);
+    }
+    wait_ms = 50;                                        /* one that is not killed goes on at its own pace */
+    lets_run = TRUE;
+    { MSG m = { wnd, WM_MOUSEMOVE }; dispatch(&m); }
+    run(1000, FALSE);
+    printf("50 ms timer that runs on: fired %d times in 1 s\n", fired);
+    CHECK(fired >= 12 && fired <= 23);
+    lets_run = FALSE;
+    ui_tools_KillTimer(wnd, 1);
+    wait_ms = 15;
+    CHECK(ui_tools_has_commands(L"partDcx.dll", 11) && ui_tools_has_commands(L"i2d.dcx", 7) &&
+          ui_tools_has_commands(L"VWCMDS.DCX", 10) && !ui_tools_has_commands(L"control.dll", 11));
 
     mode = KILL_ONLY;                                    /* a kill that nothing takes back is carried out */
     ui_tools_SetTimer(wnd, 1, 15, NULL);

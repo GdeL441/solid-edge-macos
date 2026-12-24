@@ -59,6 +59,8 @@ static struct
     volatile LONG64 update_time;
 } ui_idle;
 
+static void (*ui_idle_waiting)(void);   /* called when the message loop is about to wait */
+
 static LONGLONG ui_idle_now(void)
 {
     LARGE_INTEGER q;
@@ -104,6 +106,7 @@ static BOOL WINAPI ui_idle_GetMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi)
     if (GetCurrentThreadId() == ui_idle.tid)
     {
         ui_idle.empty = NULL;
+        if (ui_idle_waiting) ui_idle_waiting();
         while (ui_idle.owed && !hwnd && !lo && !hi && ui_idle_function(__builtin_return_address(0)) == ui_idle.owed)
         {
             MSG next;
