@@ -22,7 +22,7 @@ python3 -I "$HERE/gen-def.py" "$WMGL_OPENGL" "$OUT/opengl32.def"
 cp -f "$WMGL_OPENGL" "$OUT/wmgl_opengl32.dll"
 
 "${CC_CMD[@]}" -O2 -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type -Wno-missing-field-initializers -shared \
-  -o "$OUT/opengl32.dll" "$HERE/memdc_gl.c" "$OUT/opengl32.def" -I"$HERE" \
+  -o "$OUT/opengl32.dll" "$HERE/memdc_gl.c" "$HERE/ui_pad_mac.c" "$OUT/opengl32.def" -I"$HERE" \
   -lgdi32 -luser32 -static-libgcc &
 pid_dll=$!
 # Test program (tests/run-memdc-test.sh)

@@ -34,9 +34,11 @@ static struct
     long got_age;
     UINT got_msg;
     char got_cls[48];
-    struct { LONGLONG t; const char *name; } gl;     /* the last OpenGL call seen */
+    /* The last OpenGL call seen. Timed with the processor's counter: there are thousands in a frame, and in Wine each
+     * QueryPerformanceCounter is a system call, which made the log itself cost milliseconds per frame. */
+    struct { unsigned long long t, start; const char *name; double per_ms; } gl;
     struct { double ms; const char *from, *to; void *pc; } gap[UI_TRACE_GAPS];
-    LONG gl_calls;
+    LONG gl_calls, gl_known;            /* known: queries answered without asking the driver */
     DWORD stacks[UI_TRACE_STACKS];
     int n_stacks;
     char buf[1 << 16];
@@ -229,14 +231,14 @@ static void ui_trace_done(BOOL empty)
 /* Between two presents: the longest stretches from one OpenGL call to the next. */
 static void ui_trace_gl(const char *name, void *pc)
 {
-    LONGLONG now;
+    unsigned long long now;
     double ms;
     int i, k;
 
     if (!ui_trace_here()) return;
-    now = ui_trace_now();
+    now = __rdtsc();
     ui_trace.gl_calls++;
-    if (ui_trace.gl.t && (ms = ui_trace_ms(now - ui_trace.gl.t)) >= 0.5)
+    if (ui_trace.gl.t && ui_trace.gl.per_ms > 0 && (ms = (double)(now - ui_trace.gl.t) / ui_trace.gl.per_ms) >= 0.5)
         for (i = 0; i < UI_TRACE_GAPS; i++)
             if (ms > ui_trace.gap[i].ms)
             {
@@ -253,7 +255,9 @@ static void ui_trace_gl(const char *name, void *pc)
 
 static void ui_trace_gl_report(void)
 {
+    double since = ui_trace_ms(ui_trace_now() - ui_trace.start);
     int i;
+    if (since > 10) ui_trace.gl.per_ms = (double)(__rdtsc() - ui_trace.gl.start) / since;
     if (ui_trace.gap[0].ms > 0)
     {
         ui_trace_line();
@@ -269,10 +273,11 @@ static void ui_trace_gl_report(void)
                           strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path,
                           (unsigned long long)((BYTE *)ui_trace.gap[i].pc - (BYTE *)mod));
         }
+        if (ui_trace.gl_known) ui_trace_text(" %ld queries answered from memory", ui_trace.gl_known);
         ui_trace_text("\n");
     }
     memset(ui_trace.gap, 0, sizeof(ui_trace.gap));
-    ui_trace.gl_calls = 0;
+    ui_trace.gl_calls = ui_trace.gl_known = 0;
 }
 
 static void ui_trace_present(void)
@@ -334,6 +339,7 @@ static void ui_trace_init(DWORD tid)
     if (!ui_trace.on || ui_trace.tid || !tid || !QueryPerformanceFrequency(&f)) return;
     ui_trace.freq = f.QuadPart;
     ui_trace.start = ui_trace.last_event = ui_trace_now();
+    ui_trace.gl.start = __rdtsc();
     ui_trace.tid = tid;
 }
 

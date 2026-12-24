@@ -152,15 +152,19 @@ static BOOL WINAPI ui_idle_GetMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi)
     return ui_idle.GetMessageW(msg, hwnd, lo, hi);
 }
 
+static BOOL (*ui_idle_hold)(void);        /* TRUE: put off all refreshes for now */
+
 /* Before a message is dispatched: is it one that Gecko or WebView2 sends to itself? */
 static BOOL ui_idle_internal(const MSG *msg, const void *caller)
 {
     char cls[40];
 
-    if (!ui_idle.quiet || !msg || !msg->hwnd || msg->message < WM_USER || GetCurrentThreadId() != ui_idle.tid ||
-        !ui_idle_ours(caller) || !GetClassNameA(msg->hwnd, cls, sizeof(cls)))
-        return FALSE;
-    return !strcmp(cls, "nsAppShell:EventWindowClass") || !strcmp(cls, "Chrome_MessageWindow");
+    if (!ui_idle.quiet || !msg || !msg->hwnd || GetCurrentThreadId() != ui_idle.tid || !ui_idle_ours(caller)) return FALSE;
+    if (ui_idle_hold && (msg->message >= WM_USER || msg->message == WM_PAINT || msg->message == WM_TIMER) && ui_idle_hold())
+        return TRUE;
+    if (msg->message < WM_USER || !GetClassNameA(msg->hwnd, cls, sizeof(cls))) return FALSE;
+    return !strcmp(cls, "nsAppShell:EventWindowClass") || !strcmp(cls, "Chrome_MessageWindow") ||
+           !strcmp(cls, "SEMacTrackpad");       /* ui_pad.h */
 }
 
 /* After it was dispatched: jengine looks at its own copy again to decide about the idle work. */

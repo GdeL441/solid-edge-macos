@@ -136,6 +136,8 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_WEB_EARLY=0` | Start the browser of the start page when Solid Edge asks for it, not while it is still loading |
 | `MEMDC_GL_SKETCH_HOOKS=1` | Let ole32 keep its message hooks while a sketch is open; every window message is then slower |
 | `MEMDC_GL_BAR_LATER=0` | Lay out the command bar before the box for a size opens, not after |
+| `MEMDC_GL_TRACKPAD=0` | No trackpad gestures in 3D views and drafts (two fingers pan, pinch zooms, three fingers turn; [docs/trackpad.md](docs/trackpad.md)) |
+| `MEMDC_GL_TRACKPAD_TWO`, `MEMDC_GL_TRACKPAD_THREE` | What two and three fingers do: `pan`, `turn` or `0` |
 | `MEMDC_GL_ONSCREEN_FIX=0` | Let Solid Edge rebuild the command bar window for each group of buttons, as it does by itself with a menu bar and a Dock |
 | `MEMDC_GL_FAST_APPBAR=0` | Disable fast-returning `SHAppBarMessage(ABM_GETSTATE/ABM_GETAUTOHIDEBAR)` in `ToolkitPro` |
 | `MEMDC_GL_FAST_HILITE=0` | Disable GPU stencil→`GL_TEXTURE_RECTANGLE` transfer and same-size `glCopyTexImage2D` reuse for 3D hover highlights (`2` forces it for any caller) |

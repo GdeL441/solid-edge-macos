@@ -452,6 +452,7 @@ static HWND se_main_root;
 #include "ui_ole.h"
 #include "ui_suggest.h"
 #include "ui_web.h"
+#include "ui_pad.h"
 #include "ui_trace_calls.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
@@ -2418,6 +2419,8 @@ struct rc_state
     GLuint stencil_mask_front, stencil_mask_back;
     BOOL front_dirty;
     GLuint draw_fbo, read_fbo;
+    GLuint array_buffer;         /* GL_ARRAY_BUFFER_BINDING, see tracked_array_buffer */
+    BOOL array_buffer_known;
     int attrib_depth;
     struct { GLbitfield mask; GLenum draw_buffer; GLenum read_buffer; GLuint fbo; } attribs[RC_ATTRIB_DEPTH];
     GLuint seed_tex, seed_fbo;   /* seed_memdc upload objects */
@@ -4757,9 +4760,90 @@ void APIENTRY glScissor(GLint x, GLint y, GLsizei w, GLsizei h)
     r_glScissor(x, y, w, h);
 }
 
+/* Visual.dll asks for GL_ARRAY_BUFFER_BINDING before every draw, about a thousand times in a frame of a larger part.
+ * WineMetalGL collects calls that return nothing and hands them over many at a time, but a question has to leave Windows
+ * code at once and takes the collected calls with it. The answer is known here: only glBindBuffer sets this binding.
+ * What else can change it (a deleted buffer, glPopClientAttrib) makes the next question go to the driver again.
+ * MEMDC_GL_QUERY_CACHE=0 always asks. */
+#define GL_ARRAY_BUFFER_          0x8892
+#define GL_ARRAY_BUFFER_BINDING_  0x8894
+static BOOL query_cache = TRUE;
+static void (APIENTRY *r_BindBuffer)(GLenum, GLuint);
+static void (APIENTRY *r_DeleteBuffers)(GLsizei, const GLuint *);
+static void (APIENTRY *r_PushClientAttribDefault)(GLbitfield);
+static void (APIENTRY *r_glPopClientAttrib)(void);
+
+static BOOL tracked_array_buffer(GLint *value)
+{
+    struct rc_state *rcs = query_cache ? cur_rc_state() : NULL;
+    if (!rcs || !rcs->array_buffer_known) return FALSE;
+    *value = (GLint)rcs->array_buffer;
+    return TRUE;
+}
+
+static void forget_array_buffer(void)
+{
+    struct rc_state *rcs = cur_rc_state();
+    if (rcs) rcs->array_buffer_known = FALSE;
+}
+
+static void APIENTRY my_BindBuffer(GLenum target, GLuint buffer)
+{
+    struct rc_state *rcs;
+    r_BindBuffer(target, buffer);
+    if (target != GL_ARRAY_BUFFER_ || !(rcs = cur_rc_state())) return;
+    rcs->array_buffer = buffer;
+    rcs->array_buffer_known = TRUE;
+}
+
+static void APIENTRY my_DeleteBuffers(GLsizei n, const GLuint *buffers)
+{
+    r_DeleteBuffers(n, buffers);
+    forget_array_buffer();
+}
+
+static void APIENTRY my_PushClientAttribDefault(GLbitfield mask)
+{
+    r_PushClientAttribDefault(mask);
+    forget_array_buffer();
+}
+
+void APIENTRY glPopClientAttrib(void)
+{
+    r_glPopClientAttrib();
+    forget_array_buffer();
+}
+
+static PROC buffer_proc(LPCSTR name, PROC p)
+{
+    if (!p || !query_cache) return NULL;
+    if (!strcmp(name, "glBindBuffer") || !strcmp(name, "glBindBufferARB"))
+    {
+        if (!r_BindBuffer) r_BindBuffer = (void *)p;
+        return (PROC)my_BindBuffer;
+    }
+    if (!strcmp(name, "glDeleteBuffers") || !strcmp(name, "glDeleteBuffersARB"))
+    {
+        if (!r_DeleteBuffers) r_DeleteBuffers = (void *)p;
+        return (PROC)my_DeleteBuffers;
+    }
+    if (!strcmp(name, "glPushClientAttribDefaultEXT"))
+    {
+        r_PushClientAttribDefault = (void *)p;
+        return (PROC)my_PushClientAttribDefault;
+    }
+    if (!strcmp(name, "glPopClientAttrib")) return (PROC)glPopClientAttrib;
+    return NULL;
+}
+
 void APIENTRY glGetIntegerv(GLenum pname, GLint *params)
 {
     if (ui_trace.on) ui_trace_gl("glGetIntegerv", __builtin_return_address(0));
+    if (pname == GL_ARRAY_BUFFER_BINDING_ && params && tracked_array_buffer(params))
+    {
+        if (ui_trace.on && ui_trace_here()) ui_trace.gl_known++;
+        return;
+    }
     r_glGetIntegerv(pname, params);
     if (params && is_scaled_ctx())
     {
@@ -8051,6 +8135,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     int was_click;
     if (hanglog_ms > 0) hanglog_alive();
     if (!ui_idle.tid && se_main_root) ui_idle.tid = GetWindowThreadProcessId(se_main_root, NULL);
+    if (!ui_pad.started && ui_pad_sheet.zoom && ui_idle.tid && GetCurrentThreadId() == ui_idle.tid) ui_pad_start();
     if (ui_trace.on)
     {
         ui_trace_init(ui_idle.tid);
@@ -8975,6 +9060,12 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
              _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"sheetvw.dvx", 11) == 0)
     {
         patch_sheetvw_module((HMODULE)data->Loaded.DllBase);
+        ui_pad_patch_sheet((HMODULE)data->Loaded.DllBase);
+    }
+    else if (data->Loaded.BaseDllName->Length == 8 * sizeof(wchar_t) &&
+             _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"view.dvx", 8) == 0)
+    {
+        ui_pad_patch((HMODULE)data->Loaded.DllBase);
     }
     else if (debug && data->Loaded.BaseDllName->Length == 9 * sizeof(wchar_t) &&
              _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"JUtil.dll", 9) == 0)
@@ -9109,6 +9200,8 @@ static void setup_trnsup_hook(void)
     int i;
     if (trn) patch_trnsup_module(trn);
     if (svw) patch_sheetvw_module(svw);
+    ui_pad_patch(GetModuleHandleW(L"view.dvx"));
+    ui_pad_patch_sheet(GetModuleHandleW(L"sheetvw.dvx"));
     if (jut) patch_jutil_hrerr(jut);
     if (ctl) patch_dwm_module(ctl);
     if (hbr) patch_dwm_module(hbr);
@@ -10343,6 +10436,10 @@ PROC WINAPI wglGetProcAddress(LPCSTR name)
         return (PROC)my_DrawRangeElements;
     }
     {
+        PROC buffer = buffer_proc(name, p);
+        if (buffer) return buffer;
+    }
+    {
         PROC draw = ext_draw_proc(name, p);
         if (draw) return draw;
     }
@@ -10377,6 +10474,7 @@ static BOOL load_real(HMODULE self)
     GET(r_glDrawBuffer, "glDrawBuffer");
     GET(r_glCopyPixels, "glCopyPixels");
     GET(r_glLogicOp, "glLogicOp");
+    GET(r_glPopClientAttrib, "glPopClientAttrib");
     GET(r_glBegin, "glBegin");
     GET(r_glEnable, "glEnable");
     GET(r_glDisable, "glDisable");
@@ -10466,6 +10564,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *vcl = getenv("MEMDC_GL_VIEW_COPY_LATER");
         const char *ttw = getenv("MEMDC_GL_TOOLTIP_WARM");
         const char *web = getenv("MEMDC_GL_WEB_EARLY");
+        const char *pad = getenv("MEMDC_GL_TRACKPAD");
         const char *fab = getenv("MEMDC_GL_FAST_APPBAR");
         const char *fhi = getenv("MEMDC_GL_FAST_HILITE");
         const char *fbr = getenv("MEMDC_GL_FAST_BUFREGION");
@@ -10474,6 +10573,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *fdp = getenv("MEMDC_GL_FAST_DRAWPIX");
         const char *dpc = getenv("MEMDC_GL_DEPTH_CACHE");
         const char *dcf = getenv("MEMDC_GL_DEPTH_COPY_FIX");
+        const char *qch = getenv("MEMDC_GL_QUERY_CACHE");
         const char *spf = getenv("MEMDC_GL_SAMPLES_FIX");
         const char *nwf = getenv("MEMDC_GL_NEW_WINDOW_FILL");
         const char *kfr = getenv("MEMDC_GL_KEEP_FRAMES");
@@ -10534,6 +10634,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_warm_init();
         ui_web.on = !(web && *web == '0');
         ui_web.log = ui_trace.on;
+        ui_pad.on = !(pad && *pad == '0');
+        ui_pad.log = ui_trace.on;
+        ui_pad.two = ui_pad_choice(getenv("MEMDC_GL_TRACKPAD_TWO"), UI_PAD_PAN);
+        ui_pad.three = ui_pad_choice(getenv("MEMDC_GL_TRACKPAD_THREE"), UI_PAD_TURN);
         fast_appbar = !(fab && *fab == '0');
         fast_hilite = (fhi && *fhi) ? atoi(fhi) : 1;
         fast_bufregion = !(fbr && *fbr == '0');
@@ -10542,6 +10646,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         fast_drawpix = !(fdp && *fdp == '0');
         depth_cache = !(dpc && *dpc == '0');
         depth_copy_fix = !(dcf && *dcf == '0');
+        query_cache = !(qch && *qch == '0');
         samples_fix = !(spf && *spf == '0');
         new_window_fill = !(nwf && *nwf == '0');
         if (kfr && *kfr) keep_frames = min(max(atoi(kfr), 0), 0xffff);
