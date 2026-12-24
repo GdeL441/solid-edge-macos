@@ -439,6 +439,7 @@ static DWORD wmgl_hook_tid;
 static HWND se_main_root;
 #include "ui_trace.h"
 #include "ui_idle.h"
+#include "ui_tools.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
 static volatile LONG wmgl_covers_dirty;
@@ -7931,7 +7932,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     const void *caller = __builtin_return_address(0);
     MSG grip, traced = { 0 }, *loop_msg = (MSG *)lpMsg;
     LRESULT ret;
-    BOOL internal;
+    BOOL internal, was_move;
     if (hanglog_ms > 0) hanglog_alive();
     if (!ui_idle.tid && se_main_root) ui_idle.tid = GetWindowThreadProcessId(se_main_root, NULL);
     if (ui_trace.on)
@@ -7957,7 +7958,9 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
         ensure_maxframe_hook(lpMsg ? lpMsg->hwnd : NULL);
     if (!mshtml_adj_patched && mshtml_loaded && mshtml_adj_fix && !process_exiting())
         patch_mshtml_adjacent_text();
+    was_move = ui_tools_begin(lpMsg);
     ret = (r_DispatchMessageW ? r_DispatchMessageW : DispatchMessageW)(lpMsg);
+    ui_tools_end(was_move);
     if (internal) ui_idle_dispatched(loop_msg, caller);
     wmgl_message_done();
     if (ui_trace.on) ui_trace_end(&traced);
@@ -8789,7 +8792,15 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
     {
         patch_dispatch_module((HMODULE)data->Loaded.DllBase);
         if (_wcsnicmp(data->Loaded.BaseDllName->Buffer, L"jengine.dll", 11) == 0)
+        {
             ui_idle_patch((HMODULE)data->Loaded.DllBase);
+            ui_tools_patch_onscreen((HMODULE)data->Loaded.DllBase);
+        }
+    }
+    if (data->Loaded.BaseDllName->Length == 9 * sizeof(wchar_t) &&
+        _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"acasm.dcx", 9) == 0)
+    {
+        ui_tools_patch_timers((HMODULE)data->Loaded.DllBase);
     }
     if ((data->Loaded.BaseDllName->Length == 11 * sizeof(wchar_t) &&
          _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"control.dll", 11) == 0) ||
@@ -8885,7 +8896,8 @@ static void setup_trnsup_hook(void)
     if (ctl) patch_dwm_module(ctl);
     if (hbr) patch_dwm_module(hbr);
     if (mfc) patch_dispatch_module(mfc);
-    if (jen) { patch_dispatch_module(jen); ui_idle_patch(jen); }
+    if (jen) { patch_dispatch_module(jen); ui_idle_patch(jen); ui_tools_patch_onscreen(jen); }
+    ui_tools_patch_timers(GetModuleHandleW(L"acasm.dcx"));
     if (GetModuleHandleW(L"mshtml.dll")) mshtml_loaded = TRUE;
     if (xul) { patch_xul_module(xul); patch_dispatch_module(xul); }
     if (url) patch_dispatch_module(url);
@@ -10138,6 +10150,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *idw = getenv("MEMDC_GL_IDLE_WALK");
         const char *idq = getenv("MEMDC_GL_IDLE_QUIET");
         const char *tui = getenv("MEMDC_GL_TRACE_UI");
+        const char *hvt = getenv("MEMDC_GL_HOVER_TIMER");
+        const char *osf = getenv("MEMDC_GL_ONSCREEN_FIX");
         const char *fab = getenv("MEMDC_GL_FAST_APPBAR");
         const char *fhi = getenv("MEMDC_GL_FAST_HILITE");
         const char *fbr = getenv("MEMDC_GL_FAST_BUFREGION");
@@ -10185,6 +10199,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_idle.walk = !(idw && *idw == '0');
         ui_idle.quiet = !(idq && *idq == '0');
         ui_trace.on = tui && *tui && *tui != '0';
+        ui_tools.timers = !(hvt && *hvt == '0');
+        ui_tools.onscreen = !(osf && *osf == '0');
+        ui_tools.log = ui_trace.on;
         fast_appbar = !(fab && *fab == '0');
         fast_hilite = (fhi && *fhi) ? atoi(fhi) : 1;
         fast_bufregion = !(fbr && *fbr == '0');
