@@ -7,5 +7,9 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 source "$HERE/../env.sh"
 mkdir -p "$HERE/out"
 x86_64-w64-mingw32-gcc -O2 -Wall -o "$HERE/out/ui_idle_test.exe" "$HERE/tests/ui_idle_test.c" -luser32 || exit 1
+x86_64-w64-mingw32-gcc -O2 -Wall -o "$HERE/out/ui_trace_test.exe" "$HERE/tests/ui_trace_test.c" -luser32 || exit 1
 cd "$HERE/out"
-WINEDEBUG=-all "$WINE" ui_idle_test.exe </dev/null
+rc=0
+WINEDEBUG=-all "$WINE" ui_idle_test.exe </dev/null || rc=1
+WINEDEBUG=-all "$WINE" ui_trace_test.exe </dev/null 2>/dev/null || rc=1
+exit $rc

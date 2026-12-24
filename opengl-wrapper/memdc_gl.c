@@ -435,6 +435,7 @@ static struct wmgl_view wmgl_views[MAX_WMGL_VIEWS];
 static HWINEVENTHOOK wmgl_win_hook;
 static DWORD wmgl_hook_tid;
 static HWND se_main_root;
+#include "ui_trace.h"
 #include "ui_idle.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
@@ -2097,6 +2098,7 @@ static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND h
         event != EVENT_OBJECT_LOCATIONCHANGE)
         return;
     if (is_wmgl_cover_hwnd(hwnd)) return;
+    if (ui_trace.on) ui_trace_window(event, hwnd);
     if (perf || perf_ui) InterlockedIncrement(&perf_wev_total);
 
     if (event == EVENT_OBJECT_FOCUS)
@@ -7925,11 +7927,17 @@ static void wmgl_message_done(void);
 static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
 {
     const void *caller = __builtin_return_address(0);
-    MSG grip, *loop_msg = (MSG *)lpMsg;
+    MSG grip, traced = { 0 }, *loop_msg = (MSG *)lpMsg;
     LRESULT ret;
     BOOL internal;
     if (hanglog_ms > 0) hanglog_alive();
     if (!ui_idle.tid && se_main_root) ui_idle.tid = GetWindowThreadProcessId(se_main_root, NULL);
+    if (ui_trace.on)
+    {
+        ui_trace_init(ui_idle.tid);
+        ui_trace_begin(lpMsg);
+    }
+    if (lpMsg) traced = *lpMsg;
     internal = ui_idle_internal(lpMsg, caller);
     if (sizegrip_fix && lpMsg && lpMsg->message == WM_NCLBUTTONDOWN && lpMsg->hwnd)
     {
@@ -7950,6 +7958,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     ret = (r_DispatchMessageW ? r_DispatchMessageW : DispatchMessageW)(lpMsg);
     if (internal) ui_idle_dispatched(loop_msg, caller);
     wmgl_message_done();
+    if (ui_trace.on) ui_trace_end(&traced);
     if (hanglog_ms > 0) hanglog_alive();
     return ret;
 }
@@ -9198,6 +9207,13 @@ static void perf_tick(void)
 }
 
 static LARGE_INTEGER last_wmgl_swap;
+static BOOL trace_swap(HDC dc)
+{
+    BOOL ret = r_SwapBuffers(dc);
+    if (ui_trace.on) ui_trace_present();
+    return ret;
+}
+
 static UINT_PTR wmgl_front_timer_id;
 static HDC wmgl_pending_dc;
 static LARGE_INTEGER wmgl_pending_since;
@@ -9221,7 +9237,7 @@ static void wmgl_flush_pending_front(void)
         front_dirty = FALSE;
         if (dc)
         {
-            r_SwapBuffers(dc);
+            trace_swap(dc);
             QueryPerformanceCounter(&last_wmgl_swap);
         }
     }
@@ -9371,12 +9387,12 @@ static BOOL wmgl_show_delayed_front(volatile LONG *perf_count)
         if (wait > perf_front_wait_max) InterlockedExchange64(&perf_front_wait_max, wait);
         InterlockedIncrement(&perf_wmgl_front_swap);
         QueryPerformanceCounter(&t0);
-        r_SwapBuffers(dc);
+        trace_swap(dc);
         QueryPerformanceCounter(&t1);
         InterlockedExchangeAdd64(&perf_wmgl_fswap_qpc, t1.QuadPart - t0.QuadPart);
     }
     else
-        r_SwapBuffers(dc);
+        trace_swap(dc);
     return TRUE;
 }
 
@@ -9438,7 +9454,7 @@ BOOL WINAPI wglSwapBuffers(HDC hdc)
     }
     rpix_invalidate_default_fb();
     depth_mark_dirty(TRUE, 0);
-    return r_SwapBuffers(hdc);
+    return trace_swap(hdc);
 }
 
 static void wmgl_present_or_flush(BOOL want_finish)
@@ -9479,12 +9495,12 @@ static void wmgl_present_or_flush(BOOL want_finish)
                     LARGE_INTEGER t0, t1;
                     InterlockedIncrement(&perf_wmgl_front_swap);
                     QueryPerformanceCounter(&t0);
-                    r_SwapBuffers(dc);
+                    trace_swap(dc);
                     QueryPerformanceCounter(&t1);
                     InterlockedExchangeAdd64(&perf_wmgl_fswap_qpc, t1.QuadPart - t0.QuadPart);
                 }
                 else
-                    r_SwapBuffers(dc);
+                    trace_swap(dc);
             }
             else r_glFlush();
             if (want_finish && !fast_finish) r_glFinish();
@@ -10096,6 +10112,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *idp = getenv("MEMDC_GL_IDLE_PEEK");
         const char *idw = getenv("MEMDC_GL_IDLE_WALK");
         const char *idq = getenv("MEMDC_GL_IDLE_QUIET");
+        const char *tui = getenv("MEMDC_GL_TRACE_UI");
         const char *fab = getenv("MEMDC_GL_FAST_APPBAR");
         const char *fhi = getenv("MEMDC_GL_FAST_HILITE");
         const char *fbr = getenv("MEMDC_GL_FAST_BUFREGION");
@@ -10141,6 +10158,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_idle.peek = !(idp && *idp == '0');
         ui_idle.walk = !(idw && *idw == '0');
         ui_idle.quiet = !(idq && *idq == '0');
+        ui_trace.on = tui && *tui && *tui != '0';
         fast_appbar = !(fab && *fab == '0');
         fast_hilite = (fhi && *fhi) ? atoi(fhi) : 1;
         fast_bufregion = !(fbr && *fbr == '0');

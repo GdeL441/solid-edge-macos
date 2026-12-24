@@ -1,7 +1,9 @@
 # Why the Interface Reacts Late, and What Changed
 
 As of 2026-12-24, MetalSharp Wine 17.0. Read from the code of `jengine.dll` and one 30 s profile from the Mac (23 December).
-**The effect inside Solid Edge has not been measured yet**: the times below come from a test program on Linux with Wine 9.0.
+The times below come from a test program on Linux with Wine 9.0. In Solid Edge on the Mac (24 December, `perf5` lines) the
+refresh now takes about 1 to 4 % of the time while working, but **the hover highlight felt just as late as before**: the
+refresh was a real cost, not the reason for that delay.
 
 ## Cause
 
@@ -34,3 +36,9 @@ No Solid Edge file is changed; the wrapper redirects imports of `jengine.dll` in
 
 - Creating the windows of a command bar, up to half a second for some commands.
 - Enhanced tooltips: loading one blocks the interface for up to 0.7 s. `SE_ENHANCED_TOOLTIPS=0` gives plain ones.
+
+## Timeline: `MEMDC_GL_TRACE_UI=1`
+
+Off by default. Writes `ui` lines to `logs/start.log` for the UI thread: each message that took 5 ms or more or showed a
+picture, how long it had waited in the queue, windows created or shown meanwhile, and idle work between messages. `@7` is a
+call stack, printed in full once. Nothing is suspended or sampled. Key presses appear without the key.

@@ -13,6 +13,7 @@
 #ifndef UI_IDLE_H
 #define UI_IDLE_H
 
+#include "ui_trace.h"
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,7 +107,10 @@ static BOOL WINAPI ui_idle_GetMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi)
         while (ui_idle.owed && !hwnd && !lo && !hi && ui_idle_function(__builtin_return_address(0)) == ui_idle.owed)
         {
             MSG next;
-            if (MsgWaitForMultipleObjectsEx(0, NULL, UI_IDLE_QUIET_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_TIMEOUT)
+            LONGLONG since = ui_trace.on ? ui_trace_wait_begin() : 0;
+            DWORD got = MsgWaitForMultipleObjectsEx(0, NULL, UI_IDLE_QUIET_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            ui_trace_wait_end(since);
+            if (got == WAIT_TIMEOUT)
             {
                 ui_idle.owed = 0;
                 InterlockedIncrement(&ui_idle.late);
@@ -118,6 +122,13 @@ static BOOL WINAPI ui_idle_GetMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi)
             /* also answers messages sent by other threads, after which there may be nothing left */
             if (ui_idle.PeekMessageW(&next, NULL, 0, 0, PM_NOREMOVE)) break;
         }
+    }
+    if (ui_trace.on)
+    {
+        LONGLONG since = ui_trace_wait_begin();
+        BOOL ret = ui_idle.GetMessageW(msg, hwnd, lo, hi);
+        ui_trace_wait_end(since);
+        return ret;
     }
     return ui_idle.GetMessageW(msg, hwnd, lo, hi);
 }
