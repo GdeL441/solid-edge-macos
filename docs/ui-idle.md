@@ -92,6 +92,20 @@ done before). In Solid Edge on the Mac the page was ready after 278 ms; starting
 interface's time while nobody was using it, and the tooltips looked fine. `MEMDC_GL_TOOLTIP_WARM=0` switches it off, and so do plain tooltips. With the
 timeline on, the log has `tooltip page` lines.
 
+## The command bar of a part command (`opengl-wrapper/ui_panel.h`)
+
+When the distance of an Extrude goes to the other side of the sketch, `partDcx.dll` adds or removes a group (Thin Wall) and
+the whole bar flickered. In a timeline of 24 December `control.dll` paints the bar at its old height, three times if a group is
+added and with a scroll bar because it no longer fits. The message that resizes the window is only posted; it comes 40 ms
+after the last of these paints, and everything is painted again. From the first change to the last paint it took 0.1 to 0.2 s.
+
+Now the panel in the bar keeps its old picture (`WM_SETREDRAW`) from the first change until that message has been handled, and
+is painted once. It ends as well when no message is waiting, and after 300 ms at the latest. `WM_SETREDRAW` makes the panel count as hidden, and
+Solid Edge looks at that when it lays out the bar, so its modules get the answer they would get otherwise. This is for
+`partDcx.dll` and `partDcxdm.dll` only. In a test program the bar is painted once at the new height instead of twice.
+**Not tried in Solid Edge yet.** `MEMDC_GL_PANEL_HOLD=0` switches it off. With the timeline on, the log says
+`command bar painted once`.
+
 ## Window messages in an open sketch (`opengl-wrapper/ui_ole.h`)
 
 A sketch is an in-place active OLE object, and for as long as it is open `ole32.dll` keeps two message hooks on the thread of

@@ -12,6 +12,7 @@ x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_tools_tes
 x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_bar_test.exe" "$HERE/tests/ui_bar_test.c" -luser32 || exit 1
 x86_64-w64-mingw32-gcc -O2 -Wall -o "$HERE/out/ui_hole_test.exe" "$HERE/tests/ui_hole_test.c" || exit 1
 x86_64-w64-mingw32-gcc -O2 -Wall -o "$HERE/out/ui_echo_test.exe" "$HERE/tests/ui_echo_test.c" -luser32 -lgdi32 || exit 1
+x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_panel_test.exe" "$HERE/tests/ui_panel_test.c" -luser32 -lgdi32 || exit 1
 x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_post_test.exe" "$HERE/tests/ui_post_test.c" -luser32 -lgdi32 || exit 1
 x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_warm_test.exe" "$HERE/tests/ui_warm_test.c" -luser32 -lole32 -ladvapi32 || exit 1
 x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_ole_test.exe" "$HERE/tests/ui_ole_test.c" -luser32 -lole32 || exit 1
@@ -22,6 +23,7 @@ WINEDEBUG=-all "$WINE" ui_trace_test.exe </dev/null 2>/dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_tools_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_bar_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_echo_test.exe </dev/null || rc=1
+WINEDEBUG=-all "$WINE" ui_panel_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_post_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_ole_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_hole_test.exe \

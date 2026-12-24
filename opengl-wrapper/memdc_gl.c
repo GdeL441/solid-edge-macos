@@ -446,6 +446,7 @@ static HWND se_main_root;
 #include "ui_bar.h"
 #include "ui_hole.h"
 #include "ui_echo.h"
+#include "ui_panel.h"
 #include "ui_post.h"
 #include "ui_warm.h"
 #include "ui_ole.h"
@@ -8032,6 +8033,12 @@ static HWND size_grip_frame(HWND hwnd, WPARAM hit)
 
 static void wmgl_message_done(void);
 
+static void ui_message_loop_waits(void)
+{
+    ui_bar_idle();
+    ui_panel_idle();
+}
+
 static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
 {
     const void *caller = __builtin_return_address(0);
@@ -8073,6 +8080,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     was_click = ui_bar_begin(lpMsg);
     ret = (r_DispatchMessageW ? r_DispatchMessageW : DispatchMessageW)(lpMsg);
     ui_bar_end(was_click);
+    if (!process_exiting()) ui_panel_end(&traced);
     ui_tools_end(was_move);
     if (internal) ui_idle_dispatched(loop_msg, caller);
     wmgl_message_done();
@@ -8997,6 +9005,9 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
     }
     if (ui_tools_has_commands(data->Loaded.BaseDllName->Buffer, data->Loaded.BaseDllName->Length / sizeof(wchar_t)))
         ui_tools_patch_timers((HMODULE)data->Loaded.DllBase);
+    if (data->Loaded.BaseDllName->Length >= 11 * sizeof(wchar_t) &&
+        _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"partDcx", 7) == 0)      /* partDcx.dll, partDcxdm.dll */
+        ui_panel_patch((HMODULE)data->Loaded.DllBase);
     if (data->Loaded.BaseDllName->Length == 7 * sizeof(wchar_t) &&
         _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"i2d.dcx", 7) == 0)
     {
@@ -9103,6 +9114,8 @@ static void setup_trnsup_hook(void)
         for (i = 0; i < (int)(sizeof(cmds) / sizeof(cmds[0])); i++) ui_tools_patch_timers(GetModuleHandleW(cmds[i]));
     }
     ui_bar_patch(GetModuleHandleW(L"i2d.dcx"));
+    ui_panel_patch(GetModuleHandleW(L"partDcx.dll"));
+    ui_panel_patch(GetModuleHandleW(L"partDcxdm.dll"));
     ui_calls_patch(xtp);
     ui_calls_patch(mfc);
     ui_calls_patch(ctl);
@@ -10438,6 +10451,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *hvt = getenv("MEMDC_GL_HOVER_TIMER");
         const char *osf = getenv("MEMDC_GL_ONSCREEN_FIX");
         const char *blt = getenv("MEMDC_GL_BAR_LATER");
+        const char *pnh = getenv("MEMDC_GL_PANEL_HOLD");
         const char *skh = getenv("MEMDC_GL_SKETCH_HOOKS");
         const char *hod = getenv("MEMDC_GL_HOLE_DELAY");
         const char *sha = getenv("MEMDC_GL_SHOW_AGAIN");
@@ -10501,7 +10515,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_trace_calls = ui_calls_loop;
         if (hod && *hod) ui_hole.ms = atoi(hod);
         ui_bar.on = !(blt && *blt == '0');
-        ui_idle_waiting = ui_bar_idle;
+        ui_panel.on = !(pnh && *pnh == '0');
+        ui_panel.log = ui_trace.on;
+        ui_idle_waiting = ui_message_loop_waits;
         ui_warm.on = !(ttw && *ttw == '0');
         ui_warm.log = ui_trace.on;
         ui_warm_init();
