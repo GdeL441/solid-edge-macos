@@ -139,21 +139,14 @@ static double ui_pad_now(void)
     return (double)t.QuadPart / f.QuadPart;
 }
 
-static BOOL ui_pad_is_view(HWND hwnd)
-{
-    LONG i, n = min(ui_pad.nviews, UI_PAD_VIEWS);
-    for (i = 0; hwnd && i < n; i++)
-        if (ui_pad.views[i] == hwnd) return IsWindowEnabled(GetAncestor(hwnd, GA_ROOT));
-    return FALSE;
-}
-
+/* By class, so that the first gesture in a window that has just opened counts, before the window has seen any message. */
 static int ui_pad_kind(HWND hwnd)
 {
-    char cls[16];
+    char cls[32];
 
-    if (ui_pad_is_view(hwnd)) return UI_PAD_VIEW;
-    if (ui_pad_sheet.zoom && hwnd && GetClassNameA(hwnd, cls, sizeof(cls)) && !strcmp(cls, "SheetClient") &&
-        IsWindowEnabled(GetAncestor(hwnd, GA_ROOT))) return UI_PAD_SHEET;
+    if (!hwnd || !GetClassNameA(hwnd, cls, sizeof(cls)) || !IsWindowEnabled(GetAncestor(hwnd, GA_ROOT))) return UI_PAD_OTHER;
+    if (ui_pad.view_proc && !strcmp(cls, "Jupiter 3D View")) return UI_PAD_VIEW;       /* view.dvx */
+    if (ui_pad_sheet.zoom && !strcmp(cls, "SheetClient")) return UI_PAD_SHEET;
     return UI_PAD_OTHER;
 }
 
@@ -412,24 +405,12 @@ static void ui_pad_start(void)
     else ui_pad.started = -1;
 }
 
-static void ui_pad_seen(HWND hwnd)
-{
-    LONG i, n = ui_pad.nviews;
-
-    for (i = 0; i < n; i++) if (ui_pad.views[i] == hwnd) return;
-    for (i = 0; i < n; i++) if (!IsWindow(ui_pad.views[i])) break;
-    if (i == UI_PAD_VIEWS) return;
-    ui_pad.views[i] = hwnd;
-    if (i == n) InterlockedIncrement(&ui_pad.nviews);
-    ui_pad_start();
-}
-
 /* A real move of the mouse has no middle button in it and would end the drag of the fingers. */
 static BOOL ui_pad_foreign_move(UINT msg) { return msg == WM_MOUSEMOVE && ui_pad.dragging && !ui_pad.own; }
 
 static LONG WINAPI ui_pad_view_can(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, DWORD flags)
 {
-    ui_pad_seen(hwnd);
+    ui_pad_start();                         /* normally the message loop has done that */
     if (ui_pad_foreign_move(msg)) return E_NOTIMPL;
     return ui_pad.view_can(hwnd, msg, wp, lp, flags);
 }
@@ -440,7 +421,6 @@ static LONG WINAPI ui_pad_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, D
     BYTE before[UI_PAD_CAMERA];
     LONG ret;
 
-    ui_pad_seen(hwnd);
     if (ui_pad_foreign_move(msg)) return E_NOTIMPL;
     if (msg != WM_MOUSEWHEEL || !ui_pad.moving || ui_pad.moved || !camera)
         return ui_pad.view_proc(hwnd, msg, wp, lp, flags, context, camera, changed, b, c, d);

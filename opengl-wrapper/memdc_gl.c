@@ -454,6 +454,7 @@ static HWND se_main_root;
 #include "ui_web.h"
 #include "ui_pad.h"
 #include "ui_trace_calls.h"
+#include "gl_thread.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
 static volatile LONG wmgl_covers_dirty;
@@ -8135,7 +8136,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     int was_click;
     if (hanglog_ms > 0) hanglog_alive();
     if (!ui_idle.tid && se_main_root) ui_idle.tid = GetWindowThreadProcessId(se_main_root, NULL);
-    if (!ui_pad.started && ui_pad_sheet.zoom && ui_idle.tid && GetCurrentThreadId() == ui_idle.tid) ui_pad_start();
+    if (!ui_pad.started && ui_idle.tid && GetCurrentThreadId() == ui_idle.tid) ui_pad_start();
     if (ui_trace.on)
     {
         ui_trace_init(ui_idle.tid);
@@ -10443,7 +10444,7 @@ PROC WINAPI wglGetProcAddress(LPCSTR name)
         PROC draw = ext_draw_proc(name, p);
         if (draw) return draw;
     }
-    return p;
+    return glt_proc(name, p);
 }
 
 /* ---- Loading ---- */
@@ -10675,6 +10676,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             fprintf(stderr, "memdc_gl: wmgl_opengl32.dll missing or incomplete\n");
             return FALSE;
         }
+        glt_init();
         check_wmgl_vp();
         setup_backend_hooks();
         setup_trnsup_hook();

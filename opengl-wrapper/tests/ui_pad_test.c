@@ -149,6 +149,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     int a = 0, b = 0, c = 0, d = 0;
     if (m == WM_NCHITTEST) return HTCLIENT;
+    if (m < WM_MOUSEFIRST || m > WM_MOUSELAST) return DefWindowProcW(h, m, w, l);      /* Solid Edge asks later than that */
     if (ui_pad_view_can(h, m, w, l, 0) != S_OK) return DefWindowProcW(h, m, w, l);
     ui_pad_view_proc(h, m, w, l, 0, NULL, &camera, &a, &b, &c, &d);
     return 0;
@@ -331,12 +332,12 @@ int main(int argc, char **argv)
     ui_pad.orient = visual_orient;
 
     wc.lpfnWndProc = view_proc;
-    wc.lpszClassName = L"TestView";
+    wc.lpszClassName = L"Jupiter 3D View";
     RegisterClassW(&wc);
     wc.lpfnWndProc = DefWindowProcW;
     wc.lpszClassName = L"TestOther";
     RegisterClassW(&wc);
-    view = CreateWindowExW(WS_EX_TOPMOST, L"TestView", L"", WS_POPUP | WS_VISIBLE, 100, 50, 400, 300, NULL, NULL, NULL, NULL);
+    view = CreateWindowExW(WS_EX_TOPMOST, L"Jupiter 3D View", L"", WS_POPUP | WS_VISIBLE, 100, 50, 400, 300, NULL, NULL, NULL, NULL);
     CreateWindowExW(WS_EX_TOPMOST, L"TestOther", L"", WS_POPUP | WS_VISIBLE, 600, 50, 100, 100, NULL, NULL, NULL, NULL);
     SendMessageW(view, WM_MOUSEMOVE, 0, 0);
     for (i = 0; i < 200 && !replaced; i++) pump(10);
@@ -434,7 +435,23 @@ int main(int argc, char **argv)
     contacts(NULL, NULL, 3, 0, 0);
     e = left(1, 0); e.at.x = 650; ok = !give(e); ok &= !give(left(6, 7)); ok &= !give(left(2, 0)); pump(20);
     check("three-finger drag of macOS over another window is left alone", ok && !downs);
-    contacts(NULL, NULL, 0, 0, 0);
+
+    /* a file has just been opened: its view has had no message yet that Solid Edge passes on */
+    {
+        HWND fresh = child(L"Jupiter 3D View", NULL, 0, 100, 50, 400, 300);
+        reset();
+        ok = WindowFromPoint(p) == fresh && give(left(1, 0));
+        for (i = 0; i < 10; i++) ok &= give(left(6, 7));
+        ok &= give(left(2, 0)); pump(40);
+        check("a view that has just opened: the first three-finger drag turns", ok && downs == 1 && ups == 1 && up_x == 40 + 70);
+        contacts(NULL, NULL, 0, 0, 0);
+        DestroyWindow(fresh);
+        fresh = child(L"Jupiter 3D View", NULL, 0, 100, 50, 400, 300);
+        reset();
+        ok = WindowFromPoint(p) == fresh && give(scroll(1, 5, 0)); ok &= give(scroll(4, 5, 0)); give(scroll(8, 0, 0)); pump(30);
+        check("a view that has just opened: the first two-finger pan pans", ok && camera.x == 10);
+        DestroyWindow(fresh);
+    }
 
     reset(); ui_pad.three = UI_PAD_PAN;
     give(fingers(3, 0.3, 0.5)); give(fingers(3, 0.4, 0.5)); give(fingers(0, 0, 0)); pump(30);

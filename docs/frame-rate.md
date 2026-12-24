@@ -14,6 +14,36 @@ per frame: the GPU is busy for 2.4 ms, WineMetalGL's core takes 4.3 ms (with its
 - **The log.** `MEMDC_GL_TRACE_UI=1` read the clock at each traced call, over 5,000 times per frame, and in Wine each
   `QueryPerformanceCounter` is a system call. It now reads the processor's counter for these. Frame times in older logs are too long.
 
+Measured in Solid Edge after these two (stats on, no trace): the same part went from about 75 to about 95 frames per second, light
+views run at 120. The largest model, about 2,500 draws and 32,000 calls, takes 16 to 18.6 ms (54 to 62 per second), half of it in
+WineMetalGL's core.
+
+## OpenGL next to Solid Edge
+
+Until then Solid Edge and WineMetalGL took turns on one thread, so their times added up. `opengl-wrapper/gl_thread.h` gives
+WineMetalGL a thread of its own: Solid Edge's thread writes its calls into a queue and goes on, the second thread carries them out in
+the same order. A call that returns something waits until the queue is empty, and so does `SwapBuffers`, so pictures do not come
+later than before. How it works and what is copied is described at the top of that file.
+
+- It changes one pointer of `winemetalgl.dll` in memory. It learns WineMetalGL's call numbers at the start and leaves everything as it
+  was when something looks unfamiliar (a line in `logs/start.log` then says so).
+- `MEMDC_GL_THREAD=0` turns it off. `MEMDC_GL_THREAD_LOG=1` writes per 120 frames: time per frame, time in OpenGL, how long and how
+  often Solid Edge waited, and the numbers of the calls it waited for. A call that shows up there often is worth a closer look.
+- Tests: `opengl-wrapper/tests/run-gl-thread-test.sh` compares pictures with the thread and without, and checks windows, contexts,
+  a second drawing thread and the end of the process.
+- In Linux Wine, with WineMetalGL's Windows half on top of Mesa's software OpenGL and an artificial 2.5 microseconds per draw, a
+  frame of 2,500 draws went from 16.9 to 12.0 ms. 6,000 random pictures were the same with the thread and without. (At
+  first about 1 in 1,500 differed. That was a fault in Mesa: after `glPopClientAttrib` it can go on reading the program's memory
+  although a buffer is bound. `opengl-wrapper/tests/gl_pop_client_mesa.c` shows it without Wine or the wrapper. WineMetalGL 4.9.1
+  sets its vertex input up again after that call.)
+- Drafts are drawn into a bitmap in memory and each drawing is read back at once, so there the UI thread would only wait. They
+  run on the UI thread as before (`glt_choose`). In the test a picture in memory took 2.8 ms without the thread, 3.9 ms through the
+  queue and 2.8 ms this way (`gl_thread_life_test.exe memory`).
+- Measured in Solid Edge, median per frame before and after: part with about 1,200 draws 10.5 to 9.1 ms (95 to 110 per second),
+  largest model with about 2,500 draws 16.9 to 12.7 ms (59 to 79 per second). About 280 questions per frame (`glGetIntegerv`,
+  `glIsTexture`, `glIsEnabled`, `glIsList`, `glGetDoublev`) still make Solid Edge wait for the queue, 4.9 and 8.4 ms per frame: the
+  next thing to look at.
+
 ## Measuring
 
 `WINEMETALGL_STATS=1 WINEMETALGL_LOG_FILE="$PWD/logs/frames.log" ./start.sh` writes one line per frame (interval, time in OpenGL,

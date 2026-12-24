@@ -46,6 +46,9 @@ With macOS's three-finger drag on, the left button goes down before the touches 
 macOS's MultitouchSupport library, as in the Middle Click app; that needs no permission. If exactly three are down over a 3D view, that
 press, the drag and the release are kept from Windows.
 
+A 3D view is recognised by its window class. Waiting until `view.dvx` asks about a message of the window made the first gesture after
+opening a file go to Windows, where a three-finger drag draws a selection box.
+
 Fractions of a pixel are kept, so slow movements are not lost. The momentum after lifting the fingers is ignored: the model stops.
 
 The sheet of a draft (`sheetvw.dvx`) works the same way: its wheel calls `Zoom` of `JSheetView::IJViewManipPaperImp` with steps of 1.25

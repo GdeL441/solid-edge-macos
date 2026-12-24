@@ -8,7 +8,6 @@
 #define UI_PAD_SUB       256                /* movement is added up in 1/256 pixel */
 #define UI_PAD_MAG       1000000            /* and the pinch in millionths */
 #define UI_PAD_TOUCH     4                  /* points on the screen per point on the pad, three fingers */
-#define UI_PAD_VIEWS     32
 #define UI_UNIX          __attribute__((sysv_abi))
 
 enum { UI_PAD_OFF, UI_PAD_PAN, UI_PAD_TURN };
@@ -65,8 +64,6 @@ struct ui_pad_state
     ui_pad_can_fn view_can;
     ui_pad_zoom_fn zoom;
     ui_pad_orient_fn orient;
-    HWND views[UI_PAD_VIEWS];               /* windows that Solid Edge treats as a 3D view */
-    volatile LONG nviews;
     volatile LONG started;                  /* 1 once, -1 failed */
     HWND window;                            /* gets the wake-ups, on the thread of the views */
 
