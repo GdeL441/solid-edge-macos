@@ -334,6 +334,7 @@ static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int 
             changed_dbuf = TRUE;
         }
     }
+    if (!save && (mask & GL_DEPTH_BUFFER_BIT)) wmgl_keep_copied_depth();
     p_BlitFramebuffer(sx, sy, sx + w, sy + h, dx, dy, dx + w, dy + h, mask, GL_NEAREST);
     if (!save)
     {

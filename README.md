@@ -135,9 +135,10 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_FAST_RENDER_KEYS=0` | Disable 25 ms `GetAsyncKeyState` caching in `render.dll` |
 | `MEMDC_GL_FAST_DRAWPIX=0` | Disable reusable-texture fast path for `glDrawPixels` (Dimension label / overlay lag fix) |
 | `MEMDC_GL_DEPTH_CACHE=0` | Disable full-viewport depth readback caching for `glReadPixels(GL_DEPTH_COMPONENT, GL_FLOAT)` |
+| `MEMDC_GL_DEPTH_COPY_FIX=0` | Do not keep depth that is copied into the window right after a present (a new selection then shows hidden faces and edges) |
 
 `./opengl-wrapper/tests/run-memdc-speed.sh` compares the bitmap transfers without starting Solid Edge.
-`./opengl-wrapper/tests/run-cache-test.sh` checks the depth cache and the fast `glDrawPixels`, `./d2d1-build/tests/run-svg-test.sh` the SVG icons.
+`./opengl-wrapper/tests/run-cache-test.sh` checks the depth cache, the depth copied for a selection and the fast `glDrawPixels`, `./d2d1-build/tests/run-svg-test.sh` the SVG icons.
 
 Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed). Re-running `./apply-config.sh` is an instant no-op when already up to date.
 

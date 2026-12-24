@@ -282,6 +282,7 @@ static BOOL xtp_fast_panel = TRUE;
 static BOOL fast_render_keys = TRUE;
 static BOOL fast_drawpix = TRUE;
 static BOOL depth_cache = TRUE;
+static BOOL depth_copy_fix = TRUE;
 static int wmgl_coalesce_ms = 4;
 static volatile LONG perf_front_msg, perf_front_timer;   /* delayed front presents: after the message, by the timer */
 static volatile LONGLONG perf_front_wait_qpc, perf_front_wait_max;
@@ -4456,6 +4457,22 @@ static int choose_memdc_format(HDC hdc, const PIXELFORMATDESCRIPTOR *want)
     return best;
 }
 
+/* Call before copying depth into the window's framebuffer. WineMetalGL drops the window's depth at every present: the
+ * first draw after it does not load the old depth. It forgets to cancel that when depth is copied in before that draw,
+ * so the copy is lost too. Solid Edge does just this for a selection (restore color and depth of the model, draw the
+ * highlight on top), and the highlight then showed the hidden faces and edges.
+ * A clear with the depth mask off changes no pixel but counts as that first draw. */
+static void wmgl_keep_copied_depth(void)
+{
+    struct gl_scale_state *st = cur_glstate();
+    GLint depth_mask = GL_TRUE;
+    if (!depth_copy_fix || !is_wmgl || (st && st->list_mode)) return;
+    r_glGetIntegerv(GL_DEPTH_WRITEMASK, &depth_mask);
+    if (depth_mask) r_glDepthMask(GL_FALSE);
+    r_glClear(GL_DEPTH_BUFFER_BIT);
+    if (depth_mask) r_glDepthMask(GL_TRUE);
+}
+
 #include "bufregion.c"
 #include "font_outlines.c"
 
@@ -4572,6 +4589,12 @@ static void APIENTRY my_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint s
             if (orig_sw == orig_dw) dx1 = dx0 + (sx1 - sx0);
             if (orig_sh == orig_dh) dy1 = dy0 + (sy1 - sy0);
         }
+    }
+    if (mask & GL_DEPTH_BUFFER_BIT)
+    {
+        GLint dfb = 0;
+        r_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &dfb);
+        if (!dfb) wmgl_keep_copied_depth();
     }
     if (perf)
     {
@@ -10041,6 +10064,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *frk = getenv("MEMDC_GL_FAST_RENDER_KEYS");
         const char *fdp = getenv("MEMDC_GL_FAST_DRAWPIX");
         const char *dpc = getenv("MEMDC_GL_DEPTH_CACHE");
+        const char *dcf = getenv("MEMDC_GL_DEPTH_COPY_FIX");
         const char *wcms = getenv("MEMDC_GL_WMGL_COALESCE_MS");
         const char *hl = getenv("MEMDC_GL_HANGLOG");
         const char *dl = getenv("MEMDC_GL_DEBUG_LAYERED");
@@ -10081,6 +10105,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         fast_render_keys = !(frk && *frk == '0');
         fast_drawpix = !(fdp && *fdp == '0');
         depth_cache = !(dpc && *dpc == '0');
+        depth_copy_fix = !(dcf && *dcf == '0');
         if (wcms && *wcms)
         {
             int ms = atoi(wcms);

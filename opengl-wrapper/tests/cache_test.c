@@ -1,5 +1,6 @@
 /* Checks that the wrapper's fast paths give the same result as the plain OpenGL calls:
  *  - the depth read-back cache (MEMDC_GL_DEPTH_CACHE) after every way to change the depth buffer
+ *  - depth copied into the window right after a present, as Solid Edge does before it draws a selection
  *  - the reused texture for glDrawPixels (MEMDC_GL_FAST_DRAWPIX) with state set that glDrawPixels must ignore
  * No Solid Edge needed: tests/run-cache-test.sh */
 #include <windows.h>
@@ -13,6 +14,7 @@
 /* gdi32's versions do not reach WineMetalGL; Solid Edge also uses the wgl ones */
 int  WINAPI wglChoosePixelFormat(HDC, const PIXELFORMATDESCRIPTOR *);
 BOOL WINAPI wglSetPixelFormat(HDC, int, const PIXELFORMATDESCRIPTOR *);
+BOOL WINAPI wglSwapBuffers(HDC);
 
 static UINT (APIENTRY *new_region)(GLenum);
 static void (APIENTRY *read_region)(GLuint, GLint, GLint, GLsizei, GLsizei);
@@ -23,6 +25,13 @@ static void (APIENTRY *draw_arrays_instanced)(GLenum, GLint, GLsizei, GLsizei);
 static void (APIENTRY *draw_elements_instanced)(GLenum, GLsizei, GLenum, const void *, GLsizei);
 static void (APIENTRY *clear_bufferfv)(GLenum, GLint, const GLfloat *);
 static void (APIENTRY *clear_bufferfi)(GLenum, GLint, GLfloat, GLint);
+static void (APIENTRY *gen_framebuffers)(GLsizei, GLuint *);
+static void (APIENTRY *bind_framebuffer)(GLenum, GLuint);
+static void (APIENTRY *gen_renderbuffers)(GLsizei, GLuint *);
+static void (APIENTRY *bind_renderbuffer)(GLenum, GLuint);
+static void (APIENTRY *renderbuffer_storage)(GLenum, GLenum, GLsizei, GLsizei);
+static void (APIENTRY *framebuffer_renderbuffer)(GLenum, GLenum, GLenum, GLuint);
+static void (APIENTRY *blit_framebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 static int failures;
 
 static void rectangle(float z)
@@ -54,6 +63,51 @@ static void check_depth(const char *what, float want)
     int ok = got > want - 0.001f && got < want + 0.001f;
     failures += !ok;
     printf("%s  depth after %-34s %.3f, expected %.3f\n", ok ? "ok  " : "FAIL", what, got, want);
+}
+
+/* The order of a selection: present, copy color and depth of the model from a framebuffer object, draw the highlight
+ * with the depth test on and the depth mask off. The model is a blue rectangle at depth 0.25. Of the highlight, the
+ * red rectangle behind it must stay hidden and the green one in front must show. */
+static void check_copied_depth(const char *what, GLbitfield mask, int front)
+{
+    GLuint fbo, rb[2];
+    GLubyte behind[4] = { 0 }, before[4] = { 0 };
+    int ok;
+    glDepthMask(GL_TRUE);
+    gen_framebuffers(1, &fbo);
+    gen_renderbuffers(2, rb);
+    bind_framebuffer(0x8D40 /* GL_FRAMEBUFFER */, fbo);
+    bind_renderbuffer(0x8D41 /* GL_RENDERBUFFER */, rb[0]);
+    renderbuffer_storage(0x8D41, 0x8058 /* GL_RGBA8 */, 400, 300);
+    framebuffer_renderbuffer(0x8D40, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, 0x8D41, rb[0]);
+    bind_renderbuffer(0x8D41, rb[1]);
+    renderbuffer_storage(0x8D41, 0x88F0 /* GL_DEPTH24_STENCIL8 */, 400, 300);
+    framebuffer_renderbuffer(0x8D40, 0x821A /* GL_DEPTH_STENCIL_ATTACHMENT */, 0x8D41, rb[1]);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glColor3f(0, 0, 1); rectangle(-0.5f);
+    bind_framebuffer(0x8D40, 0);
+
+    while (glGetError()) {}
+    glDrawBuffer(front ? GL_FRONT : GL_BACK);
+    glReadBuffer(front ? GL_FRONT : GL_BACK);
+    glColor3f(1, 1, 1); rectangle(0.9f);
+    if (front) glFlush(); else wglSwapBuffers(wglGetCurrentDC());
+    bind_framebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, fbo);
+    blit_framebuffer(0, 0, 400, 300, 0, 0, 400, 300, mask, GL_NEAREST);
+    bind_framebuffer(0x8CA8, 0);
+    glDepthMask(GL_FALSE);
+    glColor3f(1, 0, 0); rectangle(0.5f);
+    glReadPixels(20, 20, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, behind);
+    glColor3f(0, 1, 0); rectangle(-0.9f);
+    glReadPixels(20, 20, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, before);
+    glDepthMask(GL_TRUE);
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glColor3f(1, 1, 1);
+    ok = !glGetError() && behind[2] == 255 && !behind[0] && before[1] == 255 && !before[2];
+    failures += !ok;
+    printf("%s  copied depth, %-34s behind the model %d,%d,%d (expected 0,0,255), in front %d,%d,%d (expected 0,255,0)\n",
+           ok ? "ok  " : "FAIL", what, behind[0], behind[1], behind[2], before[0], before[1], before[2]);
 }
 
 static void check_drawpixels(const char *what)
@@ -111,6 +165,13 @@ int main(void)
     LOAD(draw_elements_instanced, "glDrawElementsInstanced");
     LOAD(clear_bufferfv, "glClearBufferfv");
     LOAD(clear_bufferfi, "glClearBufferfi");
+    LOAD(gen_framebuffers, "glGenFramebuffers");
+    LOAD(bind_framebuffer, "glBindFramebuffer");
+    LOAD(gen_renderbuffers, "glGenRenderbuffers");
+    LOAD(bind_renderbuffer, "glBindRenderbuffer");
+    LOAD(renderbuffer_storage, "glRenderbufferStorage");
+    LOAD(framebuffer_renderbuffer, "glFramebufferRenderbuffer");
+    LOAD(blit_framebuffer, "glBlitFramebuffer");
 #undef LOAD
     glViewport(0, 0, 200, 160);
     glEnable(GL_DEPTH_TEST);
@@ -153,6 +214,16 @@ int main(void)
     if (clear_bufferfi)
     { start(); clear_bufferfi(0x84F9 /* GL_DEPTH_STENCIL */, 0, 0.3f, 0); check_depth("glClearBufferfi", 0.3f); }
     glDisableClientState(GL_VERTEX_ARRAY);
+
+    if (gen_framebuffers && bind_framebuffer && gen_renderbuffers && bind_renderbuffer && renderbuffer_storage &&
+        framebuffer_renderbuffer && blit_framebuffer)
+    {
+        const GLbitfield cd = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT;
+        check_copied_depth("after glFlush to the front", cd, 1);
+        check_copied_depth("after SwapBuffers", cd, 0);
+        check_copied_depth("with stencil, after glFlush", cd | GL_STENCIL_BUFFER_BIT, 1);
+        check_copied_depth("with stencil, after SwapBuffers", cd | GL_STENCIL_BUFFER_BIT, 0);
+    }
 
     glDisable(GL_DEPTH_TEST);
     glRasterPos2f(-0.5f, -0.5f);
