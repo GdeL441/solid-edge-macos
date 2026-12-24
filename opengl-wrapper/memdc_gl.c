@@ -447,6 +447,7 @@ static HWND se_main_root;
 #include "ui_hole.h"
 #include "ui_echo.h"
 #include "ui_post.h"
+#include "ui_warm.h"
 #include "ui_trace_calls.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
@@ -10434,6 +10435,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *hod = getenv("MEMDC_GL_HOLE_DELAY");
         const char *sha = getenv("MEMDC_GL_SHOW_AGAIN");
         const char *vcl = getenv("MEMDC_GL_VIEW_COPY_LATER");
+        const char *ttw = getenv("MEMDC_GL_TOOLTIP_WARM");
         const char *fab = getenv("MEMDC_GL_FAST_APPBAR");
         const char *fhi = getenv("MEMDC_GL_FAST_HILITE");
         const char *fbr = getenv("MEMDC_GL_FAST_BUFREGION");
@@ -10492,6 +10494,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         if (hod && *hod) ui_hole.ms = atoi(hod);
         ui_bar.on = !(blt && *blt == '0');
         ui_idle_waiting = ui_bar_idle;
+        ui_warm.on = !(ttw && *ttw == '0');
+        ui_warm.log = ui_trace.on;
+        ui_warm_init();
         fast_appbar = !(fab && *fab == '0');
         fast_hilite = (fhi && *fhi) ? atoi(fhi) : 1;
         fast_bufregion = !(fbr && *fbr == '0');

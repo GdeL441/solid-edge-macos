@@ -13,6 +13,7 @@ x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_bar_test.
 x86_64-w64-mingw32-gcc -O2 -Wall -o "$HERE/out/ui_hole_test.exe" "$HERE/tests/ui_hole_test.c" || exit 1
 x86_64-w64-mingw32-gcc -O2 -Wall -o "$HERE/out/ui_echo_test.exe" "$HERE/tests/ui_echo_test.c" -luser32 -lgdi32 || exit 1
 x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_post_test.exe" "$HERE/tests/ui_post_test.c" -luser32 -lgdi32 || exit 1
+x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_warm_test.exe" "$HERE/tests/ui_warm_test.c" -luser32 -lole32 -ladvapi32 || exit 1
 cd "$HERE/out"
 rc=0
 WINEDEBUG=-all "$WINE" ui_idle_test.exe </dev/null || rc=1
@@ -23,4 +24,6 @@ WINEDEBUG=-all "$WINE" ui_echo_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_post_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_hole_test.exe \
   "Z:$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app/Contents/lib/wine/x86_64-unix/winemetalgl.so" </dev/null || rc=1
+TIP='C:\Program Files\Siemens\Solid Edge 2026\Program\ResDLLs\0009\tooltips\commands_2bend_corner.html'
+for how in cold warm; do WINEDEBUG=-all "$WINE" ui_warm_test.exe "$TIP" $how </dev/null || rc=1; done
 exit $rc

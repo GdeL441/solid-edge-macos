@@ -131,6 +131,7 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_HOLE_DELAY=250` | Show boxes over the 3D view (the size box) after 250 ms, as WineMetalGL does, not after 15 |
 | `MEMDC_GL_SHOW_AGAIN=0` | Do not flush a window once more after it painted (typed digits may show late) |
 | `MEMDC_GL_VIEW_COPY_LATER=0` | Let render.dll copy the 3D view to the window's GDI pixels after every redraw |
+| `MEMDC_GL_TOOLTIP_WARM=0` | Do not load a tooltip page in the background after the start; the first big tooltip then opens slower |
 | `MEMDC_GL_BAR_LATER=0` | Lay out the command bar before the box for a size opens, not after |
 | `MEMDC_GL_ONSCREEN_FIX=0` | Let Solid Edge rebuild the command bar window for each group of buttons, as it does by itself with a menu bar and a Dock |
 | `MEMDC_GL_FAST_APPBAR=0` | Disable fast-returning `SHAppBarMessage(ABM_GETSTATE/ABM_GETAUTOHIDEBAR)` in `ToolkitPro` |

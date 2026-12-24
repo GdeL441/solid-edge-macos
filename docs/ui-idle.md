@@ -80,10 +80,21 @@ run a sketch still made most of its copies: it draws with two contexts in turn, 
 3 of the 648 redraws of the next run had a copy, instead of 143 of 1535.
 `MEMDC_GL_VIEW_COPY_LATER=0` switches it off. With the timeline on, the log counts the copies left out.
 
+## The first big tooltip (`opengl-wrapper/ui_warm.h`)
+
+Solid Edge shows its enhanced tooltips with the web browser control, which is Gecko in Wine, on the UI thread. In the timelines
+of 24 December the first page with a picture or video in a session took 200 to 350 ms, about 120 ms of it in one piece, and
+later ones 50 to 150 ms. Longer entries in those logs (up to 833 ms) contain the start of a tool that was clicked meanwhile.
+The wrapper now loads one tooltip page itself, in a window that is never shown, once the message loop has been running for 3 s
+and mouse and keyboard have rested for 1 s, and closes it again. What Gecko started for it stays. In a test program on Linux
+with Wine 9.0 the first page then takes 113 ms instead of 650 to 850 (that includes loading Gecko, which Solid Edge has often
+done before). **Not tried in Solid Edge yet.** `MEMDC_GL_TOOLTIP_WARM=0` switches it off, and so do plain tooltips. With the
+timeline on, the log has `tooltip page` lines.
+
 ## Not solved by this
 
 - Creating the buttons of a command bar and laying it out: about 90 ms per layout, spread over many small steps.
-- Enhanced tooltips: loading one blocks the interface for up to 0.7 s. `SE_ENHANCED_TOOLTIPS=0` gives plain ones.
+- Enhanced tooltips after the first: each takes 50 to 150 ms on the UI thread. `SE_ENHANCED_TOOLTIPS=0` gives plain ones.
 
 ## Timeline: `MEMDC_GL_TRACE_UI=1`
 
