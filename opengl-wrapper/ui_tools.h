@@ -156,10 +156,13 @@ static bool WINAPI ui_tools_IsWindowRectOnScreen(RECT *rc, bool whole)
     return true;
 }
 
-/* Solid Edge's commands are in modules named *.dcx or *Dcx*.dll. name: without a terminating zero */
+/* Solid Edge's commands are in modules named *.dcx or *Dcx*.dll. Two others look for what is under the pointer as well:
+ * AsmDvx.dll (assemblies) and CMDSPT2D.dll (drawings). name: without a terminating zero */
 static BOOL ui_tools_has_commands(const WCHAR *name, int len)
 {
     int i;
+    if ((len == 10 && !_wcsnicmp(name, L"AsmDvx.dll", 10)) || (len == 12 && !_wcsnicmp(name, L"CMDSPT2D.dll", 12)))
+        return TRUE;
     for (i = 0; i + 3 <= len; i++) if (!_wcsnicmp(name + i, L"dcx", 3)) return TRUE;
     return FALSE;
 }

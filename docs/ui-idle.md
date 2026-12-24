@@ -39,9 +39,19 @@ highlight of the Select tool is much better, and tools start faster. The other c
 
 | Cause | Change | Switch off with |
 |---|---|---|
-| Every command that highlights what is under the pointer restarts a timer at each mouse move and only looks for the object when it fires: 15 ms in the Select tool (`acasm.dcx`) and for reference planes (`partDcx.dll`), 30 ms in sketch and draft commands (`i2d.dcx`, `dtldcx.dcx`), 40 ms in the measure tool (`pshrDcx.dll`). A Mac reports moves about every 8 ms, so it fired after the mouse had stopped. | In all modules with commands (`*dcx*`), a timer of up to 60 ms that is already running goes on while the mouse moves, and the first wait is 15 ms for all. Longer ones still wait for the mouse to rest (QuickPick: 700 ms). Test program, 1 s of moves: fired 0 times before, 41 times after. | `MEMDC_GL_HOVER_TIMER=0` |
+| Every command that highlights what is under the pointer restarts a timer at each mouse move and only looks for the object when it fires: 15 ms in the Select tool (`acasm.dcx`) and for reference planes (`partDcx.dll`), 30 ms in sketch and draft commands (`i2d.dcx`, `dtldcx.dcx`), 40 ms in the measure tool (`pshrDcx.dll`). A Mac reports moves about every 8 ms, so it fired after the mouse had stopped. | In all modules with commands (`*dcx*`, and `AsmDvx.dll` and `CMDSPT2D.dll` for assemblies and drawings), a timer of up to 60 ms that is already running goes on while the mouse moves, and the first wait is 15 ms for all. Longer ones still wait for the mouse to rest (QuickPick: 700 ms). Test program, 1 s of moves: fired 0 times before, 41 times after. | `MEMDC_GL_HOVER_TIMER=0` |
 | Before showing the command bar, `jengine.dll` asks `control.dll` if its window is on the screen. That takes monitor minus work area for the taskbar. With a menu bar and a Dock this is not one rectangle, `SubtractRect` returns the whole monitor, and the answer is always no. `jengine.dll` then closed the window and built a new one, once for each group of buttons: 8 times, about 0.4 s of the 1 s it took to start Smart Dimension. | A window whose middle lies in the work area of a monitor is on the screen. | `MEMDC_GL_ONSCREEN_FIX=0` |
 | A click in Smart Dimension lays out the command bar, about 90 ms each time and up to twice per click, before the box for the size opens. | The layout follows once the box is painted: when nothing else is waiting, before the next key, click or command, and 120 ms after the click at the latest (`opengl-wrapper/ui_bar.h`). **Not tried in Solid Edge yet.** | `MEMDC_GL_BAR_LATER=0` |
+
+## Boxes over the 3D view (`opengl-wrapper/ui_hole.h`)
+
+WineMetalGL puts the 3D view in a Metal layer above the rest of the window and cuts a hole into it for each child window. A
+hole with a new position or size waits 250 ms (`HOLE_DELAY_MS` in its `unix_window.m`), so that a child with a layer of its own
+never shows white. The box to type a size (`SEActionHandlePanel`) is such a child window: it was open, but not visible, for a
+quarter of a second, and again each time it moved or changed its size. The wrapper shortens the wait to 15 ms. It changes one
+pointer in the memory of `winemetalgl.so`, no file; a version that looks different is left alone. With the timeline on, the log
+says `boxes over the 3D view show after 15 ms instead of 250` when it worked. `MEMDC_GL_HOLE_DELAY=250` switches it off.
+**Not tried in Solid Edge yet.**
 
 ## Not solved by this
 
@@ -53,3 +63,4 @@ highlight of the Select tool is much better, and tools start faster. The other c
 Off by default. Writes `ui` lines to `logs/start.log` for the UI thread: each message that took 5 ms or more or showed a
 picture, how long it had waited in the queue, windows created or shown meanwhile, and idle work between messages. `@7` is a
 call stack, printed in full once. A `calls` line sums up the window and text calls of a message of 30 ms or more. Nothing is suspended or sampled. Key presses appear without the key.
+`box` lines give each time a child window of the 3D view shows, hides, moves or changes its size.

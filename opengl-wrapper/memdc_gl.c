@@ -389,11 +389,13 @@ static void check_wmgl_vp(void)
 }
 
 static void hook_wmgl_visibility(void);
+static void ui_hole_ask(void);
 
 static void detect_wmgl(void)
 {
     check_wmgl_vp();
     if (is_wmgl) hook_wmgl_visibility();
+    if (is_wmgl) ui_hole_ask();
     if (is_wmgl && !r_SwapIntervalEXT && r_GetProcAddress)
         r_SwapIntervalEXT = (void *)r_GetProcAddress("wglSwapIntervalEXT");
     if (is_wmgl && !r_GetSwapIntervalEXT && r_GetProcAddress)
@@ -442,6 +444,7 @@ static HWND se_main_root;
 #include "ui_idle.h"
 #include "ui_tools.h"
 #include "ui_bar.h"
+#include "ui_hole.h"
 #include "ui_trace_calls.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
@@ -998,11 +1001,26 @@ static BOOL is_wmgl_cover_hwnd(HWND hwnd)
     return FALSE;
 }
 
+static void ui_hole_ask(void) { ui_hole_try(); }
+
 static BOOL is_tracked_gl_hwnd(HWND hwnd)
 {
     int i;
     for (i = 0; i < MAX_WMGL_VIEWS; i++)
         if (wmgl_views[i].gl_hwnd == hwnd) return TRUE;
+    return FALSE;
+}
+
+/* a window inside a box over a 3D view, or the box */
+static BOOL is_in_view_box(HWND hwnd)
+{
+    int depth;
+    for (depth = 0; hwnd && depth < 6; depth++)
+    {
+        HWND parent = GetAncestor(hwnd, GA_PARENT);
+        if (parent && is_tracked_gl_hwnd(parent)) return !is_wmgl_cover_hwnd(hwnd) && !is_tracked_gl_hwnd(hwnd);
+        hwnd = parent;
+    }
     return FALSE;
 }
 
@@ -2104,7 +2122,12 @@ static void wmgl_on_winevent(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
         event != EVENT_OBJECT_LOCATIONCHANGE)
         return;
     if (is_wmgl_cover_hwnd(hwnd)) return;
-    if (ui_trace.on) ui_trace_window(event, hwnd);
+    if (is_wmgl) ui_hole_try();
+    if (ui_trace.on)
+    {
+        ui_trace_window(event, hwnd);
+        if (is_tracked_gl_hwnd(GetAncestor(hwnd, GA_PARENT))) ui_trace_box(event, hwnd);
+    }
     if (perf || perf_ui) InterlockedIncrement(&perf_wev_total);
 
     if (event == EVENT_OBJECT_FOCUS)
@@ -8929,7 +8952,8 @@ static void setup_trnsup_hook(void)
     if (mfc) patch_dispatch_module(mfc);
     if (jen) { patch_dispatch_module(jen); ui_idle_patch(jen); ui_tools_patch_onscreen(jen); }
     {
-        static const wchar_t *const cmds[] = { L"acasm.dcx", L"i2d.dcx", L"partDcx.dll", L"profDcx.dll", L"pshrDcx.dll" };
+        static const wchar_t *const cmds[] = { L"acasm.dcx", L"i2d.dcx", L"partDcx.dll", L"profDcx.dll", L"pshrDcx.dll",
+                                               L"AsmDvx.dll", L"CMDSPT2D.dll" };
         for (i = 0; i < (int)(sizeof(cmds) / sizeof(cmds[0])); i++) ui_tools_patch_timers(GetModuleHandleW(cmds[i]));
     }
     ui_bar_patch(GetModuleHandleW(L"i2d.dcx"));
@@ -10264,6 +10288,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *hvt = getenv("MEMDC_GL_HOVER_TIMER");
         const char *osf = getenv("MEMDC_GL_ONSCREEN_FIX");
         const char *blt = getenv("MEMDC_GL_BAR_LATER");
+        const char *hod = getenv("MEMDC_GL_HOLE_DELAY");
         const char *fab = getenv("MEMDC_GL_FAST_APPBAR");
         const char *fhi = getenv("MEMDC_GL_FAST_HILITE");
         const char *fbr = getenv("MEMDC_GL_FAST_BUFREGION");
@@ -10314,7 +10339,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_trace.on = tui && *tui && *tui != '0';
         ui_tools.timers = !(hvt && *hvt == '0');
         ui_tools.onscreen = !(osf && *osf == '0');
-        ui_tools.log = ui_bar.log = ui_trace.on;
+        ui_tools.log = ui_bar.log = ui_hole.log = ui_trace.on;
+        ui_trace_in_box = is_in_view_box;
+        if (hod && *hod) ui_hole.ms = atoi(hod);
         ui_bar.on = !(blt && *blt == '0');
         ui_idle_waiting = ui_bar_idle;
         fast_appbar = !(fab && *fab == '0');

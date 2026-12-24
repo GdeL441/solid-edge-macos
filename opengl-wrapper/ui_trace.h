@@ -118,6 +118,8 @@ static void ui_trace_begin(const MSG *msg)
     ui_trace.last_event = now;
 }
 
+static BOOL (*ui_trace_in_box)(HWND);       /* a window in a box over the 3D view */
+
 /* msg: as it was dispatched. Its window may be gone. */
 static void ui_trace_end(const MSG *msg)
 {
@@ -133,7 +135,8 @@ static void ui_trace_end(const MSG *msg)
     if (d >= UI_TRACE_DEPTH) return;
     took = ui_trace_ms(ui_trace_now() - ui_trace.msg[d].t0);
     input = (msg->message > WM_MOUSEMOVE && msg->message <= WM_MOUSELAST) ||
-            msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_CHAR;
+            msg->message == WM_KEYDOWN || msg->message == WM_KEYUP || msg->message == WM_CHAR ||
+            (msg->message == WM_PAINT && msg->hwnd && ui_trace_in_box && ui_trace_in_box(msg->hwnd));
     if (took < UI_TRACE_LONG_MS && !ui_trace.msg[d].presents && !input)
     {
         if (msg->message == WM_MOUSEMOVE) ui_trace.quiet_moves++;
@@ -200,6 +203,22 @@ static void ui_trace_window(DWORD event, HWND hwnd)
     ui_trace_line();
     ui_trace_text("%s %s, %.1f after the one before", what, cls, gap);
     ui_trace_stack();
+}
+
+/* a child window of the 3D view: each time it shows, hides, moves or changes its size */
+static void ui_trace_box(DWORD event, HWND hwnd)
+{
+    char cls[48] = "";
+    RECT rc = { 0 };
+
+    if (!ui_trace_here() || (event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_HIDE &&
+                             event != EVENT_OBJECT_LOCATIONCHANGE)) return;
+    if (event == EVENT_OBJECT_LOCATIONCHANGE && !IsWindowVisible(hwnd)) return;
+    GetClassNameA(hwnd, cls, sizeof(cls));
+    GetWindowRect(hwnd, &rc);
+    ui_trace_line();
+    ui_trace_text("box %s %s %ldx%ld at %ld,%ld\n", event == EVENT_OBJECT_SHOW ? "shown" : event == EVENT_OBJECT_HIDE ?
+                  "hidden" : "placed", cls, rc.right - rc.left, rc.bottom - rc.top, rc.left, rc.top);
 }
 
 static void ui_trace_init(DWORD tid)
