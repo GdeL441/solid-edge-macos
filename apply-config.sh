@@ -45,6 +45,8 @@ WINE_LIB="$MS_CONTENTS/lib/wine"
 PD="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Program"
 KS_BIN="$WINEPREFIX/drive_c/Program Files/KeyShot Studio/bin"
 [ -f "$KS_BIN/keyshot.exe" ] && STATE="${STATE};ksinst=1"
+STL_INI="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Preferences/Translators/SESTL.ini"
+[ -f "$STL_INI" ] && STATE="${STATE};stl=mm-v1"
 
 # Prevent Wine's automatic wineboot --init on existing .NET 4.8 prefixes after a Wine runtime upgrade:
 # wineboot's 32-bit Wow64Install pass hangs indefinitely under .NET 4.8 (see install.sh).
@@ -239,6 +241,31 @@ trap 'rm -f "$REG_TMP"' EXIT
 
 PY=(python3)
 [ -d /Library/Apple/usr/libexec/oah ] && PY=(arch -arm64 python3)
+
+# STL files in millimetres instead of inches, for opening and saving (docs/file-import.md). Only once per prefix and only where
+# the value is still "Inch", so a unit chosen later stays. The original is kept as SESTL.ini.orig.
+case "$OLD_STATE" in
+  *";stl="*) ;;
+  *)
+    if [ -f "$STL_INI" ]; then
+      "${PY[@]}" -I - "$STL_INI" <<'PY' || echo "Warning: could not set the STL unit to millimetres" >&2
+import os, re, shutil, sys
+
+path = sys.argv[1]
+old = open(path, "rb").read()
+new = re.sub(rb"(?m)^((?:Import|Export) Units=)Inch(?=[ \t\r]*$)", rb"\1Millimeter", old)
+if new != old:
+    if not os.path.exists(path + ".orig"):
+        shutil.copy2(path, path + ".orig")
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(new)
+    shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+PY
+    fi
+    ;;
+esac
 
 # Selected buttons pale blue with a dark blue border, as on Windows. Wine's theme paints a pressed button solid blue with white
 # text, and Solid Edge's command bars show which button is selected that way. Only the prefix's copy of the theme changes.

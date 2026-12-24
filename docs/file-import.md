@@ -58,18 +58,70 @@ start; under the `C` locale they become US ones.
 A cleaner fix would be in Wine: `StgOpenStorageOnILockBytes` should turn `STG_E_INVALIDHEADER` into
 `STG_E_FILEALREADYEXISTS`, as `StgOpenStorage` already does. Not built or tested.
 
-## 4. Tested
+## 4. File types
 
-With the setting, files opened by script (`Documents.Open`) unless noted. The times include about 1.5 s for answering the
-"New" dialog, in which Solid Edge asks for a template.
+Tested with `UseILockByte=0` in a copy of the prefix, by script (`Documents.Open`, `SaveCopyAs`). Sources: a part, a sheet
+metal part, a four-part assembly and a draft from Solid Edge's Training folder, and a few files from other programs. For
+"opens again", volume and size were compared with the source. Open times include about 1.5 s for answering the "New"
+dialog, in which Solid Edge asks for a template.
 
-| Test | Result |
-|---|---|
-| STEP cube | opens, 7.4 s |
-| Creo part (`.prt.2`, 0.2 MB) | opens, 5.5 s |
-| STEP assembly (50 MB) | opens, 40.9 s, 31 top-level occurrences |
-| Small STEP part through the user interface | opens |
-| Part, sheet metal, assembly, draft: open, save, save as, reopen | works |
+| Type | Opens | Saves | Measured |
+|---|---|---|---|
+| Solid Edge par, psm, asm, dft | yes | yes | same after open, save, save as, reopen |
+| Parasolid x_t, x_b | yes | yes | volume identical |
+| PLMXML | yes | yes | volume identical; needs the `.x_b` files saved beside it |
+| STEP | yes | yes | volume within 0.01 %; 50 MB assembly in 41 s; one freeze, see section 6 |
+| IGES | yes | yes | volume within 0.02 %; drafts too |
+| ACIS sat | yes | yes | volume within 0.02 %; two equal parts of the assembly came back as one |
+| JT | yes | yes | facets, volume within 1 %; an assembly needs its folder of part files |
+| STL | yes | yes | facets, volume within 0.4 %; for the unit see section 5 |
+| OBJ | yes | yes | facets; size right, volume within 0.1 % (sheet metal part) |
+| IFC | yes | yes | size right, as a nested assembly; volume not checked |
+| DWG, DXF | yes | yes | from a draft, with the draft template; geometry not compared line by line |
+| Creo prt.N, asm.N | yes | not offered | part in 5.5 s; assembly with 31 parts in 48 s; no reference to compare with |
+| 3MF | no | yes | "No translator is available for this file type"; not in the Open list |
+| DGN | no | not offered | same message; not in the Open list |
+| PDF, U3D, FBX, XGL, KeyShot bip, sev, NX bkm | not tested | yes | only file header or size checked |
+| CATIA V4 model, V5 catpart/catproduct | not tested | no | "You are not licensed to run this feature" |
+| DSTV nc | not offered | no | same licence message |
 
-**Not tested:** Creo assemblies inside Solid Edge, other import formats, files on network drives, large native assemblies,
-file locking between several users, and whether imported geometry is complete and exact.
+**Not tested:** opening SolidWorks, Inventor, Revit, NX and CATIA files (no samples), 3D PDF, point clouds, files on network
+drives, large native assemblies, file locking between several users. The dialogs themselves were only read for their type
+lists; a small STEP part was also opened by hand.
+
+**Inferred:** that 3MF and DGN cannot be opened is a limit of Solid Edge itself, because neither is in its Open list. Not
+checked on Windows.
+
+## 5. STL unit
+
+An STL file does not store its unit. `Preferences/Translators/SESTL.ini` sets it, and the installed file says inches for
+both directions:
+
+```
+Import Units=Inch     ; Inch, Millimeter or Meter
+Export Units=Inch     ; Inch or Millimeter
+```
+
+**Measured** with these values: a file of 50 x 25 x 70 opened as 1270 x 635 x 1778 mm, and a 56.35 mm part was written as
+2.219. 3MF is written in millimetres.
+
+`apply-config.sh` sets both to `Millimeter` once per prefix (state token `stl=mm-v1`), and only where the value is still
+`Inch`. The original stays beside it as `SESTL.ini.orig`. A unit chosen later is not overwritten. Files saved in inches
+before the change will open 25.4 times too small.
+
+**Not tested:** opening or saving an STL in Solid Edge with the new values. The step itself was tested on copies of the file:
+only the two values change, and a changed or missing file is left alone.
+
+**Inferred:** inches are Siemens' default on Windows too, as the file has the date of the installation files.
+`Translators/SEEC/SESTL.ini`, by its folder name the copy for the Teamcenter client, is unchanged.
+
+**Undo:** close Solid Edge and copy `SESTL.ini.orig` back over `SESTL.ini`.
+
+## 6. Freeze after a STEP export
+
+Seen once: Solid Edge stopped responding, without CPU use, right after it had written a complete STEP file. It did not
+happen again in 38 further STEP exports.
+
+- **Measured:** the main thread had begun to unload the STEP translator's DLLs, and Wine then reported two other threads
+  waiting for its loader lock (`loader_section`).
+- **Not known:** what the main thread was waiting for. A stack of the main thread during the freeze would show it.
