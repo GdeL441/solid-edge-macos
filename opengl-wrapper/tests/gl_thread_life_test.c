@@ -332,7 +332,7 @@ static DWORD WINAPI names_thread(void *arg)
 static void names_test(void)
 {
     struct view a, b;
-    GLint planes = 0, again = 0, wrong = 0, i;
+    GLint first_lights = 0, first_planes = 0, wrong = 0, i;
     DWORD ok = 1, one;
     HANDLE t;
 
@@ -373,10 +373,25 @@ static void names_test(void)
     make(NULL, NULL);
     del(b.rc); del(names_view.rc);
     open_view(&b, 100);   /* shares nothing */
-    for (i = 0, wrong = 0; i < NAMES; i++) wrong += p_glIsTexture(texture_name(i)) + p_glIsList(1 + i);
+    for (i = 0, wrong = 0; i < NAMES; i++)
+    {
+        if (p_glIsTexture(texture_name(i))) { wrong++; printf("      texture %u is there\n", texture_name(i)); }
+        if (p_glIsList(1 + i)) { wrong++; printf("      list %d is there\n", 1 + i); }
+    }
     check(!wrong, "a new view has none of them");
-    for (i = 0; i < 50; i++) { p_glColor3f(1, 1, 1); p_glGetIntegerv(0x0D32, i ? &again : &planes); if (again != planes && i) wrong++; }
-    check(!wrong && planes >= 6, "GL_MAX_CLIP_PLANES");
+    wrong = 0;
+    for (i = 0; i < 100; i++)
+    {
+        GLint lights = 0, planes = 0, box[4] = { 0 };
+        p_glViewport(i, 0, 50, 60);
+        p_glGetIntegerv(0x0D31, &lights);
+        if (i % 2) p_glColor3f(1, 1, 1);
+        p_glGetIntegerv(0x0D32, &planes);
+        p_glGetIntegerv(0x0BA2, box);
+        if (!i) { first_lights = lights; first_planes = planes; }
+        if (lights != first_lights || planes != first_planes || box[0] != i || box[3] != 60) wrong++;
+    }
+    check(!wrong && first_lights >= 8 && first_planes >= 6, "GL_MAX_LIGHTS and GL_MAX_CLIP_PLANES");
     check(!p_glGetError(), "no OpenGL error");
     make(NULL, NULL);
     del(a.rc); del(b.rc);

@@ -44,12 +44,17 @@ later than before. How it works and what is copied is described at the top of th
   `glIsTexture`, `glIsEnabled`, `glIsList`, `glGetDoublev`) still made Solid Edge wait for the queue.
 - Without WineMetalGL's statistics the part takes 8.4 ms (120 per second) and the largest model 10.5 ms at best, of which 6.2 ms is
   waiting; OpenGL itself needs 8.2 ms. 4.0 of those 6.2 ms go to `glIsTexture`, asked 87 times and always answered with yes.
-- So `gl_thread.h` remembers which textures and display lists exist, until they are deleted, and `GL_MAX_CLIP_PLANES`
+- So `gl_thread.h` remembers which textures and display lists exist, until they are deleted, `GL_MAX_LIGHTS` and `GL_MAX_CLIP_PLANES`
   (`glt_names`). "No" is never remembered. A call from another thread, a deleted context, `wglShareLists` and drawing without the
   queue empty the table. `MEMDC_GL_THREAD_ANSWERS=0` always asks. Test: `gl_thread_life_test.exe names`. In the artificial test
   above with 89 such questions, a frame went from 11.4 to 9.7 ms. In Solid Edge
-  this alone gains nothing yet: 130 questions per frame are answered at once, but the same 6 ms of waiting for the largest model
-  moved to the next question, `glGetIntegerv(GL_MAX_LIGHTS)`, 27 times per frame.
+  textures and lists alone gained nothing: 130 questions per frame were answered at once, but the same 6 ms of waiting for the
+  largest model moved to the next question, `glGetIntegerv(GL_MAX_LIGHTS)`, 27 times per frame. That is why it is remembered too.
+- With that too, fsb.asm (about 2,300 draws in view) took 9.2 ms at best (108 per second) and mostly 11 to 12 ms, with the depth
+  copy of `MEMDC_GL_KEEP_DEPTH` in the build and its log on. Before it was 10.5 ms at best with about 2,400 draws, so the gain is
+  small and not certain. Still 5.4 ms of that is waiting, now at `glGetIntegerv(GL_STENCIL_WRITEMASK)`. After the model is drawn come some 130
+  questions about changing state, `glGetError` among them. Keeping one more answer only moves the waiting to the next one, and
+  following all that state would risk wrong pictures, so this was left as it is.
 
 ## Measuring
 

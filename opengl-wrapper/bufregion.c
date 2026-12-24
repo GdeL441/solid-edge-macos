@@ -213,6 +213,7 @@ static BOOL region_blit(struct region *r, BOOL save, int sx, int sy, int w, int 
     struct rc_state *rcs = st ? st->rcs : NULL;
 
     if (w <= 0 || h <= 0) return TRUE;
+    if (!current_md()) window_depth_copied(st, r, save, r->bits, save ? sx : dx, save ? sy : dy, w, h);
     if (perf) QueryPerformanceCounter(&perf_t0);
     draw_area_size(&bw, &bh);
     if (bw < sx + w) bw = sx + w;

@@ -305,6 +305,7 @@ static void speed(struct context *c, BOOL (WINAPI *swap)(HDC), int draws)
     const int own = getenv("OWN_NS") ? atoi(getenv("OWN_NS")) : 3000;
     float m[4] = { 0.5f, 0.5f, 0.5f, 1 };
     int frame, i, k;
+    GLint lights;
 
     for (i = 1; i <= 3; i++) p_glBindTexture(GL_TEXTURE_2D, i);
     p_glBindTexture(GL_TEXTURE_2D, 0);
@@ -319,6 +320,7 @@ static void speed(struct context *c, BOOL (WINAPI *swap)(HDC), int draws)
             while (spin) spin--;
             k = i % VBOS;
             if (i % 27 == 0) p_glIsTexture(1 + i % 3);   /* as Solid Edge does */
+            if (i % 89 == 0) p_glGetIntegerv(0x0D31, &lights);
             p_glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, m);
             p_glBindBuffer(0x8892, c->vbo[k]);
             pointers(NULL);

@@ -28,7 +28,7 @@ USER_NAME="${SE_USER_NAME:-}"
 USER_ORG="${SE_ORGANIZATION:-}"
 SAFE_USER="${USER_NAME//[;$'\r\n']/}"
 SAFE_ORG="${USER_ORG//[;$'\r\n']/}"
-STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v3;notch=y;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;buttons=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
+STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v3;notch=y;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;buttons=v1;import=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
 [ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -643,6 +643,9 @@ with open(out_reg, "w", encoding="utf-16") as f:
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\DEBUG]\r\n")
     f.write('"ENABLE_QUICKBAR_TRANSLUCENCY"=dword:00000000\r\n')
     f.write('"DEC_NO_PERF_OPT"=-\r\n')
+    # Wine's StgOpenStorageOnILockBytes returns STG_E_INVALIDHEADER where Solid Edge expects STG_E_FILEALREADYEXISTS,
+    # so opening STEP/Creo files ended in "Template Not Found". 0 = use StgOpenStorage (docs/file-import.md).
+    f.write('"UseILockByte"=dword:00000000\r\n')
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\UI\\MRU Options]\r\n")
     f.write('"Create Thumbnails In Thread"=dword:00000001\r\n')

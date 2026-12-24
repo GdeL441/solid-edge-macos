@@ -1,6 +1,7 @@
 /* Checks that the wrapper's fast paths give the same result as the plain OpenGL calls:
  *  - the depth read-back cache (MEMDC_GL_DEPTH_CACHE) after every way to change the depth buffer
  *  - depth copied into the window right after a present, as Solid Edge does before it draws a selection
+ *  - depth drawn in the window itself, which must still be there after a present, for a selection drawn on the shown picture
  *  - an anti-aliased framebuffer read back as Solid Edge does for the preview it saves in a file
  *  - a new window that nothing was drawn in yet
  *  - a new window presented again without drawing, as Solid Edge does when it opens a part
@@ -112,6 +113,62 @@ static void check_copied_depth(const char *what, GLbitfield mask, int front)
     failures += !ok;
     printf("%s  copied depth, %-34s behind the model %d,%d,%d (expected 0,0,255), in front %d,%d,%d (expected 0,255,0)\n",
            ok ? "ok  " : "FAIL", what, behind[0], behind[1], behind[2], before[0], before[1], before[2]);
+}
+
+/* A selection drawn on the picture that is already shown: no copy of the depth, no new drawing of the model. */
+static void check_kept_depth(const char *what, int front, int presents, int lists)
+{
+    GLubyte behind[4] = { 0 }, before[4] = { 0 };
+    float depth;
+    int i, ok;
+    while (glGetError()) {}
+    glDepthMask(GL_TRUE);
+    glDrawBuffer(GL_BACK);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glColor3f(0, 0, 1); rectangle(-0.5f);
+    if (front) glDrawBuffer(GL_FRONT);
+    glReadBuffer(front ? GL_FRONT : GL_BACK);
+    for (i = 0; i < presents; i++)
+    {
+        /* something in the front buffer, or the flush shows nothing */
+        if (front) { glDepthMask(GL_FALSE); glColor3f(1, 1, 1); rectangle(0.9f); glDepthMask(GL_TRUE); glFlush(); Sleep(10); }
+        else wglSwapBuffers(wglGetCurrentDC());
+    }
+    glDepthMask(GL_FALSE);
+    glColor3f(1, 0, 0);
+    if (lists) glCallList(lists + 1); else rectangle(0.5f);
+    glReadPixels(20, 20, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, behind);
+    glColor3f(0, 1, 0);
+    if (lists) glCallList(lists); else rectangle(-0.9f);
+    glReadPixels(20, 20, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, before);
+    depth = read_depth();
+    glDepthMask(GL_TRUE);
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glColor3f(1, 1, 1);
+    ok = !glGetError() && !behind[0] && before[1] == 255 && !before[0] && depth > 0.249f && depth < 0.251f;
+    failures += !ok;
+    printf("%s  kept depth, %-36s behind the model red %d (expected 0), in front green %d (expected 255), depth %.3f "
+           "(expected 0.250)\n", ok ? "ok  " : "FAIL", what, behind[0], before[1], depth);
+}
+
+/* A clear of a part must leave the kept depth outside of it, a clear of everything must not bring it back. */
+static void check_kept_clear(int part)
+{
+    float inside, outside;
+    int ok;
+    glClear(GL_DEPTH_BUFFER_BIT);
+    rectangle(-0.5f);
+    wglSwapBuffers(wglGetCurrentDC());
+    if (part) { glEnable(GL_SCISSOR_TEST); glScissor(0, 0, 60, 60); }
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glReadPixels(20, 20, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &inside);
+    glReadPixels(100, 100, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &outside);
+    ok = inside > 0.999f && (part ? outside > 0.249f && outside < 0.251f : outside > 0.999f);
+    failures += !ok;
+    printf("%s  kept depth, clear of %-27s inside %.3f (expected 1.000), outside %.3f (expected %s)\n", ok ? "ok  " : "FAIL",
+           part ? "a part" : "everything", inside, outside, part ? "0.250" : "1.000");
 }
 
 /* The order of Visual.dll for a preview: draw into a multisampled framebuffer object, copy it to a plain one, read that
@@ -338,6 +395,17 @@ int main(void)
         check_copied_depth("after SwapBuffers", cd, 0);
         check_copied_depth("with stencil, after glFlush", cd | GL_STENCIL_BUFFER_BIT, 1);
         check_copied_depth("with stencil, after SwapBuffers", cd | GL_STENCIL_BUFFER_BIT, 0);
+        lists = glGenLists(2);
+        glNewList(lists, GL_COMPILE); rectangle(-0.9f); glEndList();
+        glNewList(lists + 1, GL_COMPILE); rectangle(0.5f); glEndList();
+        check_kept_depth("after SwapBuffers", 0, 1, 0);
+        check_kept_depth("after three SwapBuffers", 0, 3, 0);
+        check_kept_depth("after glFlush to the front", 1, 1, 0);
+        check_kept_depth("after three flushes", 1, 3, 0);
+        check_kept_depth("display lists, after SwapBuffers", 0, 1, lists);
+        check_kept_depth("display lists, after glFlush", 1, 1, lists);
+        check_kept_clear(0);
+        check_kept_clear(1);
         if (renderbuffer_storage_ms)
         {
             check_preview(2);

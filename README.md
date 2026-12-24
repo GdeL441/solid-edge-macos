@@ -73,6 +73,7 @@ Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D vi
 | ViewCube text missing / garbled | WineMetalGL/Wine `wglUseFontOutlines` / `glu32` issues | Custom trapezoid tessellator in `opengl-wrapper/font_outlines.c` | `opengl-wrapper/` |
 | Image export / thumbnails blank | WGL backends omit `PFD_DRAW_TO_BITMAP` | Hidden helper window + `glReadPixels` copy-back in `opengl-wrapper` | `opengl-wrapper/` |
 | "Close Sketch" does nothing | Wine's `OleSetMenuDescriptor` returns `E_FAIL` on redundant unhook | `MEMDC_GL_OLEMENU=fix` in `opengl-wrapper` | [docs/close-sketch.md](docs/close-sketch.md) |
+| Opening STEP / Creo files fails with "Template Not Found" | Wine's `StgOpenStorageOnILockBytes` returns `STG_E_INVALIDHEADER` for files that are not Solid Edge documents, so the import never starts | Solid Edge setting `UseILockByte=0` (uses `StgOpenStorage`) in `apply-config.sh` | [docs/file-import.md](docs/file-import.md) |
 | Exit hang (`Edge.exe` stays alive) | Static destructors call GL after `ExitProcess` stops worker threads | FLS + `RtlDllShutdownInProgress` guard (`MEMDC_GL_EXIT=1`) | [docs/exit-hang.md](docs/exit-hang.md) |
 | Selected buttons in command bars solid blue | Wine's theme (`aero.msstyles`) paints pressed buttons `#2979FF` with white text | Recolour that picture in the prefix's copy: `#CCE4F7`, border `#005499`, black text, as on Windows | `apply-config.sh` |
 | Slow startup (~50 s) / ConcRT spin-wait | Wine builtin `concrt140.dll` livelocks Codejock `parallel_for`; native `concrt140.dll` deadlocks `NtFlushProcessWriteBuffers` under Rosetta 2; Codejock `AllocBitmap` grows icon atlas by +1 slot | Native `concrt140=native,builtin` for `Edge.exe`, serialized `NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grow `AllocBitmap` hook (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, warm `wineserver` (`SE_WINESERVER_PERSIST=300`) | `opengl-wrapper/memdc_gl.c`, `apply-config.sh` |
@@ -149,6 +150,7 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_FAST_DRAWPIX=0` | Disable reusable-texture fast path for `glDrawPixels` (Dimension label / overlay lag fix) |
 | `MEMDC_GL_DEPTH_CACHE=0` | Disable full-viewport depth readback caching for `glReadPixels(GL_DEPTH_COMPONENT, GL_FLOAT)` |
 | `MEMDC_GL_DEPTH_COPY_FIX=0` | Do not keep depth that is copied into the window right after a present (a new selection then shows hidden faces and edges) |
+| `MEMDC_GL_KEEP_DEPTH=0` | Let the depth of the 3D view get lost at each present, as WineMetalGL does (a selection can then show hidden faces and edges until the view moves); `2` logs when it is saved and put back |
 | `MEMDC_GL_SAMPLES_FIX=0` | Pass on anti-aliasing levels the GPU does not have (assembly previews are then saved as plain magenta) |
 | `MEMDC_GL_NEW_WINDOW_FILL=0` | Do not fill a new OpenGL window with the window color (it can then show magenta until Solid Edge draws in it) |
 | `MEMDC_GL_THREAD=0` | OpenGL runs in between Solid Edge's own work again, not next to it on a second thread ([docs/frame-rate.md](docs/frame-rate.md)) |
@@ -158,7 +160,7 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_KEEP_FRAMES=<n>` | Keep the picture in the window after the first n presents at each window size (default 16, 0 = off; a part that opens can then flash magenta) |
 
 `./opengl-wrapper/tests/run-memdc-speed.sh` compares the bitmap transfers without starting Solid Edge.
-`./opengl-wrapper/tests/run-cache-test.sh` checks the depth cache, the depth copied for a selection, the anti-aliased preview and the fast `glDrawPixels`, `./d2d1-build/tests/run-svg-test.sh` the SVG icons.
+`./opengl-wrapper/tests/run-cache-test.sh` checks the depth cache, the depth copied for a selection and kept after a present, the anti-aliased preview and the fast `glDrawPixels`, `./d2d1-build/tests/run-svg-test.sh` the SVG icons.
 
 Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed). Re-running `./apply-config.sh` is an instant no-op when already up to date.
 

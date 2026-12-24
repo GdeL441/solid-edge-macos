@@ -284,6 +284,7 @@ static BOOL fast_render_keys = TRUE;
 static BOOL fast_drawpix = TRUE;
 static BOOL depth_cache = TRUE;
 static BOOL depth_copy_fix = TRUE;
+static int keep_depth = 1;   /* 2 = also log it */
 static BOOL samples_fix = TRUE;
 static BOOL new_window_fill = TRUE;
 static int keep_frames = 16;
@@ -2442,6 +2443,11 @@ struct rc_state
     GLint drawpix_u_rect, drawpix_u_uv, drawpix_u_z;
     GLsizei drawpix_w, drawpix_h;
     BOOL drawpix_init_done, drawpix_failed;
+    /* The window's depth and stencil from before the last present (window_depth_save) */
+    struct region *kept_depth;
+    BOOL kept_waiting, kept_checked, kept_failed;
+    HWND kept_wnd;
+    int kept_w, kept_h;
     struct rc_state *next;
 };
 static struct rc_state *rc_states;
@@ -2724,11 +2730,21 @@ struct depth_cache_state
 };
 static struct depth_cache_state dcache;
 
+static void window_depth_put_back(struct gl_scale_state *st, const char *why);
+
+/* Call before anything that draws into the window or reads its depth. */
+static inline void window_depth_use(struct gl_scale_state *st, const char *why)
+{
+    if (st && st->rcs && st->rcs->kept_waiting && !st->list_mode) window_depth_put_back(st, why);
+}
+
 static void depth_mark_dirty(BOOL is_clear_or_blit, GLbitfield mask)
 {
     struct gl_scale_state *st;
-    if (!depth_cache || tls_glstate == TLS_OUT_OF_INDEXES) return;
+    if (tls_glstate == TLS_OUT_OF_INDEXES) return;
     st = TlsGetValue(tls_glstate);
+    if (!is_clear_or_blit && st && !st->draw_fbo) window_depth_use(st, "a draw");
+    if (!depth_cache) return;
     if (!st || st->list_mode == GL_COMPILE) return;
     if (is_clear_or_blit)
     {
@@ -2747,6 +2763,8 @@ static BOOL lists_set_depth_mask;   /* a display list contains glDepthMask */
 static void depth_mark_list_dirty(void)
 {
     struct gl_scale_state *st;
+    st = (tls_glstate != TLS_OUT_OF_INDEXES) ? TlsGetValue(tls_glstate) : NULL;
+    if (st && !st->draw_fbo) window_depth_use(st, "a display list");
     if (!lists_set_depth_mask) { depth_mark_dirty(FALSE, 0); return; }
     depth_mark_dirty(TRUE, 0);
     st = (tls_glstate != TLS_OUT_OF_INDEXES) ? TlsGetValue(tls_glstate) : NULL;
@@ -4525,7 +4543,112 @@ static void wmgl_keep_copied_depth(void)
     if (depth_mask) r_glDepthMask(GL_TRUE);
 }
 
+static void window_depth_copied(struct gl_scale_state *st, const void *region, BOOL save, unsigned bits, int x, int y, int w, int h);
+
 #include "bufregion.c"
+
+/* ---- MEMDC_GL_KEEP_DEPTH: the window's depth and stencil outlive a present, as with the drivers on Windows ----
+ * WineMetalGL drops both at each SwapBuffers and each flush of the front buffer. OpenGL allows that, but Solid Edge draws a
+ * selection on top of the picture that is already shown, with the depth test on and depth writes off. Without the
+ * model's depth, faces and edges further back cover the ones in front until the view moves and everything is redrawn.
+ * So depth and stencil are copied to a framebuffer object before a present, and put back when something first needs them.
+ * A frame that starts with a full glClear does not need them; it costs one copy on the GPU. */
+static void window_depth_log(const char *what, const char *detail)
+{
+    static int lines;
+    if (keep_depth > 1 && lines++ < 20000)
+        fprintf(stderr, "memdc_gl depth: [%lu] %s%s, draw buffer %#x\n", GetTickCount(), what, detail, current_draw_buffer);
+}
+
+static void window_depth_save(HDC dc)
+{
+    struct gl_scale_state *st = cur_glstate();
+    struct rc_state *rcs = st ? st->rcs : NULL;
+    HWND wnd;
+    int w, h;
+
+    if (!keep_depth || !depth_copy_fix || !is_wmgl || !rcs || rcs->kept_failed || st->list_mode || current_md() ||
+        !r_GetCurrentDC || r_GetCurrentDC() != dc || !(wnd = WindowFromDC(dc)) || !br_ready())
+        return;
+    draw_area_size(&w, &h);
+    if (w <= 0 || h <= 0) return;
+    /* Nothing has touched the window's depth since the last present: the copy still holds it. */
+    if (rcs->kept_waiting && rcs->kept_wnd == wnd && rcs->kept_w == w && rcs->kept_h == h) return;
+    rcs->kept_waiting = FALSE;
+    if (!rcs->kept_checked)
+    {
+        GLint depth = 0;
+        int i;
+        if (st->draw_fbo || st->read_fbo) return;   /* ask about the window itself, next time */
+        rcs->kept_checked = TRUE;
+        r_glGetIntegerv(0x0D56 /* GL_DEPTH_BITS */, &depth);
+        if (!depth || !(rcs->kept_depth = calloc(1, sizeof(*rcs->kept_depth)))) { rcs->kept_failed = TRUE; return; }
+        rcs->kept_depth->bits = WGL_DEPTH_BUFFER_BIT_ARB | WGL_STENCIL_BUFFER_BIT_ARB;
+        for (i = 0; i < 16 && r_glGetError(); i++) {}
+        region_blit(rcs->kept_depth, TRUE, 0, 0, w, h, 0, 0);
+        if (r_glGetError()) { rcs->kept_failed = TRUE; window_depth_log("cannot be copied", ""); return; }
+    }
+    else if (!region_blit(rcs->kept_depth, TRUE, 0, 0, w, h, 0, 0)) return;
+    rcs->kept_wnd = wnd;
+    rcs->kept_w = w;
+    rcs->kept_h = h;
+    rcs->kept_waiting = TRUE;
+    window_depth_log("present", "");
+}
+
+static void window_depth_put_back(struct gl_scale_state *st, const char *why)
+{
+    struct rc_state *rcs = st->rcs;
+    HDC dc = r_GetCurrentDC();
+    int w, h;
+    rcs->kept_waiting = FALSE;   /* first: region_blit gets here again */
+    draw_area_size(&w, &h);
+    if (!dc || WindowFromDC(dc) != rcs->kept_wnd || w != rcs->kept_w || h != rcs->kept_h) return;
+    region_blit(rcs->kept_depth, FALSE, 0, 0, w, h, 0, 0);
+    window_depth_log("put back for ", why);
+}
+
+/* Before glClear: a clear of the whole depth buffer makes the copy useless. */
+static void window_depth_clear(GLbitfield mask)
+{
+    struct gl_scale_state *st = cur_glstate();
+    struct rc_state *rcs = st ? st->rcs : NULL;
+    GLboolean scissor, depth_mask;
+    if (!rcs || !rcs->kept_waiting || st->draw_fbo || st->list_mode) return;
+    if (mask & GL_DEPTH_BUFFER_BIT)
+    {
+        if (rcs->state_valid) { scissor = rcs->scissor_en; depth_mask = rcs->depth_mask; }
+        else { scissor = p_IsEnabled(GL_SCISSOR_TEST); p_GetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask); }
+        if (scissor && depth_mask)
+        {
+            GLint box[4] = { 0 };
+            r_glGetIntegerv(GL_SCISSOR_BOX, box);
+            scissor = box[0] > 0 || box[1] > 0 || box[0] + box[2] < rcs->kept_w || box[1] + box[3] < rcs->kept_h;
+        }
+        if (!scissor && depth_mask) { rcs->kept_waiting = FALSE; return; }
+    }
+    window_depth_use(st, "a partial clear");
+}
+
+/* Before a buffer region is copied from or to the window. */
+static void window_depth_copied(struct gl_scale_state *st, const void *region, BOOL save, unsigned bits, int x, int y, int w, int h)
+{
+    struct rc_state *rcs = st ? st->rcs : NULL;
+    if (!rcs || region == rcs->kept_depth || !(bits & (WGL_DEPTH_BUFFER_BIT_ARB | WGL_STENCIL_BUFFER_BIT_ARB))) return;
+    window_depth_log(save ? "region saved" : "region restored", "");
+    if (!save && (bits & WGL_DEPTH_BUFFER_BIT_ARB) && x <= 0 && y <= 0 && x + w >= rcs->kept_w && y + h >= rcs->kept_h)
+        rcs->kept_waiting = FALSE;   /* all of it is replaced */
+    window_depth_use(st, save ? "saving a region" : "restoring a region");
+}
+
+static void window_depth_free(struct rc_state *rcs)   /* its context is current */
+{
+    if (rcs->kept_depth->fbo) p_DeleteFramebuffers(1, &rcs->kept_depth->fbo);
+    if (rcs->kept_depth->depth) p_DeleteRenderbuffers(1, &rcs->kept_depth->depth);
+    free(rcs->kept_depth);
+    rcs->kept_depth = NULL;
+    rcs->kept_waiting = rcs->kept_checked = FALSE;
+}
 #include "font_outlines.c"
 
 /* ---- Diagnostics: paths of Solid Edge "regions" (method 3 = glBlitFramebuffer) and draw buffers ---- */
@@ -4640,6 +4763,15 @@ static void APIENTRY my_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint s
         {
             if (orig_sw == orig_dw) dx1 = dx0 + (sx1 - sx0);
             if (orig_sh == orig_dh) dy1 = dy0 + (sy1 - sy0);
+        }
+    }
+    if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))
+    {
+        struct gl_scale_state *st = cur_glstate();
+        if (st && (!st->draw_fbo || !st->read_fbo))
+        {
+            window_depth_log(st->draw_fbo ? "copied out of the window" : "copied into the window", "");
+            window_depth_use(st, "a copy");
         }
     }
     if (mask & GL_DEPTH_BUFFER_BIT)
@@ -5602,6 +5734,9 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format
     if (ui_trace.on) ui_trace_gl("glReadPixels", __builtin_return_address(0));
     struct gl_scale_state *st;
     BOOL use_fast_bgr = (format == GL_BGR && type == GL_UNSIGNED_BYTE);
+    if ((format == 0x1902 /* GL_DEPTH_COMPONENT */ || format == 0x1901 /* GL_STENCIL_INDEX */ ||
+         format == 0x84F9 /* GL_DEPTH_STENCIL */) && (st = cur_glstate()) && !st->read_fbo)
+        window_depth_use(st, "glReadPixels");
     if (use_fast_bgr && ui_post.mod && is_wmgl && !x && !y && pixels && GetCurrentThreadId() == ui_idle.tid &&
         !current_md() && ui_post_read(__builtin_return_address(0), r_GetCurrentDC(), r_GetCurrentContext(), w, h,
                                       ui_idle.mod && (ui_idle.peek || ui_idle.quiet)))
@@ -6120,6 +6255,7 @@ void APIENTRY glClear(GLbitfield mask)
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
+    if (!md) window_depth_clear(mask);
     depth_mark_dirty(TRUE, mask);
     r_glClear(mask);
 }
@@ -6733,6 +6869,7 @@ void APIENTRY glNewList(GLuint list, GLenum mode)
 {
     if (ui_trace.on) ui_trace_gl("glNewList", __builtin_return_address(0));
     struct gl_scale_state *st = cur_glstate();
+    if (mode == GL_COMPILE_AND_EXECUTE) window_depth_use(st, "a display list");
     r_glNewList(list, mode);
     if (st) st->list_mode = mode;
 }
@@ -9643,7 +9780,9 @@ static BOOL wmgl_swap(HDC dc)
 static LARGE_INTEGER last_wmgl_swap;
 static BOOL trace_swap(HDC dc)
 {
-    BOOL ret = wmgl_swap(dc);
+    BOOL ret;
+    window_depth_save(dc);
+    ret = wmgl_swap(dc);
     if (ui_trace.on) ui_trace_present();
     return ret;
 }
@@ -9749,12 +9888,13 @@ static void release_transfer_objects(HGLRC rc)
     LeaveCriticalSection(&lock);
     if (!s || !(s->seed_tex || s->read_pbo || s->hilite_stencil_fbo || s->hilite_stencil_tex ||
                 s->hilite_dst_fbo || s->hilite_vao || s->hilite_prog ||
-                s->drawpix_tex || s->drawpix_vao || s->drawpix_prog)) return;
+                s->drawpix_tex || s->drawpix_vao || s->drawpix_prog || s->kept_depth)) return;
     if (old_rc != rc)
     {
         if ((c = find_ctx(rc)) && c->md) dc = c->md->wdc;
         if (!dc || !r_MakeCurrent(dc, rc)) return;
     }
+    if (s->kept_depth) window_depth_free(s);
     if (s->seed_fbo) xf.DeleteFramebuffers(1, &s->seed_fbo);
     if (s->seed_tex) xf.DeleteTextures(1, &s->seed_tex);
     if (s->read_pbo) xf.DeleteBuffers(1, &s->read_pbo);
@@ -9798,6 +9938,7 @@ static void forget_rc_state(HGLRC rc)
         front_dirty = FALSE;
         current_draw_buffer = 0x0405;
     }
+    free(s->kept_depth);
     free(s);
 }
 
@@ -10575,6 +10716,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *fdp = getenv("MEMDC_GL_FAST_DRAWPIX");
         const char *dpc = getenv("MEMDC_GL_DEPTH_CACHE");
         const char *dcf = getenv("MEMDC_GL_DEPTH_COPY_FIX");
+        const char *kdp = getenv("MEMDC_GL_KEEP_DEPTH");
         const char *qch = getenv("MEMDC_GL_QUERY_CACHE");
         const char *spf = getenv("MEMDC_GL_SAMPLES_FIX");
         const char *nwf = getenv("MEMDC_GL_NEW_WINDOW_FILL");
@@ -10648,6 +10790,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         fast_drawpix = !(fdp && *fdp == '0');
         depth_cache = !(dpc && *dpc == '0');
         depth_copy_fix = !(dcf && *dcf == '0');
+        if (kdp && *kdp) keep_depth = atoi(kdp);
         query_cache = !(qch && *qch == '0');
         samples_fix = !(spf && *spf == '0');
         new_window_fill = !(nwf && *nwf == '0');

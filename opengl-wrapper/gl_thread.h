@@ -104,7 +104,7 @@ static struct
     struct glt_context ctx[GLT_CONTEXTS], *cur;
     BOOL answers;
     volatile LONG names_lost;   /* glt_names has to be emptied */
-    GLint clip_planes;
+    GLint max_lights, max_clip_planes;
     double per_us;
     unsigned int fp_sse;    /* the UI thread's rounding and precision settings, which OpenGL calculates with */
     unsigned short fp_x87;
@@ -226,7 +226,7 @@ static LONG glt_wait(UINT code, void *args)
  *
  * Before it uses a texture or a display list, Solid Edge asks whether it exists: 110 times per frame, and each time the queue
  * would have to run empty first. Once OpenGL has said yes, that stays true until the name is deleted. "No" is never kept.
- * GL_MAX_CLIP_PLANES, also asked again and again, never changes. MEMDC_GL_THREAD_ANSWERS=0 always asks. */
+ * GL_MAX_LIGHTS and GL_MAX_CLIP_PLANES, also asked again and again, never change. MEMDC_GL_THREAD_ANSWERS=0 always asks. */
 #define GLT_NAMES 16384
 static struct glt_name { UINT64 contexts; UINT name, kind; } glt_names[GLT_NAMES];
 
@@ -284,20 +284,34 @@ static void glt_names_deleted(UINT code, const BYTE *p, UINT size)
     }
 }
 
-/* glGetIntegerv of a value that is known: TRUE when it was answered. */
+/* Where the answer to this glGetIntegerv is kept, NULL: nowhere, it can change. */
+static GLint *glt_constant(UINT code, const BYTE *p)
+{
+    if (!glt.answers || glt.kind[code] != GLT_GET_INTEGER) return NULL;
+    switch (*(const UINT *)p)
+    {
+    case 0x0D31: return &glt.max_lights;
+    case 0x0D32: return &glt.max_clip_planes;
+    }
+    return NULL;
+}
+
+/* TRUE when it was answered. */
 static BOOL glt_answer_integer(UINT code, const BYTE *p)
 {
+    const GLint *known = glt_constant(code, p);
     GLint *to = *(GLint *const *)(p + 8);
-    if (!glt.answers || glt.kind[code] != GLT_GET_INTEGER || *(const UINT *)p != 0x0D32 || !glt.clip_planes || !to) return FALSE;
-    *to = glt.clip_planes;
+    if (!known || !*known || !to) return FALSE;
+    *to = *known;
     glt.st.answered++;
     return TRUE;
 }
 
 static void glt_learn_integer(UINT code, const BYTE *p)
 {
+    GLint *known = glt_constant(code, p);
     const GLint *from = *(GLint *const *)(p + 8);
-    if (glt.kind[code] == GLT_GET_INTEGER && *(const UINT *)p == 0x0D32 && from && *from > 0) glt.clip_planes = *from;
+    if (known && from && *from > 0) *known = *from;
 }
 
 /* MEMDC_GL_THREAD_LOG=2 */
