@@ -664,9 +664,9 @@ If item 2 fails (`suchen → 0`), the patch did not take effect: check bytes or 
   vfunc+0x80 with the parent's window. If the parent is not in the table, the message counts as "not for the cube".
 - A part's view is built before the first `wglMakeCurrent` after view.dvx loads, so before the NOP patch, and its entry in
   `0xb4a0` is lost. The hook repaired `0xb7e0` only. It now does the same for `0xb4a0`.
-- Established from the code: the above, except that a sketch's view is of type 4. That is inferred from the last run's
-  log (in a sketch, hovering and clicking the cube caused no cube redraws). `MEMDC_GL_TRACE_UI=1` now logs
-  `view … type 4 (nested), input goes to …, which is registered` when the sketch opens, which settles it.
+- Confirmed on 2026-12-24 with `MEMDC_GL_TRACE_UI=1`: the part's view "was missing from the table of parent views, added",
+  then the sketch's view logged `type 4 (nested), input goes to` that same view, `which is registered`. The cube works in
+  the sketch. For views that are not nested the line says "NOT registered"; that is normal, they never use this table.
 
 ### 7.8 Alignment with Track (b) (`docs/hud-b-refresh.md`)
 
