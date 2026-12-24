@@ -2,6 +2,7 @@
  *  - the depth read-back cache (MEMDC_GL_DEPTH_CACHE) after every way to change the depth buffer
  *  - depth copied into the window right after a present, as Solid Edge does before it draws a selection
  *  - an anti-aliased framebuffer read back as Solid Edge does for the preview it saves in a file
+ *  - a new window that nothing was drawn in yet
  *  - the reused texture for glDrawPixels (MEMDC_GL_FAST_DRAWPIX) with state set that glDrawPixels must ignore
  * No Solid Edge needed: tests/run-cache-test.sh */
 #include <windows.h>
@@ -155,6 +156,37 @@ static void check_preview(int samples)
            ok ? "ok  " : "FAIL", samples, max, "", got[middle], got[middle + 1], got[middle + 2], error);
 }
 
+/* A new window must not show memory that nothing was drawn to, and filling it must not change any OpenGL state. */
+static void check_new_window(HDC old_dc, HGLRC rc, const PIXELFORMATDESCRIPTOR *pfd)
+{
+    const COLORREF want = GetSysColor(COLOR_WINDOW);
+    HWND wnd = CreateWindowA("STATIC", "new window", WS_POPUP | WS_VISIBLE, 420, 0, 320, 240, NULL, NULL, NULL, NULL);
+    HDC dc = GetDC(wnd);
+    GLubyte got[4] = { 0 };
+    GLfloat clear[4] = { 0 };
+    GLenum error;
+    int ok;
+    while (glGetError()) {}
+    glClearColor(0.25f, 0.5f, 0.75f, 0);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 1, 1);
+    wglSetPixelFormat(dc, wglChoosePixelFormat(dc, pfd), pfd);
+    ok = wglMakeCurrent(dc, rc);
+    glReadPixels(100, 100, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+    error = glGetError();
+    ok = ok && !error && got[0] == GetRValue(want) && got[1] == GetGValue(want) && got[2] == GetBValue(want) &&
+         glIsEnabled(GL_SCISSOR_TEST) && clear[0] == 0.25f && clear[1] == 0.5f && clear[2] == 0.75f;
+    failures += !ok;
+    printf("%s  new window %d,%d,%d (expected %d,%d,%d), clear color %.2f,%.2f,%.2f, error %#x\n", ok ? "ok  " : "FAIL",
+           got[0], got[1], got[2], GetRValue(want), GetGValue(want), GetBValue(want), clear[0], clear[1], clear[2], error);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 0);
+    wglMakeCurrent(old_dc, rc);
+    ReleaseDC(wnd, dc);
+    DestroyWindow(wnd);
+}
+
 static void check_drawpixels(const char *what)
 {
     static DWORD src[TILE * TILE], got[TILE * TILE];
@@ -276,6 +308,8 @@ int main(void)
             check_preview(8);
         }
     }
+
+    check_new_window(dc, rc, &pfd);
 
     glDisable(GL_DEPTH_TEST);
     glRasterPos2f(-0.5f, -0.5f);

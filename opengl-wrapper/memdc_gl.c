@@ -92,6 +92,7 @@ static void  (APIENTRY *r_glEndList)(void);
 static void  (APIENTRY *r_glPushAttrib)(GLbitfield);
 static void  (APIENTRY *r_glPopAttrib)(void);
 static void  (APIENTRY *r_glClear)(GLbitfield);
+static void  (APIENTRY *r_glClearColor)(GLclampf, GLclampf, GLclampf, GLclampf);
 static void  (APIENTRY *r_glDrawArrays)(GLenum, GLint, GLsizei);
 static void  (APIENTRY *r_glDrawElements)(GLenum, GLsizei, GLenum, const GLvoid *);
 static void  (APIENTRY *r_glDrawRangeElements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const GLvoid *);
@@ -284,6 +285,7 @@ static BOOL fast_drawpix = TRUE;
 static BOOL depth_cache = TRUE;
 static BOOL depth_copy_fix = TRUE;
 static BOOL samples_fix = TRUE;
+static BOOL new_window_fill = TRUE;
 static int wmgl_coalesce_ms = 4;
 static volatile LONG perf_front_msg, perf_front_timer;   /* delayed front presents: after the message, by the timer */
 static volatile LONGLONG perf_front_wait_qpc, perf_front_wait_max;
@@ -8956,6 +8958,27 @@ static void wmgl_ensure_vsync_off(HWND glw)
     }
 }
 
+/* WineMetalGL does not initialize the picture of a new window. On Apple GPUs that shows as magenta when the window is
+ * presented before Solid Edge has drawn in it. Fill it once with the window color. */
+static void wmgl_fill_new_window(HWND wnd)
+{
+    static const WCHAR filled[] = L"memdc_gl_filled";
+    struct gl_scale_state *st = cur_glstate();
+    COLORREF c = GetSysColor(COLOR_WINDOW);
+    GLint fbo = 0;
+    if (!new_window_fill || (st && st->list_mode) || GetPropW(wnd, filled)) return;
+    r_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &fbo);
+    if (fbo) return;
+    SetPropW(wnd, filled, (HANDLE)1);
+    r_glPushAttrib(GL_COLOR_BUFFER_BIT | GL_SCISSOR_BIT);
+    r_glDisable(0x0C11 /* GL_SCISSOR_TEST */);
+    r_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    r_glClearColor(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, 1.0f);
+    r_glClear(GL_COLOR_BUFFER_BIT);
+    r_glPopAttrib();
+    TRACE("New OpenGL window %p filled\n", wnd);
+}
+
 BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
 {
     static int all_hooks_done;
@@ -9005,6 +9028,7 @@ BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
     {
         HWND glw = hdc ? WindowFromDC(hdc) : NULL;
         detect_wmgl();
+        if (glw) wmgl_fill_new_window(glw);
         if (wmgl_backstage && glw) wmgl_register_view(glw, hdc, rc);
         if (glw) wmgl_ensure_vsync_off(glw);
         if (readpix_cache || depth_cache)
@@ -10070,6 +10094,7 @@ static BOOL load_real(HMODULE self)
     GET(r_glPushAttrib, "glPushAttrib");
     GET(r_glPopAttrib, "glPopAttrib");
     GET(r_glClear, "glClear");
+    GET(r_glClearColor, "glClearColor");
     GET(r_glDrawArrays, "glDrawArrays");
     GET(r_glDrawElements, "glDrawElements");
     GET(r_glRectf, "glRectf");
@@ -10122,6 +10147,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *dpc = getenv("MEMDC_GL_DEPTH_CACHE");
         const char *dcf = getenv("MEMDC_GL_DEPTH_COPY_FIX");
         const char *spf = getenv("MEMDC_GL_SAMPLES_FIX");
+        const char *nwf = getenv("MEMDC_GL_NEW_WINDOW_FILL");
         const char *wcms = getenv("MEMDC_GL_WMGL_COALESCE_MS");
         const char *hl = getenv("MEMDC_GL_HANGLOG");
         const char *dl = getenv("MEMDC_GL_DEBUG_LAYERED");
@@ -10168,6 +10194,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         depth_cache = !(dpc && *dpc == '0');
         depth_copy_fix = !(dcf && *dcf == '0');
         samples_fix = !(spf && *spf == '0');
+        new_window_fill = !(nwf && *nwf == '0');
         if (wcms && *wcms)
         {
             int ms = atoi(wcms);
