@@ -11,12 +11,16 @@ x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_trace_tes
 x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_tools_test.exe" "$HERE/tests/ui_tools_test.c" -luser32 || exit 1
 x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_bar_test.exe" "$HERE/tests/ui_bar_test.c" -luser32 || exit 1
 x86_64-w64-mingw32-gcc -O2 -Wall -o "$HERE/out/ui_hole_test.exe" "$HERE/tests/ui_hole_test.c" || exit 1
+x86_64-w64-mingw32-gcc -O2 -Wall -o "$HERE/out/ui_echo_test.exe" "$HERE/tests/ui_echo_test.c" -luser32 -lgdi32 || exit 1
+x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-function -o "$HERE/out/ui_post_test.exe" "$HERE/tests/ui_post_test.c" -luser32 -lgdi32 || exit 1
 cd "$HERE/out"
 rc=0
 WINEDEBUG=-all "$WINE" ui_idle_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_trace_test.exe </dev/null 2>/dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_tools_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_bar_test.exe </dev/null || rc=1
+WINEDEBUG=-all "$WINE" ui_echo_test.exe </dev/null || rc=1
+WINEDEBUG=-all "$WINE" ui_post_test.exe </dev/null || rc=1
 WINEDEBUG=-all "$WINE" ui_hole_test.exe \
   "Z:$SE_ROOT/runtime/MetalSharp-Wine-x86_64.app/Contents/lib/wine/x86_64-unix/winemetalgl.so" </dev/null || rc=1
 exit $rc

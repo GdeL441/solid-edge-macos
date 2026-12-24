@@ -60,6 +60,8 @@ static struct
 } ui_idle;
 
 static void (*ui_idle_waiting)(void);   /* called when the message loop is about to wait */
+static DWORD (*ui_idle_late_wait)(void);  /* ms until something is to be done if no message comes, or INFINITE */
+static void (*ui_idle_late)(void);        /* does it */
 
 static LONGLONG ui_idle_now(void)
 {
@@ -109,6 +111,17 @@ static BOOL WINAPI ui_idle_GetMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi)
         ui_idle.empty = NULL;
         if (ui_trace.on) ui_trace_done(FALSE);
         if (ui_idle_waiting) ui_idle_waiting();
+        while (ui_idle_late && !hwnd && !lo && !hi)
+        {
+            MSG next;
+            DWORD wait, got;
+            LONGLONG since;
+            if (ui_idle.PeekMessageW(&next, NULL, 0, 0, PM_NOREMOVE) || (wait = ui_idle_late_wait()) == INFINITE) break;
+            since = ui_trace.on ? ui_trace_wait_begin() : 0;
+            got = wait ? MsgWaitForMultipleObjectsEx(0, NULL, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) : WAIT_TIMEOUT;
+            ui_trace_wait_end(since);
+            if (got == WAIT_TIMEOUT) ui_idle_late();
+        }
         while (ui_idle.owed && !hwnd && !lo && !hi && ui_idle_function(__builtin_return_address(0)) == ui_idle.owed)
         {
             MSG next;

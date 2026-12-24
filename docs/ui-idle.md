@@ -53,6 +53,28 @@ pointer in the memory of `winemetalgl.so`, no file; a version that looks differe
 says `boxes over the 3D view show after 15 ms instead of 250` when it worked. `MEMDC_GL_HOLE_DELAY=250` switches it off.
 Tried in Solid Edge on the Mac: the size box opens much quicker.
 
+## Typed digits that show late (`opengl-wrapper/ui_echo.h`)
+
+A timeline of typing into the size box shows that Solid Edge handles and paints each digit in 2 to 7 ms. They still showed
+late, so the time goes by between the window's pixels and the screen. winemac.drv has two buffers per window and hands them to
+the window's layer in turn. Two flushes within one refresh of the screen hand over the buffer that is on the screen already;
+macOS sees no change, and the new digit stays invisible until the next flush, such as the next blink of the caret. A digit
+makes two or three: `EndPaint` flushes, and so does the end of the message queue after the caret was drawn. This follows from
+the code of the installed Wine; **it has not been confirmed on the Mac yet.**
+
+Once a window has been quiet for 20 ms after a paint, key or click, a thread of its own flushes it once more. While painting
+goes on, it does so about every 60 ms. This applies to every window, toolbars and dialogs too. `MEMDC_GL_SHOW_AGAIN=0`
+switches it off.
+
+## The copy of the 3D view that nobody sees (`opengl-wrapper/ui_post.h`)
+
+After each redraw `render.dll` reads the whole view back from the graphics card and paints it on the window with `BitBlt`
+(`ENABLE_POST_BUFFER`). On the Mac the view is a layer above those pixels. Of the 17 to 22 ms that a changed highlight took in
+the timeline, the read was 7.5 to 8.5 ms and the `BitBlt` 2.5 ms. The first copy of a view is made as before; later ones are
+left out, and one follows when the message loop has had nothing to do for 150 ms. Until then, something that takes its
+background from the window's own pixels sees the view as it was before. **Not tried in Solid Edge yet.**
+`MEMDC_GL_VIEW_COPY_LATER=0` switches it off. With the timeline on, the log counts the copies left out.
+
 ## Not solved by this
 
 - Creating the buttons of a command bar and laying it out: about 90 ms per layout, spread over many small steps.

@@ -445,6 +445,8 @@ static HWND se_main_root;
 #include "ui_tools.h"
 #include "ui_bar.h"
 #include "ui_hole.h"
+#include "ui_echo.h"
+#include "ui_post.h"
 #include "ui_trace_calls.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
@@ -5510,6 +5512,10 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format
     if (ui_trace.on) ui_trace_gl("glReadPixels", __builtin_return_address(0));
     struct gl_scale_state *st;
     BOOL use_fast_bgr = (format == GL_BGR && type == GL_UNSIGNED_BYTE);
+    if (use_fast_bgr && ui_post.mod && is_wmgl && !x && !y && pixels && GetCurrentThreadId() == ui_idle.tid &&
+        !current_md() && ui_post_read(__builtin_return_address(0), r_GetCurrentDC(), r_GetCurrentContext(), w, h,
+                                      ui_idle.mod && (ui_idle.peek || ui_idle.quiet)))
+        return;
     if (fast_hilite && is_wmgl && !current_md() && x == 0 && y == 0 && w >= 64 && h >= 64 &&
         format == 0x1901 /* GL_STENCIL_INDEX */ && type == GL_UNSIGNED_BYTE && pixels &&
         is_hilite_caller(__builtin_return_address(0)))
@@ -7985,6 +7991,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     MSG grip, traced = { 0 }, *loop_msg = (MSG *)lpMsg;
     LRESULT ret;
     BOOL internal, was_move;
+    HWND root = NULL;
     int was_click;
     if (hanglog_ms > 0) hanglog_alive();
     if (!ui_idle.tid && se_main_root) ui_idle.tid = GetWindowThreadProcessId(se_main_root, NULL);
@@ -7995,6 +8002,8 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
         ui_calls_reset();
     }
     if (lpMsg) traced = *lpMsg;
+    if (ui_echo.on && traced.hwnd && ui_echo_paints(traced.message) && GetCurrentThreadId() == ui_idle.tid)
+        root = GetAncestor(traced.hwnd, GA_ROOT);
     internal = ui_idle_internal(lpMsg, caller);
     if (sizegrip_fix && lpMsg && lpMsg->message == WM_NCLBUTTONDOWN && lpMsg->hwnd)
     {
@@ -8019,6 +8028,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     ui_tools_end(was_move);
     if (internal) ui_idle_dispatched(loop_msg, caller);
     wmgl_message_done();
+    if (root && !process_exiting()) ui_echo_painted(traced.message, traced.hwnd, root);
     if (ui_trace.on)
     {
         ui_calls_report();
@@ -8736,6 +8746,70 @@ static SHORT WINAPI se_render_GetAsyncKeyState(int vKey)
     return val;
 }
 
+/* The copy of the view that ui_post.h put off: from the window's buffer to its GDI pixels. */
+static void ui_post_late(void)
+{
+    static HDC mem;
+    static HBITMAP bmp;
+    static void *bits;
+    static int bw, bh;
+    static const GLenum pack[] = { GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH_, GL_PACK_SKIP_ROWS_, GL_PACK_SKIP_PIXELS_ };
+    HWND wnd = ui_post.dc ? WindowFromDC(ui_post.dc) : NULL;
+    HDC dc = ui_post.dc, old_dc = r_GetCurrentDC();
+    HGLRC rc = ui_post.rc, old_rc = r_GetCurrentContext();
+    GLint old[4], read_buffer = GL_BACK, read_fbo = 0, i;
+    int w = ui_post.w, h = ui_post.h;
+    RECT client;
+    BOOL other = old_dc != dc || old_rc != rc;
+
+    ui_post.due = FALSE;
+    if (process_exiting() || !wnd || current_md() || !GetClientRect(wnd, &client) || client.bottom != h ||
+        ((client.right + 3) & ~3) != w)
+    {
+        ui_post.dc = NULL;      /* the next redraw makes its own copy again */
+        return;
+    }
+    if (bw != w || bh != h)
+    {
+        BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), w, h, 1, 24, BI_RGB } };
+        HBITMAP n = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (!n) return;
+        if (!mem) mem = CreateCompatibleDC(NULL);
+        SelectObject(mem, n);
+        if (bmp) DeleteObject(bmp);
+        bmp = n;
+        bw = w;
+        bh = h;
+    }
+    if (other && !wglMakeCurrent(dc, rc)) return;
+    r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &read_fbo);
+    if (!read_fbo)
+    {
+        r_glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+        for (i = 0; i < 4; i++) { r_glGetIntegerv(pack[i], &old[i]); r_glPixelStorei(pack[i], i ? 0 : 4); }
+        if (read_buffer != GL_BACK) glReadBuffer(GL_BACK);
+        glReadPixels(0, 0, w, h, GL_BGR, GL_UNSIGNED_BYTE, bits);
+        if (read_buffer != GL_BACK) glReadBuffer(read_buffer);
+        for (i = 0; i < 4; i++) r_glPixelStorei(pack[i], old[i]);
+        ui_post.BitBlt(dc, 0, 0, client.right, h, mem, 0, 0, SRCCOPY);
+        ui_post.late++;
+        if (ui_trace.on && (ui_post.late == 1 || ui_post.late % 100 == 0))
+            fprintf(stderr, "ui   copies of the view left out: %ld, made later: %ld\n", ui_post.skipped, ui_post.late);
+    }
+    if (other) wglMakeCurrent(old_dc, old_rc);
+}
+
+static void ui_post_patch(HMODULE mod)
+{
+    if (!mod || ui_post.mod || !ui_post.on) return;
+    ui_post.BitBlt = BitBlt;
+    if (!ui_patch_import(mod, "gdi32.dll", "BitBlt", (void *)ui_post_BitBlt)) return;
+    ui_post.size = ((IMAGE_NT_HEADERS *)((BYTE *)mod + ((IMAGE_DOS_HEADER *)mod)->e_lfanew))->OptionalHeader.SizeOfImage;
+    ui_idle_late_wait = ui_post_wait;
+    ui_idle_late = ui_post_late;
+    ui_post.mod = (BYTE *)mod;
+}
+
 static void patch_render_module(HMODULE mod)
 {
     static HMODULE patched_render;
@@ -8820,6 +8894,7 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
              _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"render.dll", 10) == 0)
     {
         patch_render_module((HMODULE)data->Loaded.DllBase);
+        ui_post_patch((HMODULE)data->Loaded.DllBase);
     }
     else if (data->Loaded.BaseDllName->Length == 10 * sizeof(wchar_t) &&
              _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"Visual.dll", 10) == 0)
@@ -8985,7 +9060,7 @@ static void setup_trnsup_hook(void)
     if (GetModuleHandleW(L"mshtml.dll")) mshtml_loaded = TRUE;
     if (xul) { patch_xul_module(xul); patch_dispatch_module(xul); }
     if (url) patch_dispatch_module(url);
-    if (rnd) patch_render_module(rnd);
+    if (rnd) { patch_render_module(rnd); ui_post_patch(rnd); }
     if (xtp) { patch_toolkitpro_module(xtp); install_xtp_atlas_fix(); install_xtp_panel_fix(); }
     if (vis) record_visual_bounds(vis);
     if (!win32u) win32u = LoadLibraryW(L"win32u.dll");
@@ -9161,6 +9236,7 @@ BOOL WINAPI wglDeleteContext(HGLRC rc)
         if (wmgl_views[i].rc == rc) wmgl_views[i].rc = NULL;
         if (wmgl_views[i].sync_rc == rc) wmgl_views[i].sync_rc = NULL;
     }
+    ui_post_forget(rc);
     release_transfer_objects(rc);
     if (readpix_cache) rpix_delete_context(rc);
     if (depth_cache) depth_cache_delete_context(rc);
@@ -10310,6 +10386,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *osf = getenv("MEMDC_GL_ONSCREEN_FIX");
         const char *blt = getenv("MEMDC_GL_BAR_LATER");
         const char *hod = getenv("MEMDC_GL_HOLE_DELAY");
+        const char *sha = getenv("MEMDC_GL_SHOW_AGAIN");
+        const char *vcl = getenv("MEMDC_GL_VIEW_COPY_LATER");
         const char *fab = getenv("MEMDC_GL_FAST_APPBAR");
         const char *fhi = getenv("MEMDC_GL_FAST_HILITE");
         const char *fbr = getenv("MEMDC_GL_FAST_BUFREGION");
@@ -10360,7 +10438,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_trace.on = tui && *tui && *tui != '0';
         ui_tools.timers = !(hvt && *hvt == '0');
         ui_tools.onscreen = !(osf && *osf == '0');
-        ui_tools.log = ui_bar.log = ui_hole.log = ui_trace.on;
+        ui_tools.log = ui_bar.log = ui_hole.log = ui_echo.log = ui_trace.on;
+        ui_echo.on = !(sha && *sha == '0');
+        ui_post.on = !(vcl && *vcl == '0');
         ui_trace_in_box = is_in_view_box;
         ui_trace_calls = ui_calls_loop;
         if (hod && *hod) ui_hole.ms = atoi(hod);
