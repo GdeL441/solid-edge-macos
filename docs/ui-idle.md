@@ -34,7 +34,8 @@ No Solid Edge file is changed; the wrapper redirects imports of `jengine.dll` in
 
 ## Hover highlight and command bar (`opengl-wrapper/ui_tools.h`)
 
-Found in a timeline from the Mac (24 December) and the code of the modules named here. **Not tried in Solid Edge yet.**
+Found in a timeline from the Mac (24 December) and the code of the modules named here. Tried in Solid Edge on the Mac: the
+highlight is much better, and tools start faster.
 
 | Cause | Change | Switch off with |
 |---|---|---|
@@ -51,4 +52,4 @@ Found in a timeline from the Mac (24 December) and the code of the modules named
 
 Off by default. Writes `ui` lines to `logs/start.log` for the UI thread: each message that took 5 ms or more or showed a
 picture, how long it had waited in the queue, windows created or shown meanwhile, and idle work between messages. `@7` is a
-call stack, printed in full once. Nothing is suspended or sampled. Key presses appear without the key.
+call stack, printed in full once. A `calls` line sums up the window and text calls of a message of 30 ms or more. Nothing is suspended or sampled. Key presses appear without the key.

@@ -441,6 +441,7 @@ static HWND se_main_root;
 #include "ui_trace.h"
 #include "ui_idle.h"
 #include "ui_tools.h"
+#include "ui_trace_calls.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
 static volatile LONG wmgl_covers_dirty;
@@ -2078,8 +2079,8 @@ static BOOL WINAPI se_UpdateLayeredWindow(HWND hwnd, HDC hdcDst, POINT *pptDst, 
         hwnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags);
 }
 
-static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
-                                         LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime)
+static void wmgl_on_winevent(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
+                             LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime)
 {
     DWORD cur_tid;
     HWND hiding, par, gpar;
@@ -2254,6 +2255,14 @@ after_covers:
         if (event == EVENT_OBJECT_HIDE)
             wmgl_arm_settle_timer();
     }
+}
+
+static void CALLBACK wmgl_cover_winevent(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
+                                         LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime)
+{
+    BOOL timed = ui_trace.on && ui_call_begin();
+    wmgl_on_winevent(hook, event, hwnd, idObject, idChild, dwEventThread, dwmsEventTime);
+    if (timed) ui_call_end(UI_CALL_EVENTS, NULL, event);
 }
 
 static void wmgl_register_view(HWND gl_hwnd, HDC hdc, HGLRC rc)
@@ -7940,6 +7949,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     {
         ui_trace_init(ui_idle.tid);
         ui_trace_begin(lpMsg);
+        ui_calls_reset();
     }
     if (lpMsg) traced = *lpMsg;
     internal = ui_idle_internal(lpMsg, caller);
@@ -7964,7 +7974,11 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     ui_tools_end(was_move);
     if (internal) ui_idle_dispatched(loop_msg, caller);
     wmgl_message_done();
-    if (ui_trace.on) ui_trace_end(&traced);
+    if (ui_trace.on)
+    {
+        ui_calls_report();
+        ui_trace_end(&traced);
+    }
     if (hanglog_ms > 0) hanglog_alive();
     return ret;
 }
@@ -8798,6 +8812,16 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
             ui_tools_patch_onscreen((HMODULE)data->Loaded.DllBase);
         }
     }
+    if (ui_trace.on)
+    {
+        static const wchar_t *const timed[] = { L"ToolkitPro2410vc170x64U.dll", L"mfc140u.dll", L"control.dll",
+                                                L"cmdspt.dll", L"jengine.dll", L"i2d.dcx", L"dslctrl.dll" };
+        int i;
+        for (i = 0; i < (int)(sizeof(timed) / sizeof(timed[0])); i++)
+            if (data->Loaded.BaseDllName->Length == wcslen(timed[i]) * sizeof(wchar_t) &&
+                !_wcsnicmp(data->Loaded.BaseDllName->Buffer, timed[i], wcslen(timed[i])))
+                ui_calls_patch((HMODULE)data->Loaded.DllBase);
+    }
     if (data->Loaded.BaseDllName->Length == 9 * sizeof(wchar_t) &&
         _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"acasm.dcx", 9) == 0)
     {
@@ -8899,6 +8923,13 @@ static void setup_trnsup_hook(void)
     if (mfc) patch_dispatch_module(mfc);
     if (jen) { patch_dispatch_module(jen); ui_idle_patch(jen); ui_tools_patch_onscreen(jen); }
     ui_tools_patch_timers(GetModuleHandleW(L"acasm.dcx"));
+    ui_calls_patch(xtp);
+    ui_calls_patch(mfc);
+    ui_calls_patch(ctl);
+    ui_calls_patch(jen);
+    ui_calls_patch(GetModuleHandleW(L"cmdspt.dll"));
+    ui_calls_patch(GetModuleHandleW(L"i2d.dcx"));
+    ui_calls_patch(GetModuleHandleW(L"dslctrl.dll"));
     if (GetModuleHandleW(L"mshtml.dll")) mshtml_loaded = TRUE;
     if (xul) { patch_xul_module(xul); patch_dispatch_module(xul); }
     if (url) patch_dispatch_module(url);

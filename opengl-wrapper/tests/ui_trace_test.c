@@ -1,6 +1,7 @@
 /* Checks the timeline log of ui_trace.h: which messages get a line, what it says, and that quick ones stay out.
  * Run it with tests/run-ui-idle-test.sh. */
 #include "../ui_trace.h"
+#include "../ui_trace_calls.h"
 
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { failures++; printf("FAILED line %d: %s\n", __LINE__, #cond); } } while (0)
@@ -8,6 +9,7 @@ static int failures;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_APP) Sleep(20);
+    if (m == WM_APP + 2) SendMessageW(h, WM_APP, 0, 0);
     if (m == WM_APP + 1)
     {
         HWND c;
@@ -24,7 +26,9 @@ static void run(HWND h, UINT m, WPARAM w)
 {
     MSG msg = { h, m, w, 0, GetTickCount(), { 0, 0 } };
     ui_trace_begin(&msg);
+    ui_calls_reset();
     DispatchMessageW(&msg);
+    ui_calls_report();
     ui_trace_end(&msg);
 }
 
@@ -70,6 +74,15 @@ int main(void)
         if (i == 0) n = ui_trace.n_stacks;
     }
     CHECK(count("create plain") == 5 && ui_trace.n_stacks == n);   /* a stack is printed once per caller */
+    CHECK(!count("calls ("));
+    ui_calls_patch(GetModuleHandleW(NULL));
+    run(h, WM_APP + 2, 0);
+    CHECK(count("call SendMessageW 8000 plain") == 1);
+    CHECK(!count("calls ("));                            /* 20 ms is too short for the summary */
+    ui_calls_reset();
+    { MSG m2 = { h, WM_APP + 2 }; ui_trace_begin(&m2); ui_calls_reset(); DispatchMessageW(&m2); DispatchMessageW(&m2);
+      ui_calls_report(); ui_trace_end(&m2); }
+    CHECK(count("calls (") == 1 && count("SendMessageW 2 ") == 1);
     for (i = 0; i < 2000; i++) ui_trace_present();
     CHECK(ui_trace.len < (int)sizeof(ui_trace.buf));
     printf("ui_trace: %d failed\n", failures);
