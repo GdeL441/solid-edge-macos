@@ -126,6 +126,7 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_HANGLOG=500` | Write to `start.log` where the UI thread is (`module+offset`) whenever it is busy for more than 500 ms |
 | `D2D1_SVG_IMAGES=0` | Draw SVG icons with nanosvg alone, without embedded pictures, clip paths and shared gradients |
 | `MEMDC_GL_GECKO_SHORTPATH=0` | Disable the `xul.dll` `GetShortPathNameW` 2-level LRU cache (Enhanced Tooltips freeze fix) |
+| `MEMDC_GL_IDLE_PEEK=0`, `MEMDC_GL_IDLE_WALK=0`, `MEMDC_GL_IDLE_QUIET=0` | Disable one part of the faster toolbar refresh and idle work ([docs/ui-idle.md](docs/ui-idle.md)) |
 | `MEMDC_GL_FAST_APPBAR=0` | Disable fast-returning `SHAppBarMessage(ABM_GETSTATE/ABM_GETAUTOHIDEBAR)` in `ToolkitPro` |
 | `MEMDC_GL_FAST_HILITE=0` | Disable GPU stencil→`GL_TEXTURE_RECTANGLE` transfer and same-size `glCopyTexImage2D` reuse for 3D hover highlights (`2` forces it for any caller) |
 | `MEMDC_GL_FAST_BUFREGION=0` | Query GL state from the backend on every buffer-region blit instead of using tracked per-context state |

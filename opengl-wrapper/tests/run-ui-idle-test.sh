@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Checks the replacements for jengine.dll's idle work (ui_idle.h) against the plain Windows calls.
+#   ./tests/run-ui-idle-test.sh
+# Uses the prefix from env.sh; does not touch Solid Edge (separate process with windows of its own that stay hidden).
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+source "$HERE/../env.sh"
+mkdir -p "$HERE/out"
+x86_64-w64-mingw32-gcc -O2 -Wall -o "$HERE/out/ui_idle_test.exe" "$HERE/tests/ui_idle_test.c" -luser32 || exit 1
+cd "$HERE/out"
+WINEDEBUG=-all "$WINE" ui_idle_test.exe </dev/null

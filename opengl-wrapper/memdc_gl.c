@@ -434,6 +434,7 @@ static struct wmgl_view wmgl_views[MAX_WMGL_VIEWS];
 static HWINEVENTHOOK wmgl_win_hook;
 static DWORD wmgl_hook_tid;
 static HWND se_main_root;
+#include "ui_idle.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
 static volatile LONG wmgl_covers_dirty;
@@ -7523,6 +7524,7 @@ static int  (__fastcall *orig_RadialMenu_OnInitDialog)(void *);
 static void (__fastcall *orig_RadialMenu_ShowWindow)(void *, int);
 
 static BOOL mshtml_adj_patched;
+static volatile BOOL mshtml_loaded;   /* set by the DLL notification: asking for a DLL that is not loaded searches the disk */
 static BSTR (WINAPI *p_SysAllocString)(const OLECHAR *);
 static void (WINAPI *p_SysFreeString)(BSTR);
 static HRESULT (WINAPI *orig_mshtml_getAdj)(IHTMLElement2 *, BSTR, BSTR *);
@@ -7921,9 +7923,13 @@ static void wmgl_message_done(void);
 
 static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
 {
-    MSG grip;
+    const void *caller = __builtin_return_address(0);
+    MSG grip, *loop_msg = (MSG *)lpMsg;
     LRESULT ret;
+    BOOL internal;
     if (hanglog_ms > 0) hanglog_alive();
+    if (!ui_idle.tid && se_main_root) ui_idle.tid = GetWindowThreadProcessId(se_main_root, NULL);
+    internal = ui_idle_internal(lpMsg, caller);
     if (sizegrip_fix && lpMsg && lpMsg->message == WM_NCLBUTTONDOWN && lpMsg->hwnd)
     {
         HWND frame = size_grip_frame(lpMsg->hwnd, lpMsg->wParam);
@@ -7938,9 +7944,10 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
         ensure_wmgl_win_hook(lpMsg ? lpMsg->hwnd : NULL);
     if (!maxframe_hwnd && maxframe_fix && !process_exiting())
         ensure_maxframe_hook(lpMsg ? lpMsg->hwnd : NULL);
-    if (!mshtml_adj_patched && mshtml_adj_fix && GetModuleHandleW(L"mshtml.dll") && !process_exiting())
+    if (!mshtml_adj_patched && mshtml_loaded && mshtml_adj_fix && !process_exiting())
         patch_mshtml_adjacent_text();
     ret = (r_DispatchMessageW ? r_DispatchMessageW : DispatchMessageW)(lpMsg);
+    if (internal) ui_idle_dispatched(loop_msg, caller);
     wmgl_message_done();
     if (hanglog_ms > 0) hanglog_alive();
     return ret;
@@ -8769,6 +8776,8 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
          _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"jengine.dll", 11) == 0))
     {
         patch_dispatch_module((HMODULE)data->Loaded.DllBase);
+        if (_wcsnicmp(data->Loaded.BaseDllName->Buffer, L"jengine.dll", 11) == 0)
+            ui_idle_patch((HMODULE)data->Loaded.DllBase);
     }
     if ((data->Loaded.BaseDllName->Length == 11 * sizeof(wchar_t) &&
          _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"control.dll", 11) == 0) ||
@@ -8776,6 +8785,11 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
          _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"hbr.dll", 7) == 0))
     {
         patch_dwm_module((HMODULE)data->Loaded.DllBase);
+    }
+    if (data->Loaded.BaseDllName->Length == 10 * sizeof(wchar_t) &&
+        _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"mshtml.dll", 10) == 0)
+    {
+        mshtml_loaded = TRUE;
     }
     if (!win32u_layered_hooked && !is_system_dll_name(data->Loaded.BaseDllName->Buffer, data->Loaded.BaseDllName->Length))
     {
@@ -8859,7 +8873,8 @@ static void setup_trnsup_hook(void)
     if (ctl) patch_dwm_module(ctl);
     if (hbr) patch_dwm_module(hbr);
     if (mfc) patch_dispatch_module(mfc);
-    if (jen) patch_dispatch_module(jen);
+    if (jen) { patch_dispatch_module(jen); ui_idle_patch(jen); }
+    if (GetModuleHandleW(L"mshtml.dll")) mshtml_loaded = TRUE;
     if (xul) { patch_xul_module(xul); patch_dispatch_module(xul); }
     if (url) patch_dispatch_module(url);
     if (rnd) patch_render_module(rnd);
@@ -9170,6 +9185,12 @@ static void perf_tick(void)
             if (fm || ft)
                 fprintf(stderr, "memdc_gl perf4: [%lu] delayed_front msg=%ld timer=%ld (wait avg %.1f ms, max %.1f ms)\n",
                         (unsigned long)now, fm, ft, (double)fw * 1000.0 / freq / (fm + ft), (double)fx * 1000.0 / freq);
+            if (ui_idle.updates || ui_idle.quieted || ui_idle.skipped_peeks)
+                fprintf(stderr, "memdc_gl perf5: [%lu] button_refresh=%ld (%.1f ms, %ld windows) no_refresh_for=%ld late=%ld "
+                        "skipped_peeks=%ld\n", (unsigned long)now, InterlockedExchange(&ui_idle.updates, 0),
+                        (double)InterlockedExchange64(&ui_idle.update_time, 0) * 1000.0 / freq,
+                        InterlockedExchange(&ui_idle.windows, 0), InterlockedExchange(&ui_idle.quieted, 0),
+                        InterlockedExchange(&ui_idle.late, 0), InterlockedExchange(&ui_idle.skipped_peeks, 0));
         }
         fflush(stderr);
     }
@@ -10057,6 +10078,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *ts = getenv("MEMDC_GL_TEX_SEED");
         const char *pbr = getenv("MEMDC_GL_PBO_READ");
         const char *gsp = getenv("MEMDC_GL_GECKO_SHORTPATH");
+        const char *idp = getenv("MEMDC_GL_IDLE_PEEK");
+        const char *idw = getenv("MEMDC_GL_IDLE_WALK");
+        const char *idq = getenv("MEMDC_GL_IDLE_QUIET");
         const char *fab = getenv("MEMDC_GL_FAST_APPBAR");
         const char *fhi = getenv("MEMDC_GL_FAST_HILITE");
         const char *fbr = getenv("MEMDC_GL_FAST_BUFREGION");
@@ -10098,6 +10122,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         tex_seed = !(ts && *ts == '0');
         pbo_read = !(pbr && *pbr == '0');
         gecko_shortpath = !(gsp && *gsp == '0');
+        ui_idle.peek = !(idp && *idp == '0');
+        ui_idle.walk = !(idw && *idw == '0');
+        ui_idle.quiet = !(idq && *idq == '0');
         fast_appbar = !(fab && *fab == '0');
         fast_hilite = (fhi && *fhi) ? atoi(fhi) : 1;
         fast_bufregion = !(fbr && *fbr == '0');
