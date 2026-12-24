@@ -28,7 +28,7 @@ USER_NAME="${SE_USER_NAME:-}"
 USER_ORG="${SE_ORGANIZATION:-}"
 SAFE_USER="${USER_NAME//[;$'\r\n']/}"
 SAFE_ORG="${USER_ORG//[;$'\r\n']/}"
-STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v3;notch=y;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
+STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v3;notch=y;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;buttons=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
 [ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -239,6 +239,51 @@ trap 'rm -f "$REG_TMP"' EXIT
 
 PY=(python3)
 [ -d /Library/Apple/usr/libexec/oah ] && PY=(arch -arm64 python3)
+
+# Selected buttons pale blue with a dark blue border, as on Windows. Wine's theme paints a pressed button solid blue with white
+# text, and Solid Edge's command bars show which button is selected that way. Only the prefix's copy of the theme changes.
+THEME="$WINEPREFIX/drive_c/windows/resources/themes/aero/aero.msstyles"
+if [ -f "$THEME" ]; then
+  "${PY[@]}" -I - "$THEME" <<'PY' || echo "Warning: could not change the colour of selected buttons" >&2
+import os, struct, sys, tempfile
+
+path = sys.argv[1]
+data = bytearray(open(path, "rb").read())
+BLUE, FILL, EDGE = (0xFF, 0x79, 0x29), (0xF7, 0xE4, 0xCC), (0x99, 0x54, 0x00)      # b, g, r: 2979FF, CCE4F7, 005499
+W, H, STATES, PRESSED = 22, 138, 6, 2                                             # blue_button.bmp: 6 states, one below the other
+done = 0
+head = struct.pack("<IiiHH", 124, W, H, 1, 32)
+at = data.find(head)
+while at >= 0:
+    pix, high = at + 124, H // STATES
+    size = struct.unpack_from("<I", data, at + 20)[0]
+    def px(x, y):                                                                 # y from the top; rows are stored upwards
+        return pix + ((H - 1 - y) * W + x) * 4
+    top = PRESSED * high
+    if size == W * H * 4 and tuple(data[px(W // 2, top + high // 2):][:3]) == BLUE:
+        for y in range(high):
+            for x in range(W):
+                p = px(x, top + y)
+                edge = x in (0, W - 1) or y in (0, high - 1) or (x in (1, W - 2) and y in (1, high - 2))
+                data[p:p + 3] = bytes(EDGE if edge else FILL)
+        done += 1
+    at = data.find(head, at + 4)
+for enc in ("utf-16-le", "latin-1"):
+    sect = "[Button.Pushbutton(Pressed)]".encode(enc)
+    old, new = "TextColor = 255 255 255".encode(enc), "TextColor = 0 0 0      ".encode(enc)
+    at = data.find(sect)
+    if at >= 0 and data[at + len(sect):at + len(sect) + 8 + len(old)].find(old) >= 0:
+        p = data.index(old, at)
+        data[p:p + len(old)] = new
+# not found: another version of the theme, or done before
+if done:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    os.replace(tmp, path)
+PY
+fi
 
 "${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$PERF_PROFILE" "$WINEPREFIX" "${SE_STANDARD:-ISO Metric}" "$KEYSHOT_SCALE" "$USER_NAME" "$USER_ORG" "$OLD_STATE" <<'PY'
 import glob, os, struct, sys
