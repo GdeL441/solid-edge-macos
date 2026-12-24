@@ -106,7 +106,9 @@ With the timeline on, the log says `sketch opened without message hooks`.
 
 ## Not solved by this
 
-- Creating the buttons of a command bar and laying it out: about 90 ms per layout, spread over many small steps.
+- Creating the controls of a command bar when a tool starts: the largest part of the 160 to 430 ms that this takes, spread over
+  hundreds of small steps. The bar is also laid out three times in a row then. Without the sketch hooks a layout takes 10 to
+  35 ms, so skipping one would save little, and the intermediate ones set the size the next one starts from.
 - Enhanced tooltips after the first: each takes 50 to 150 ms on the UI thread. `SE_ENHANCED_TOOLTIPS=0` gives plain ones.
 
 ## Timeline: `MEMDC_GL_TRACE_UI=1`
