@@ -450,6 +450,7 @@ static HWND se_main_root;
 #include "ui_post.h"
 #include "ui_warm.h"
 #include "ui_ole.h"
+#include "ui_web.h"
 #include "ui_trace_calls.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
@@ -8991,6 +8992,7 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
         {
             ui_idle_patch((HMODULE)data->Loaded.DllBase);
             ui_tools_patch_onscreen((HMODULE)data->Loaded.DllBase);
+            ui_web_patch((HMODULE)data->Loaded.DllBase);
         }
     }
     if (ui_trace.on)
@@ -9107,7 +9109,7 @@ static void setup_trnsup_hook(void)
     if (ctl) patch_dwm_module(ctl);
     if (hbr) patch_dwm_module(hbr);
     if (mfc) patch_dispatch_module(mfc);
-    if (jen) { patch_dispatch_module(jen); ui_idle_patch(jen); ui_tools_patch_onscreen(jen); }
+    if (jen) { patch_dispatch_module(jen); ui_idle_patch(jen); ui_tools_patch_onscreen(jen); ui_web_patch(jen); }
     {
         static const wchar_t *const cmds[] = { L"acasm.dcx", L"i2d.dcx", L"partDcx.dll", L"profDcx.dll", L"pshrDcx.dll",
                                                L"AsmDvx.dll", L"CMDSPT2D.dll" };
@@ -10457,6 +10459,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *sha = getenv("MEMDC_GL_SHOW_AGAIN");
         const char *vcl = getenv("MEMDC_GL_VIEW_COPY_LATER");
         const char *ttw = getenv("MEMDC_GL_TOOLTIP_WARM");
+        const char *web = getenv("MEMDC_GL_WEB_EARLY");
         const char *fab = getenv("MEMDC_GL_FAST_APPBAR");
         const char *fhi = getenv("MEMDC_GL_FAST_HILITE");
         const char *fbr = getenv("MEMDC_GL_FAST_BUFREGION");
@@ -10521,6 +10524,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_warm.on = !(ttw && *ttw == '0');
         ui_warm.log = ui_trace.on;
         ui_warm_init();
+        ui_web.on = !(web && *web == '0');
+        ui_web.log = ui_trace.on;
         fast_appbar = !(fab && *fab == '0');
         fast_hilite = (fhi && *fhi) ? atoi(fhi) : 1;
         fast_bufregion = !(fbr && *fbr == '0');
@@ -10564,6 +10569,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         install_flush_wb_fix();
         install_xtp_atlas_fix();
         install_xtp_panel_fix();
+        ui_web_start();
         TRACE("loaded, WineMetalGL opengl32 as wmgl_opengl32.dll (fast_finish=%d, half_vp=%d)\n", fast_finish, vp_scale_half);
     }
     else if (reason == DLL_PROCESS_DETACH && !process_exiting())

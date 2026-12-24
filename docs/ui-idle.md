@@ -106,6 +106,22 @@ Solid Edge looks at that when it lays out the bar, so its modules get the answer
 **Not tried in Solid Edge yet.** `MEMDC_GL_PANEL_HOLD=0` switches it off. With the timeline on, the log says
 `command bar painted once`.
 
+## The start page (`opengl-wrapper/ui_web.h`)
+
+The page that Solid Edge opens with is a file of the installation, `HTMLDLGS\StartPageNew.html`, so there is nothing to cache.
+What takes the time is Edge WebView2, which draws it: `jengine.dll` asks for the browser when its window is nearly done, and
+only then `msedgewebview2.exe` starts. File times of one start on the Mac (24 December): 1.5 s
+from the first sign of the browser to the page, without the time to draw it.
+
+Two users of one browser folder in the same process share one browser. So a thread of the wrapper asks for it as soon as the
+wrapper is loaded, with a view that is never shown, and lets go of it 5 s after `jengine.dll` has asked for its own. It
+uses the same folder and language as `jengine.dll`; otherwise the browser is not shared. Test program on Linux with
+Wine 11.23, the same WebView2 and Solid Edge's page: loaded 1.3 to 1.6 s after asking before, 0.5 to 0.7 s after.
+`MEMDC_GL_WEB_EARLY=0` switches it off. With the timeline on, the log says when the early browser was ready and when Solid Edge
+asked for it. **Not tried in Solid Edge yet.** `./opengl-wrapper/tests/run-ui-web-test.sh` runs the test program.
+
+The Discover tab next to it is a page on Siemens' site and is loaded when it is clicked. It is not changed by this.
+
 ## Window messages in an open sketch (`opengl-wrapper/ui_ole.h`)
 
 A sketch is an in-place active OLE object, and for as long as it is open `ole32.dll` keeps two message hooks on the thread of

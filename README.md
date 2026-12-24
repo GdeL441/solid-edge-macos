@@ -133,6 +133,7 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_SHOW_AGAIN=0` | Do not flush a window once more after it painted (typed digits may show late) |
 | `MEMDC_GL_VIEW_COPY_LATER=0` | Let render.dll copy the 3D view to the window's GDI pixels after every redraw |
 | `MEMDC_GL_TOOLTIP_WARM=0` | Do not load a tooltip page in the background after the start; the first big tooltip then opens slower |
+| `MEMDC_GL_WEB_EARLY=0` | Start the browser of the start page when Solid Edge asks for it, not while it is still loading |
 | `MEMDC_GL_SKETCH_HOOKS=1` | Let ole32 keep its message hooks while a sketch is open; every window message is then slower |
 | `MEMDC_GL_BAR_LATER=0` | Lay out the command bar before the box for a size opens, not after |
 | `MEMDC_GL_ONSCREEN_FIX=0` | Let Solid Edge rebuild the command bar window for each group of buttons, as it does by itself with a menu bar and a Dock |
