@@ -448,6 +448,7 @@ static HWND se_main_root;
 #include "ui_echo.h"
 #include "ui_post.h"
 #include "ui_warm.h"
+#include "ui_ole.h"
 #include "ui_trace_calls.h"
 static LONG in_cover_update;
 static UINT_PTR wmgl_deferred_timer_id;
@@ -7096,7 +7097,11 @@ static osmd_fn osmd_orig;
 
 static HRESULT WINAPI osmd_stub(HANDLE olemenu, HWND frame, HWND aktiv, void *ipframe, void *ipobj)
 {
-    HRESULT hr = osmd_orig(olemenu, frame, aktiv, ipframe, ipobj);
+    HRESULT hr;
+    /* the hooks this installs would slow down every window message for as long as the sketch is open: see ui_ole.h */
+    if (olemenu) ui_ole_begin(frame);
+    hr = osmd_orig(olemenu, frame, aktiv, ipframe, ipobj);
+    if (olemenu) ui_ole_end();
     if (!olemenu && hr == E_FAIL)
     {
         if (debug) fprintf(stderr, "memdc_gl: OleSetMenuDescriptor(NULL, %p): E_FAIL -> S_OK (no menu hook left)\n", frame);
@@ -8030,7 +8035,7 @@ static void wmgl_message_done(void);
 static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
 {
     const void *caller = __builtin_return_address(0);
-    MSG grip, traced = { 0 }, *loop_msg = (MSG *)lpMsg;
+    MSG grip, menu, traced = { 0 }, *loop_msg = (MSG *)lpMsg;
     LRESULT ret;
     BOOL internal, was_move;
     HWND root = NULL;
@@ -8047,6 +8052,7 @@ static LRESULT WINAPI se_DispatchMessageW(const MSG *lpMsg)
     if (ui_echo.on && traced.hwnd && ui_echo_paints(traced.message) && GetCurrentThreadId() == ui_idle.tid)
         root = GetAncestor(traced.hwnd, GA_ROOT);
     internal = ui_idle_internal(lpMsg, caller);
+    lpMsg = ui_ole_dispatch(lpMsg, &menu);
     if (sizegrip_fix && lpMsg && lpMsg->message == WM_NCLBUTTONDOWN && lpMsg->hwnd)
     {
         HWND frame = size_grip_frame(lpMsg->hwnd, lpMsg->wParam);
@@ -10432,6 +10438,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *hvt = getenv("MEMDC_GL_HOVER_TIMER");
         const char *osf = getenv("MEMDC_GL_ONSCREEN_FIX");
         const char *blt = getenv("MEMDC_GL_BAR_LATER");
+        const char *skh = getenv("MEMDC_GL_SKETCH_HOOKS");
         const char *hod = getenv("MEMDC_GL_HOLE_DELAY");
         const char *sha = getenv("MEMDC_GL_SHOW_AGAIN");
         const char *vcl = getenv("MEMDC_GL_VIEW_COPY_LATER");
@@ -10486,7 +10493,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_trace.on = tui && *tui && *tui != '0';
         ui_tools.timers = !(hvt && *hvt == '0');
         ui_tools.onscreen = !(osf && *osf == '0');
-        ui_tools.log = ui_bar.log = ui_hole.log = ui_echo.log = ui_trace.on;
+        ui_tools.log = ui_bar.log = ui_hole.log = ui_echo.log = ui_ole.log = ui_trace.on;
+        ui_ole.off = skh && *skh == '1';
         ui_echo.on = !(sha && *sha == '0');
         ui_post.on = !(vcl && *vcl == '0');
         ui_trace_in_box = is_in_view_box;

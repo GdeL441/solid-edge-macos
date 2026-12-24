@@ -34,7 +34,13 @@
     X(CreateFontIndirectW, "gdi32.dll", HFONT, (const LOGFONTW *f), (f), NULL, 0) \
     X(GetWindow, "user32.dll", HWND, (HWND h, UINT c), (h, c), NULL, c) \
     X(GetWindowRect, "user32.dll", BOOL, (HWND h, LPRECT r), (h, r), NULL, 0) \
-    X(GetDC, "user32.dll", HDC, (HWND h), (h), NULL, 0)
+    X(GetDC, "user32.dll", HDC, (HWND h), (h), NULL, 0) \
+    X(RegOpenKeyExW, "advapi32.dll", LSTATUS, (HKEY k, LPCWSTR s, DWORD o, REGSAM a, PHKEY r), (k, s, o, a, r), NULL, 0) \
+    X(RegQueryValueExW, "advapi32.dll", LSTATUS, (HKEY k, LPCWSTR n, LPDWORD r, LPDWORD t, LPBYTE d, LPDWORD z), \
+      (k, n, r, t, d, z), NULL, 0) \
+    X(RegEnumValueW, "advapi32.dll", LSTATUS, (HKEY k, DWORD i, LPWSTR n, LPDWORD l, LPDWORD r, LPDWORD t, LPBYTE d, \
+      LPDWORD z), (k, i, n, l, r, t, d, z), NULL, 0) \
+    X(RegCloseKey, "advapi32.dll", LSTATUS, (HKEY k), (k), NULL, 0)
 
 enum
 {

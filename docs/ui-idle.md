@@ -91,6 +91,17 @@ with Wine 9.0 the first page then takes 113 ms instead of 650 to 850 (that inclu
 done before). **Not tried in Solid Edge yet.** `MEMDC_GL_TOOLTIP_WARM=0` switches it off, and so do plain tooltips. With the
 timeline on, the log has `tooltip page` lines.
 
+## Window messages in an open sketch (`opengl-wrapper/ui_ole.h`)
+
+A sketch is an in-place active OLE object, and for as long as it is open `ole32.dll` keeps two message hooks on the thread of
+the interface (`OleSetMenuDescriptor`). With such a hook Wine cannot call a window procedure directly: each `SendMessage`
+makes four requests to another process, and so does each message that Windows calls send by themselves. In the timelines of
+24 December a message took about 0.1 ms in a sketch and 0.01 to 0.02 ms outside, and starting Smart Dimension sends over 800.
+
+The hooks only matter for a few menu messages of the main window. The wrapper keeps them out of Wine and calls the two hook
+procedures itself for just those messages. **Not tried in Solid Edge yet.** `MEMDC_GL_SKETCH_HOOKS=1` brings the hooks back.
+With the timeline on, the log says `sketch opened without message hooks`.
+
 ## Not solved by this
 
 - Creating the buttons of a command bar and laying it out: about 90 ms per layout, spread over many small steps.
