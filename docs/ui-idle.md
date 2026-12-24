@@ -88,7 +88,8 @@ later ones 50 to 150 ms. Longer entries in those logs (up to 833 ms) contain the
 The wrapper now loads one tooltip page itself, in a window that is never shown, once the message loop has been running for 3 s
 and mouse and keyboard have rested for 1 s, and closes it again. What Gecko started for it stays. In a test program on Linux
 with Wine 9.0 the first page then takes 113 ms instead of 650 to 850 (that includes loading Gecko, which Solid Edge has often
-done before). **Not tried in Solid Edge yet.** `MEMDC_GL_TOOLTIP_WARM=0` switches it off, and so do plain tooltips. With the
+done before). In Solid Edge on the Mac the page was ready after 278 ms; starting and closing it took 33 and 64 ms of the
+interface's time while nobody was using it, and the tooltips looked fine. `MEMDC_GL_TOOLTIP_WARM=0` switches it off, and so do plain tooltips. With the
 timeline on, the log has `tooltip page` lines.
 
 ## Window messages in an open sketch (`opengl-wrapper/ui_ole.h`)
@@ -99,7 +100,8 @@ makes four requests to another process, and so does each message that Windows ca
 24 December a message took about 0.1 ms in a sketch and 0.01 to 0.02 ms outside, and starting Smart Dimension sends over 800.
 
 The hooks only matter for a few menu messages of the main window. The wrapper keeps them out of Wine and calls the two hook
-procedures itself for just those messages. **Not tried in Solid Edge yet.** `MEMDC_GL_SKETCH_HOOKS=1` brings the hooks back.
+procedures itself for just those messages. In Solid Edge on the Mac sketching is quick with it: a layout of the command bar in a
+sketch takes 12 to 35 ms instead of about 80, and Smart Dimension starts in 433 ms instead of 565. `MEMDC_GL_SKETCH_HOOKS=1` brings the hooks back.
 With the timeline on, the log says `sketch opened without message hooks`.
 
 ## Not solved by this
