@@ -622,6 +622,8 @@ original itself never did. Thus the original never reached 0x198f8. With +0x4d8 
 2. Because the JView constructor may have already run earlier and its insertion may have gone nowhere, the hook before
    vfunc+0x80 checks with the same call as the original, `0xb7e0(this,0)`. If that is NULL, it inserts once, just as the
    constructor would have done: `0xb7e0(this,1)`.
+   The constructor also fills the second table: `0xb4a0(this+0x30,1)` (view 0xfb69). Until 2026-12-24 the hook did not
+   repair that one, see "The cube in a sketch" below.
 3. The +0x48c fallback from 7.6 remains as a safeguard. It no longer triggers once the original itself reaches 0x198f8.
 
 The log shows `b7e0=…` per JView. Every mode looks up first, even without `fix`; without `fix`, a NULL result confirms
@@ -654,6 +656,17 @@ Expected:
 6. `Aktivität` lines during rectangle dragging.
 
 If item 2 fails (`suchen → 0`), the patch did not take effect: check bytes or timing.
+
+**The cube in a sketch (2026-12-24).** Outside a sketch the cube worked, in a sketch it ignored the mouse.
+- `0xb4a0` is a second table with its own lock. It holds the `IJView` interface of every view (`JView+0x30`).
+- Its only lookup is at view 0x19d72, for views of type 4 (nested in another view). Such a view does not handle the cube
+  itself. It asks its core for the parent view (`IJView` vtable+0x60), looks that up in `0xb4a0` and calls the parent's
+  vfunc+0x80 with the parent's window. If the parent is not in the table, the message counts as "not for the cube".
+- A part's view is built before the first `wglMakeCurrent` after view.dvx loads, so before the NOP patch, and its entry in
+  `0xb4a0` is lost. The hook repaired `0xb7e0` only. It now does the same for `0xb4a0`.
+- Established from the code: the above, except that a sketch's view is of type 4. That is inferred from the last run's
+  log (in a sketch, hovering and clicking the cube caused no cube redraws). `MEMDC_GL_TRACE_UI=1` now logs
+  `view … type 4 (nested), input goes to …, which is registered` when the sketch opens, which settles it.
 
 ### 7.8 Alignment with Track (b) (`docs/hud-b-refresh.md`)
 

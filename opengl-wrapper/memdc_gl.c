@@ -6909,6 +6909,34 @@ static int jview_fix;
 static char *view_basis;   /* view.dvx */
 typedef void *(*fn_b7e0)(void *, int);   /* view.dvx 0xb7e0: views table; 0 = lookup, 1 = register, -1 = unregister */
 
+/* Second table, view.dvx 0xb4a0: same modes, but holds the IJView interface of each JView (this + 0x30). A nested view
+ * (type 4: a sketch) hands its mouse messages to its parent view, which it finds only through this table
+ * (view 0x19d72). Without the parent's entry the view cube gets no input in a sketch. */
+#define JVIEW_IJVIEW 0x30
+
+/* Timeline (MEMDC_GL_TRACE_UI): one line per JView when its type or its parent's table entry changes. */
+static void trace_jview(char *jv)
+{
+    static struct { char *jv; long kind; void *parent, *found; } seen[16];
+    static int next;
+    typedef long (*fn48)(void *, long *, void **);
+    typedef void *(*fn60)(void *);
+    void **view_obj = *(void ***)(jv + 0x90), *unk = NULL, *parent, *found = NULL;
+    long kind = -1;
+    int i;
+    if (!view_obj || ((fn48)((void **)*view_obj)[0x48 / 8])(view_obj, &kind, &unk) < 0) return;
+    if (unk) ((unsigned long (*)(void *))((void **)*(void **)unk)[2])(unk);
+    parent = ((fn60)((void **)*view_obj)[0x60 / 8])(view_obj);   /* as in view 0x19a3c; not addref'ed */
+    if (parent) found = ((fn_b7e0)(view_basis + 0xb4a0))(parent, 0);
+    for (i = 0; i < 16 && seen[i].jv != jv; i++) ;
+    if (i < 16 && seen[i].kind == kind && seen[i].parent == parent && seen[i].found == found) return;
+    if (i == 16) { i = next; next = (next + 1) % 16; }
+    seen[i].jv = jv; seen[i].kind = kind; seen[i].parent = parent; seen[i].found = found;
+    ui_trace_line();
+    ui_trace_text("view %p type %ld%s, input goes to %p, %s\n", (void *)(jv + JVIEW_IJVIEW), kind,
+                  kind == 4 ? " (nested)" : "", parent, found ? "which is registered" : "which is NOT registered");
+}
+
 void log_jview_fields(char *jv)
 {
     static char *ready_jvs[16];
@@ -6917,6 +6945,7 @@ void log_jview_fields(char *jv)
     static unsigned n, fix_meldungen;
     char line[160];
     int i;
+    if (ui_trace_here()) trace_jview(jv);
     if (!debug && *(unsigned *)(jv + 0x48c))
     {
         for (i = 0; i < n_ready_jvs; i++)
@@ -6932,6 +6961,18 @@ void log_jview_fields(char *jv)
         if (debug) fprintf(stderr, "memdc_gl: [%lu] fix: JView %p registered retroactively (insert -> %p, lookup -> %p)\n",
                 (unsigned long)GetTickCount(), jv, r, neu);
         registered = neu;
+    }
+    if (jview_fix && !((fn_b7e0)(view_basis + 0xb4a0))(jv + JVIEW_IJVIEW, 0))
+    {
+        /* Same for the second table (constructor: view 0xfb69; the destructor removes the entry at 0x14bd1). */
+        void *neu = ((fn_b7e0)(view_basis + 0xb4a0))(jv + JVIEW_IJVIEW, 1);
+        if (debug) fprintf(stderr, "memdc_gl: [%lu] fix: IJView of JView %p registered retroactively (insert -> %p)\n",
+                (unsigned long)GetTickCount(), jv, neu);
+        if (ui_trace_here())
+        {
+            ui_trace_line();
+            ui_trace_text("view %p was missing from the table of parent views, added\n", (void *)(jv + JVIEW_IJVIEW));
+        }
     }
     if (jview_fix && *(void **)(jv + 0x90) && !*(unsigned *)(jv + 0x48c))
     {
