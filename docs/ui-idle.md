@@ -60,7 +60,8 @@ late, so the time goes by between the window's pixels and the screen. winemac.dr
 the window's layer in turn. Two flushes within one refresh of the screen hand over the buffer that is on the screen already;
 macOS sees no change, and the new digit stays invisible until the next flush, such as the next blink of the caret. A digit
 makes two or three: `EndPaint` flushes, and so does the end of the message queue after the caret was drawn. This follows from
-the code of the installed Wine; **it has not been confirmed on the Mac yet.**
+the code of the installed Wine; typing is much better with
+the change below in Solid Edge on the Mac, though the log cannot show what reaches the screen.
 
 Once a window has been quiet for 20 ms after a paint, key or click, a thread of its own flushes it once more. While painting
 goes on, it does so about every 60 ms. This applies to every window, toolbars and dialogs too. `MEMDC_GL_SHOW_AGAIN=0`
@@ -72,7 +73,9 @@ After each redraw `render.dll` reads the whole view back from the graphics card 
 (`ENABLE_POST_BUFFER`). On the Mac the view is a layer above those pixels. Of the 17 to 22 ms that a changed highlight took in
 the timeline, the read was 7.5 to 8.5 ms and the `BitBlt` 2.5 ms. The first copy of a view is made as before; later ones are
 left out, and one follows when the message loop has had nothing to do for 150 ms. Until then, something that takes its
-background from the window's own pixels sees the view as it was before. **Not tried in Solid Edge yet.**
+background from the window's own pixels sees the view as it was before. Tried in Solid Edge on
+the Mac: no leftovers of old pictures were seen, and a mouse move with one redraw takes 8 ms instead of 18 (median of a run
+before and one after, not the same movements). Not solved: during Smart Dimension in a sketch most redraws still make the copy.
 `MEMDC_GL_VIEW_COPY_LATER=0` switches it off. With the timeline on, the log counts the copies left out.
 
 ## Not solved by this
