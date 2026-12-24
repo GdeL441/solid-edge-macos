@@ -41,7 +41,7 @@ highlight of the Select tool is much better, and tools start faster. The other c
 |---|---|---|
 | Every command that highlights what is under the pointer restarts a timer at each mouse move and only looks for the object when it fires: 15 ms in the Select tool (`acasm.dcx`) and for reference planes (`partDcx.dll`), 30 ms in sketch and draft commands (`i2d.dcx`, `dtldcx.dcx`), 40 ms in the measure tool (`pshrDcx.dll`). A Mac reports moves about every 8 ms, so it fired after the mouse had stopped. | In all modules with commands (`*dcx*`, and `AsmDvx.dll` and `CMDSPT2D.dll` for assemblies and drawings), a timer of up to 60 ms that is already running goes on while the mouse moves, and the first wait is 15 ms for all. Longer ones still wait for the mouse to rest (QuickPick: 700 ms). Test program, 1 s of moves: fired 0 times before, 41 times after. | `MEMDC_GL_HOVER_TIMER=0` |
 | Before showing the command bar, `jengine.dll` asks `control.dll` if its window is on the screen. That takes monitor minus work area for the taskbar. With a menu bar and a Dock this is not one rectangle, `SubtractRect` returns the whole monitor, and the answer is always no. `jengine.dll` then closed the window and built a new one, once for each group of buttons: 8 times, about 0.4 s of the 1 s it took to start Smart Dimension. | A window whose middle lies in the work area of a monitor is on the screen. | `MEMDC_GL_ONSCREEN_FIX=0` |
-| A click in Smart Dimension lays out the command bar, about 90 ms each time and up to twice per click, before the box for the size opens. | The layout follows once the box is painted: when nothing else is waiting, before the next key, click or command, and 120 ms after the click at the latest (`opengl-wrapper/ui_bar.h`). **Not tried in Solid Edge yet.** | `MEMDC_GL_BAR_LATER=0` |
+| A click in Smart Dimension lays out the command bar, about 90 ms each time and up to twice per click, before the box for the size opens. | The layout follows once the box is painted: when nothing else is waiting, before the next key, click or command, and 120 ms after the click at the latest (`opengl-wrapper/ui_bar.h`). The size box sets the focus to its own field while that is still hidden; this used to bring the layout forward, 52 to 56 ms before the box in each of the five clicks of a run. Now only a hidden field of the command bar does. **That last part has not been tried in Solid Edge yet.** | `MEMDC_GL_BAR_LATER=0` |
 
 ## Boxes over the 3D view (`opengl-wrapper/ui_hole.h`)
 
@@ -75,7 +75,9 @@ the timeline, the read was 7.5 to 8.5 ms and the `BitBlt` 2.5 ms. The first copy
 left out, and one follows when the message loop has had nothing to do for 150 ms. Until then, something that takes its
 background from the window's own pixels sees the view as it was before. Tried in Solid Edge on
 the Mac: no leftovers of old pictures were seen, and a mouse move with one redraw takes 8 ms instead of 18 (median of a run
-before and one after, not the same movements). Not solved: during Smart Dimension in a sketch most redraws still make the copy.
+before and one after, not the same movements). In that
+run a sketch still made most of its copies: it draws with two contexts in turn, and only one was remembered. Now it is four
+(**not tried in Solid Edge yet**).
 `MEMDC_GL_VIEW_COPY_LATER=0` switches it off. With the timeline on, the log counts the copies left out.
 
 ## Not solved by this

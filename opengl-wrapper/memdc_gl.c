@@ -8788,26 +8788,25 @@ static SHORT WINAPI se_render_GetAsyncKeyState(int vKey)
 }
 
 /* The copy of the view that ui_post.h put off: from the window's buffer to its GDI pixels. */
-static void ui_post_late(void)
+static void ui_post_copy(ui_post_view *v)
 {
     static HDC mem;
     static HBITMAP bmp;
     static void *bits;
     static int bw, bh;
     static const GLenum pack[] = { GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH_, GL_PACK_SKIP_ROWS_, GL_PACK_SKIP_PIXELS_ };
-    HWND wnd = ui_post.dc ? WindowFromDC(ui_post.dc) : NULL;
-    HDC dc = ui_post.dc, old_dc = r_GetCurrentDC();
-    HGLRC rc = ui_post.rc, old_rc = r_GetCurrentContext();
+    HWND wnd = WindowFromDC(v->dc);
+    HDC dc = v->dc, old_dc = r_GetCurrentDC();
+    HGLRC rc = v->rc, old_rc = r_GetCurrentContext();
     GLint old[4], read_buffer = GL_BACK, read_fbo = 0, i;
-    int w = ui_post.w, h = ui_post.h;
+    int w = v->w, h = v->h;
     RECT client;
     BOOL other = old_dc != dc || old_rc != rc;
 
-    ui_post.due = FALSE;
     if (process_exiting() || !wnd || current_md() || !GetClientRect(wnd, &client) || client.bottom != h ||
         ((client.right + 3) & ~3) != w)
     {
-        ui_post.dc = NULL;      /* the next redraw makes its own copy again */
+        v->dc = NULL;           /* the next redraw makes its own copy again */
         return;
     }
     if (bw != w || bh != h)
@@ -8838,6 +8837,12 @@ static void ui_post_late(void)
             fprintf(stderr, "ui   copies of the view left out: %ld, made later: %ld\n", ui_post.skipped, ui_post.late);
     }
     if (other) wglMakeCurrent(old_dc, old_rc);
+}
+
+static void ui_post_late(void)
+{
+    ui_post_view *v;
+    while ((v = ui_post_next())) ui_post_copy(v);
 }
 
 static void ui_post_patch(HMODULE mod)

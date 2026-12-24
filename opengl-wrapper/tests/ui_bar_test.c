@@ -4,7 +4,7 @@
 
 static int failures, laid_out, direct, destructs, focused;
 static BYTE focus_view;
-static HWND view, other, hidden;
+static HWND view, other, hidden, bar, in_bar;
 #define CHECK(cond) do { if (!(cond)) { failures++; printf("FAILED line %d: %s\n", __LINE__, #cond); } } while (0)
 
 static void WINAPI resume(void) { laid_out++; }
@@ -50,6 +50,10 @@ int main(void)
     RegisterClassW(&wc);
     other = CreateWindowW(L"other", L"", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
     hidden = CreateWindowW(L"other", L"", WS_CHILD, 0, 0, 10, 10, other, NULL, NULL, NULL);
+    wc.lpszClassName = L"XTPTaskPanel";
+    RegisterClassW(&wc);
+    bar = CreateWindowW(L"XTPTaskPanel", L"", WS_CHILD, 0, 0, 10, 10, other, NULL, NULL, NULL);
+    in_bar = CreateWindowW(L"other", L"", WS_CHILD, 0, 0, 10, 10, bar, NULL, NULL, NULL);
     ui_bar.destructor = destructor;
     ui_bar.focus_view = &focus_view;
     ui_bar.SetFocus = set_focus;
@@ -85,8 +89,12 @@ int main(void)
     CHECK(laid_out == 1);
 
     click(view, 1);
+    focused = -1;
     ui_bar_SetFocus(hidden);
-    CHECK(focused == 1 && !ui_bar.owed);                         /* laid out before it gets the focus */
+    CHECK(focused == 0 && laid_out == 0 && ui_bar.owed);         /* a field of the size box: the layout can wait */
+    focused = -1;
+    ui_bar_SetFocus(in_bar);
+    CHECK(focused == 1 && laid_out == 1 && !ui_bar.owed);        /* one of the command bar is laid out first */
     click(view, 1);
     focus_view = 1;
     ui_bar.focus = other;                                        /* the focus has moved since */

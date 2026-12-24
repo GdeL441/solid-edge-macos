@@ -67,10 +67,20 @@ static void WINAPI ui_bar_destructor(BYTE *self)
     ui_bar.put_off++;
 }
 
-/* A field that the layout has yet to show cannot take the focus. */
+/* The command bar and what it stands in are ToolkitPro windows. */
+static BOOL ui_bar_inside(HWND hwnd)
+{
+    char cls[8];
+    for (; hwnd && (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD); hwnd = GetAncestor(hwnd, GA_PARENT))
+        if (GetClassNameA(hwnd, cls, sizeof(cls)) && !strncmp(cls, "XTP", 3)) return TRUE;
+    return hwnd && GetClassNameA(hwnd, cls, sizeof(cls)) && !strncmp(cls, "XTP", 3);
+}
+
+/* A field of the command bar that is hidden until the layout gets it first. The box for the size sets the focus to its own
+ * hidden field while it is being created, and that must not bring the layout forward. */
 static HWND WINAPI ui_bar_SetFocus(HWND hwnd)
 {
-    if (ui_bar.owed && hwnd && ui_bar_ours() && !IsWindowVisible(hwnd)) ui_bar_flush("focus");
+    if (ui_bar.owed && hwnd && ui_bar_ours() && !IsWindowVisible(hwnd) && ui_bar_inside(hwnd)) ui_bar_flush("focus");
     return ui_bar.SetFocus(hwnd);
 }
 

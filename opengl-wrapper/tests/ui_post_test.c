@@ -23,13 +23,16 @@ static __attribute__((noinline)) void picture(HDC dc, void *rc, int w, int h)
 static __attribute__((noinline)) void part(HDC dc, void *rc, int w, int h)
 { p_read(dc, rc, w, h); blt(dc, 5, 5, 20, 20, (HDC)1, 0, 0, SRCCOPY); checks += 0; }
 
-static void do_late(void) { late++; ui_post.due = FALSE; }
+static void do_late(void) { late++; while (ui_post_next()) ; }
+static int due(void) { int i, n = 0; for (i = 0; i < UI_POST_VIEWS; i++) n += ui_post.view[i].due; return n; }
 #define COUNTS(r, b) CHECK(real_reads == (r) && real_blts == (b)); real_reads = real_blts = 0
 
 int main(void)
 {
     HDC a = (HDC)0x10, b = (HDC)0x20;
-    void *rc = (void *)0x30;
+    void *rc = (void *)0x30, *rc2 = (void *)0x40;
+    HDC own = GetDC(CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL));
+    ui_post_view *v;
     MSG m;
     DWORD t0;
     int i;
@@ -44,19 +47,38 @@ int main(void)
     CHECK(ui_post_wait() == INFINITE);
     for (i = 0; i < 10; i++) post(a, rc, 798, 600);
     COUNTS(0, 0);
-    CHECK(ui_post.due && ui_post.skipped == 10);
+    CHECK(due() == 1 && ui_post.skipped == 10);
     CHECK(ui_post_wait() > 0 && ui_post_wait() <= UI_POST_QUIET_MS);
     picture(a, rc, 800, 600); part(a, rc, 800, 600); COUNTS(2, 1);
-    post(b, rc, 798, 600); post(b, rc, 798, 600); COUNTS(2, 2);  /* another view, while the first still waits */
-    CHECK(ui_post.due && ui_post.dc == a);
+    /* another view, while the first still waits: one real copy, then the two in turn without any */
+    post(b, rc, 798, 600); COUNTS(1, 1);
+    CHECK(due() == 1);
+    for (i = 0; i < 5; i++) { post(b, rc, 798, 600); post(a, rc, 798, 600); }
+    COUNTS(0, 0);
+    CHECK(due() == 2);
+    CHECK((v = ui_post_next()) && v->dc == a);                  /* the one drawn last first */
+    CHECK((v = ui_post_next()) && v->dc == b);
+    CHECK(!ui_post_next());
+    /* two contexts in one window: the newest copy is enough */
+    post(own, rc, 800, 600); post(own, rc2, 800, 600); COUNTS(2, 2);
+    post(own, rc, 800, 600); post(own, rc2, 800, 600); COUNTS(0, 0);
+    CHECK((v = ui_post_next()) && v->rc == rc2 && !ui_post_next());
+    post(own, rc, 800, 600); post(own, rc2, 1000, 600); COUNTS(1, 1);
+    CHECK(due() == 0);
+    ui_post_forget(rc2);
+    CHECK(!ui_post_find(own, rc2) && ui_post_find(own, rc));
+    post(own, rc2, 800, 600);
+    for (i = 0; i < 6; i++) { post((HDC)(0x100 + i * 16LL), rc, 800, 600); CHECK(ui_post_find((HDC)(0x100 + i * 16LL), rc) != NULL); }
+    memset(ui_post.view, 0, sizeof(ui_post.view)); real_reads = real_blts = 0;
+    post(a, rc, 798, 600); post(a, rc, 798, 600); COUNTS(1, 1);
     post(a, rc, 1000, 600); COUNTS(1, 1);                       /* a new size */
-    CHECK(!ui_post.due);
+    CHECK(!due());
     post(a, rc, 1000, 600); COUNTS(0, 0);
     can_wait = FALSE; post(a, rc, 1000, 600); COUNTS(1, 1); can_wait = TRUE;
-    CHECK(!ui_post.due);
+    CHECK(!due());
     post(a, rc, 1000, 600);
     ui_post_forget(rc);
-    CHECK(!ui_post.due);
+    CHECK(!due());
     post(a, rc, 1000, 600); COUNTS(1, 1);
 
     /* the message loop */
