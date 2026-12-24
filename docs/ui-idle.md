@@ -134,6 +134,15 @@ procedures itself for just those messages. In Solid Edge on the Mac sketching is
 sketch takes 12 to 35 ms instead of about 80, and Smart Dimension starts in 433 ms instead of 565. `MEMDC_GL_SKETCH_HOOKS=1` brings the hooks back.
 With the timeline on, the log says `sketch opened without message hooks`.
 
+## Small text in the list of found tools (`opengl-wrapper/ui_suggest.h`)
+
+The list under "Type to find tools" is Wine's autocomplete in `shell32.dll`. It asks the box for its font with `WM_GETFONT`. The
+box is a rich edit control (`RichEdit50W`), which answers 0 in Wine, so the list was drawn in the System font: small, bold and
+not scaled for the screen. Now, each time the list is about to show, it gets a font made from the format of the text in the box,
+rows of that height, and room for about 32 characters. A list whose edit control has a font of its own is left alone.
+Checked with a test program on Linux with Wine 9.0 (`tests/ui_suggest_test.c`), not yet in Solid Edge.
+`MEMDC_GL_SUGGEST_FONT=0` switches it off. With the timeline on, the log says `list of found tools: 24 pixel font`.
+
 ## Not solved by this
 
 - Creating the controls of a command bar when a tool starts: the largest part of the 160 to 430 ms that this takes, spread over

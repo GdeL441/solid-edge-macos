@@ -450,6 +450,7 @@ static HWND se_main_root;
 #include "ui_post.h"
 #include "ui_warm.h"
 #include "ui_ole.h"
+#include "ui_suggest.h"
 #include "ui_web.h"
 #include "ui_trace_calls.h"
 static LONG in_cover_update;
@@ -9005,6 +9006,9 @@ static void CALLBACK trnsup_dll_notify_cb(ULONG reason, const SE_LDR_DLL_NOTIFIC
                 !_wcsnicmp(data->Loaded.BaseDllName->Buffer, timed[i], wcslen(timed[i])))
                 ui_calls_patch((HMODULE)data->Loaded.DllBase);
     }
+    if (data->Loaded.BaseDllName->Length == 11 * sizeof(wchar_t) &&
+        _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"shell32.dll", 11) == 0)
+        ui_suggest_patch((HMODULE)data->Loaded.DllBase);
     if (ui_tools_has_commands(data->Loaded.BaseDllName->Buffer, data->Loaded.BaseDllName->Length / sizeof(wchar_t)))
         ui_tools_patch_timers((HMODULE)data->Loaded.DllBase);
     if (data->Loaded.BaseDllName->Length >= 11 * sizeof(wchar_t) &&
@@ -9116,6 +9120,7 @@ static void setup_trnsup_hook(void)
         for (i = 0; i < (int)(sizeof(cmds) / sizeof(cmds[0])); i++) ui_tools_patch_timers(GetModuleHandleW(cmds[i]));
     }
     ui_bar_patch(GetModuleHandleW(L"i2d.dcx"));
+    ui_suggest_patch(GetModuleHandleW(L"shell32.dll"));
     ui_panel_patch(GetModuleHandleW(L"partDcx.dll"));
     ui_panel_patch(GetModuleHandleW(L"partDcxdm.dll"));
     ui_calls_patch(xtp);
@@ -10455,6 +10460,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *blt = getenv("MEMDC_GL_BAR_LATER");
         const char *pnh = getenv("MEMDC_GL_PANEL_HOLD");
         const char *skh = getenv("MEMDC_GL_SKETCH_HOOKS");
+        const char *sug = getenv("MEMDC_GL_SUGGEST_FONT");
         const char *hod = getenv("MEMDC_GL_HOLE_DELAY");
         const char *sha = getenv("MEMDC_GL_SHOW_AGAIN");
         const char *vcl = getenv("MEMDC_GL_VIEW_COPY_LATER");
@@ -10512,6 +10518,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_tools.onscreen = !(osf && *osf == '0');
         ui_tools.log = ui_bar.log = ui_hole.log = ui_echo.log = ui_ole.log = ui_trace.on;
         ui_ole.off = skh && *skh == '1';
+        ui_suggest.on = !(sug && *sug == '0');
+        ui_suggest.log = ui_trace.on;
         ui_echo.on = !(sha && *sha == '0');
         ui_post.on = !(vcl && *vcl == '0');
         ui_trace_in_box = is_in_view_box;
