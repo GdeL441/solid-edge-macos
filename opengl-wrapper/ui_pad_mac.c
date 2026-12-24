@@ -12,7 +12,8 @@ static const char *const ui_pad_names[] =
 {
     "objc_getClass", "sel_registerName", "class_getInstanceMethod", "method_getImplementation", "method_setImplementation",
     "objc_msgSend", "dispatch_semaphore_create", "dispatch_semaphore_signal", "dispatch_semaphore_wait",
-    "CGEventGetLocation", "usleep", "class_getInstanceVariable", "ivar_getOffset", "dlopen"
+    "CGEventGetLocation", "usleep", "class_getInstanceVariable", "ivar_getOffset", "dlopen",
+    "clock_gettime_nsec_np"
 };
 _Static_assert(sizeof(ui_pad_names) / sizeof(ui_pad_names[0]) == UI_PAD_NAMES &&
                sizeof(struct ui_pad_mac) == UI_PAD_NAMES * sizeof(void *), "ui_pad_names and struct ui_pad_mac differ");
@@ -57,7 +58,7 @@ static UI_UNIX int ui_pad_over(void *cg)
     ui_pad.y = (LONG)p.y;
     id = InterlockedIncrement(&ui_pad.asked);
     ui_pad.mac.semSignal(ui_pad.sem);
-    for (i = 0; i < 100 && ui_pad.answered != id; i++) ui_pad.mac.usleep(200);
+    for (i = 0; i < 300 && ui_pad.answered != id; i++) ui_pad.mac.usleep(200);
     return ui_pad.answered == id ? ui_pad.over : UI_PAD_OTHER;
 }
 
@@ -139,8 +140,26 @@ static UI_UNIX void ui_pad_fingers(void *event)
 
 /* ---- how many fingers are on the trackpad, asked of macOS's own library for it ----
  * With macOS's three-finger drag on, the left button is down before the touches come as events. */
+static UI_UNIX double ui_pad_uptime(void) { return ui_pad.mac.clock(8) / 1e9; }     /* CLOCK_UPTIME_RAW, as in NSEvent's timestamp */
+
+/* Fingers that have just been lifted or hover are reported too, so after a pan `n` can be 4 or 5 with three fingers down. */
 static UI_UNIX int ui_pad_contacts(void *device, void *contacts, int n, double time, int frame)
 {
+    int i, touching = contacts ? 0 : n;
+
+    for (i = 0; contacts && i < n && i < 16; i++)
+    {
+        int state = *(int *)((BYTE *)contacts + i * 96 + 20);
+        if (state < 0 || state > 7) { touching = n; break; }        /* not the structure we know */
+        touching += state == 3 || state == 4;                       /* lands, touches */
+    }
+    if (touching >= 3)
+    {
+        double now = ui_pad_uptime();
+        if (now - ui_pad.three_until > 0.05) ui_pad.three_from = now;
+        ui_pad.three_until = now;
+    }
+    ui_pad.touching = touching;
     ui_pad.contacts = n;
     ui_pad.frames++;
     return 0;
@@ -168,14 +187,37 @@ static UI_UNIX void ui_pad_watch(void)
     }
 }
 
+/* Were three fingers down when this event happened? It may arrive late, and one of them may just have been lifted. */
+static UI_UNIX BOOL ui_pad_three_at(void *event)
+{
+    double now = ui_pad_uptime(), t = UI_PAD_DOUBLE(event, S_TIME);
+
+    if (t > now || t < now - 5) t = now;
+    return ui_pad.three_until && ui_pad.three_from <= t + 0.05 && ui_pad.three_until >= t - 0.15;
+}
+
 /* The left button. TRUE: it is macOS's three-finger drag over a 3D view and Windows does not get it. */
 static UI_UNIX BOOL ui_pad_left(void *self, void *event, uint64_t type)
 {
     if (type == 1)                                                  /* down */
     {
         void *cg = UI_PAD_PTR(event, S_CGEVENT);
-        ui_pad.held = ui_pad.drag || (ui_pad.three && ui_pad.contacts == 3 && cg && ui_pad_over(cg) == UI_PAD_VIEW);
-        if (!ui_pad.held) return FALSE;
+        BOOL three = ui_pad.three && ui_pad_three_at(event);
+        int over = three && cg && !ui_pad.drag ? ui_pad_over(cg) : UI_PAD_OFF;
+        ui_pad.held = ui_pad.drag || over == UI_PAD_VIEW;
+        if (!ui_pad.held)
+        {
+            if (three || ui_pad.contacts > 1)
+            {
+                ui_pad.missed_contacts = ui_pad.contacts;
+                ui_pad.missed_touching = ui_pad.touching;
+                ui_pad.missed_ms = ui_pad.three_until ? (LONG)min((ui_pad_uptime() - ui_pad.three_until) * 1000, 99999) : -1;
+                ui_pad.missed_over = !three ? -1 : ui_pad.answered == ui_pad.asked ? over : -2;
+                InterlockedIncrement(&ui_pad.missed);
+                ui_pad.mac.semSignal(ui_pad.sem);
+            }
+            return FALSE;
+        }
         InterlockedIncrement(&ui_pad.seen_held);
         ui_pad.drag = ui_pad.three;
         if (ui_pad.drag == UI_PAD_TURN) ui_pad_turn(TRUE);

@@ -33,7 +33,8 @@ static PROC (WINAPI *get_proc)(LPCSTR);
     G(void, glPopAttrib, (void)) G(void, glReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) \
     G(void, glPixelStorei, (GLenum, GLint)) G(GLenum, glGetError, (void)) G(void, glGetIntegerv, (GLenum, GLint *)) \
     G(void, glDepthFunc, (GLenum)) G(void, glClipPlane, (GLenum, const GLdouble *)) G(void, glFlush, (void)) \
-    G(void, glFinish, (void)) G(void, glReadBuffer, (GLenum))
+    G(void, glFinish, (void)) G(void, glReadBuffer, (GLenum)) \
+    G(GLboolean, glIsTexture, (GLuint)) G(void, glBindTexture, (GLenum, GLuint))
 #define EXT_LIST \
     G(void, glBindBuffer, (GLenum, GLuint)) G(void, glGenBuffers, (GLsizei, GLuint *)) \
     G(void, glDeleteBuffers, (GLsizei, const GLuint *)) G(void, glBufferData, (GLenum, ptrdiff_t, const void *, GLenum)) \
@@ -305,6 +306,8 @@ static void speed(struct context *c, BOOL (WINAPI *swap)(HDC), int draws)
     float m[4] = { 0.5f, 0.5f, 0.5f, 1 };
     int frame, i, k;
 
+    for (i = 1; i <= 3; i++) p_glBindTexture(GL_TEXTURE_2D, i);
+    p_glBindTexture(GL_TEXTURE_2D, 0);
     QueryPerformanceFrequency(&f);
     for (frame = 0; frame < 250; frame++)
     {
@@ -315,6 +318,7 @@ static void speed(struct context *c, BOOL (WINAPI *swap)(HDC), int draws)
             volatile int spin = own / 2;
             while (spin) spin--;
             k = i % VBOS;
+            if (i % 27 == 0) p_glIsTexture(1 + i % 3);   /* as Solid Edge does */
             p_glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, m);
             p_glBindBuffer(0x8892, c->vbo[k]);
             pointers(NULL);

@@ -1,6 +1,6 @@
 /* What happens around the OpenGL thread (gl_thread.h): windows that open, change size and close while calls are queued,
  * contexts that are deleted or change threads, a second thread that draws at the same time, and the end of the process.
- *   gl_thread_life_test.exe [windows|threads|probe|memory|exit|exit-busy|exit-kept] */
+ *   gl_thread_life_test.exe [windows|threads|probe|memory|names|exit|exit-busy|exit-kept] */
 #include <windows.h>
 #include <GL/gl.h>
 #include <stdio.h>
@@ -21,7 +21,9 @@ static PROC (WINAPI *get_proc)(LPCSTR);
     F(void, glReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) F(void, glViewport, (GLint, GLint, GLsizei, GLsizei)) \
     F(void, glNewList, (GLuint, GLenum)) F(void, glEndList, (void)) F(void, glCallList, (GLuint)) F(void, glFlush, (void)) \
     F(void, glVertexPointer, (GLint, GLenum, GLsizei, const void *)) F(void, glEnableClientState, (GLenum)) \
-    F(void, glDisableClientState, (GLenum)) F(void, glDrawArrays, (GLenum, GLint, GLsizei)) F(GLenum, glGetError, (void))
+    F(void, glDisableClientState, (GLenum)) F(void, glDrawArrays, (GLenum, GLint, GLsizei)) F(GLenum, glGetError, (void)) \
+    F(GLboolean, glIsTexture, (GLuint)) F(GLboolean, glIsList, (GLuint)) F(void, glBindTexture, (GLenum, GLuint)) \
+    F(void, glDeleteTextures, (GLsizei, const GLuint *)) F(void, glDeleteLists, (GLuint, GLsizei)) F(void, glGetIntegerv, (GLenum, GLint *))
 LIST
 #undef F
 
@@ -271,6 +273,115 @@ static void memory_test(void)
     del(v.rc);
 }
 
+/* Which textures and lists exist, asked at random moments and compared with what must be true. */
+#define NAMES 60
+static BYTE has_texture[NAMES], has_list[NAMES];
+static GLuint texture_name(int i) { return i < 30 ? 1 + i : 5 + 8192 * (GLuint)(i - 29); }   /* also names that share a place in the table */
+
+static void change_names(void)
+{
+    GLuint some[4];
+    int i = rand() % NAMES, k;
+    switch (rand() % 4)
+    {
+    case 0: p_glBindTexture(GL_TEXTURE_2D, texture_name(i)); p_glBindTexture(GL_TEXTURE_2D, 0); has_texture[i] = 1; break;
+    case 1:
+        for (k = 0; k < 4; k++) { const int j = rand() % NAMES; some[k] = texture_name(j); has_texture[j] = 0; }
+        p_glDeleteTextures(4, some);
+        memset(some, 0xEE, sizeof(some));
+        break;
+    case 2: p_glNewList(1 + i, GL_COMPILE); p_glColor3f(1, 1, 1); p_glEndList(); has_list[i] = 1; break;
+    case 3: k = min(rand() % 6, NAMES - i); p_glDeleteLists(1 + i, k); memset(has_list + i, 0, k); break;
+    }
+}
+
+static int wrong_names(int questions)
+{
+    int wrong = 0;
+    while (questions--)
+    {
+        const int i = rand() % NAMES;
+        p_glColor3f(1, 0, 0);
+        if (!p_glIsTexture(texture_name(i)) != !has_texture[i]) wrong++;
+        if (!p_glIsList(1 + i) != !has_list[i]) wrong++;
+    }
+    return wrong;
+}
+
+/* The view's context replaced by one that shares with `with`. */
+static BOOL share_view(struct view *v, HGLRC with)
+{
+    HGLRC (WINAPI *attribs)(HDC, HGLRC, const int *) = (void *)get_proc("wglCreateContextAttribsARB");
+    HGLRC rc = attribs ? attribs(v->dc, with, NULL) : NULL;
+    if (!rc) { make(NULL, NULL); return share(with, v->rc); }
+    make(v->dc, rc);
+    del(v->rc);
+    v->rc = rc;
+    return TRUE;
+}
+
+static struct view names_view;
+static DWORD WINAPI names_thread(void *arg)
+{
+    int i;
+    if (!make(names_view.dc, names_view.rc)) return 0;
+    for (i = 0; i < 20; i++) change_names();
+    return p_glGetError() == 0 && make(NULL, NULL);
+}
+
+static void names_test(void)
+{
+    struct view a, b;
+    GLint planes = 0, again = 0, wrong = 0, i;
+    DWORD ok = 1, one;
+    HANDLE t;
+
+    check(open_view(&a, 200) && open_view(&b, 100) && open_view(&names_view, 100), "three views");
+    check(share_view(&names_view, a.rc) && make(b.dc, b.rc) && share_view(&b, a.rc), "that share textures and lists");
+    make(a.dc, a.rc);
+    for (i = 0; i < 5000; i++) { change_names(); wrong += wrong_names(4); }
+    check(!wrong, "one view");
+    for (i = 0; i < 1000; i++)
+    {
+        const struct view *v = rand() % 2 ? &a : &b;
+        make(v->dc, v->rc);
+        if (rand() % 2) change_names();
+        wrong += wrong_names(10);
+    }
+    check(!wrong, "deleted in one view, asked in the other");
+    ShowWindow(names_view.wnd, SW_HIDE);
+    for (i = 0; i < 300; i++)
+    {
+        make(names_view.dc, names_view.rc);   /* hidden: as for a draft, without the queue */
+        change_names();
+        wrong += wrong_names(10);
+        make(a.dc, a.rc);
+        wrong += wrong_names(10);
+    }
+    check(!wrong, "deleted while drawing without the queue");
+    for (i = 0; i < 40; i++)
+    {
+        wrong += wrong_names(30);
+        p_glFlush();
+        t = CreateThread(NULL, 0, names_thread, NULL, 0, NULL);
+        while (MsgWaitForMultipleObjects(1, &t, FALSE, 10000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) pump();
+        ok = ok && GetExitCodeThread(t, &one) && one == 1;
+        CloseHandle(t);
+        wrong += wrong_names(60);
+    }
+    check(!wrong && ok, "deleted by another thread");
+    make(NULL, NULL);
+    del(b.rc); del(names_view.rc);
+    open_view(&b, 100);   /* shares nothing */
+    for (i = 0, wrong = 0; i < NAMES; i++) wrong += p_glIsTexture(texture_name(i)) + p_glIsList(1 + i);
+    check(!wrong, "a new view has none of them");
+    for (i = 0; i < 50; i++) { p_glColor3f(1, 1, 1); p_glGetIntegerv(0x0D32, i ? &again : &planes); if (again != planes && i) wrong++; }
+    check(!wrong && planes >= 6, "GL_MAX_CLIP_PLANES");
+    check(!p_glGetError(), "no OpenGL error");
+    make(NULL, NULL);
+    del(a.rc); del(b.rc);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "windows";
@@ -292,6 +403,7 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "threads")) threads_test();
     else if (!strcmp(what, "probe")) probe_test();
     else if (!strcmp(what, "memory")) memory_test();
+    else if (!strcmp(what, "names")) names_test();
     else
     {
         check(open_view(&v, 200), "window");

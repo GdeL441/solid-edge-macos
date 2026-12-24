@@ -101,11 +101,24 @@ static UI_UNIX void *mac_devices(void) { return (void *)400; }
 static UI_UNIX void mac_reports(void *device, void *f) { contacts = f; }
 static UI_UNIX void mac_start(void *device, int how) { watched++; }
 
+static volatile double mac_time;                /* what the clock of macOS says */
+static void mac_tick(void) { mac_time = ui_pad_now() - event_clock; }
+static UI_UNIX uint64_t mac_clock(int which) { return which == 8 ? (uint64_t)(mac_time * 1e9) : 0; }
+/* a report of the trackpad: the state of each contact, 4 touches, 6 has just been lifted */
+static void touch_report(const char *states)
+{
+    static BYTE all[16][96];
+    int n = 0;
+    mac_tick();
+    for (; states[n]; n++) *(int *)(all[n] + 20) = states[n] - '0';
+    contacts(NULL, all, n, 0, 0);
+}
+
 static UI_UNIX void *mac_dlsym(void *lib, const char *name)
 {
     static void *const fn[UI_PAD_NAMES] = { (void *)mac_same, (void *)mac_same, (void *)mac_method, (void *)mac_implementation,
         (void *)mac_replace, (void *)mac_send, (void *)mac_create, (void *)mac_signal, (void *)mac_wait, (void *)mac_location,
-        (void *)mac_usleep, (void *)mac_variable, (void *)mac_offset, (void *)mac_open };
+        (void *)mac_usleep, (void *)mac_variable, (void *)mac_offset, (void *)mac_open, (void *)mac_clock };
     static int n;
     if (lib == (void *)500) return name[2] == 'D' && name[8] == 'C' ? (void *)mac_devices : name[2] == 'R' ? (void *)mac_reports :
                                    (void *)mac_start;
@@ -223,7 +236,8 @@ static BOOL give(struct event e)
     LONG before = original;
     static struct event copy;
     copy = e;
-    copy.time = ui_pad_now() - event_clock;       /* another clock */
+    mac_tick();
+    copy.time = mac_time;                         /* another clock */
     current = &copy;
     SetEvent(go);
     while (WaitForSingleObject(done, 0)) pump(1);
@@ -422,19 +436,34 @@ int main(int argc, char **argv)
     /* macOS's three-finger drag: the button is down before any touch is reported */
     reset();
     check("the trackpad is asked for the number of fingers", watched && contacts);
-    contacts(NULL, NULL, 3, 0, 0);
+    touch_report("444");
     ok = give(left(1, 0));
     for (i = 0; i < 10; i++) ok &= give(left(6, 7));
     ok &= give(left(2, 0)); pump(40);
     check("three-finger drag of macOS: turns, and Windows sees no left button", ok && downs == 1 && ups == 1 && up_x == 40 + 70 && !away);
     check("three-finger drag of macOS: the next move of the mouse is absolute", controller[16] == 1);
-    contacts(NULL, NULL, 1, 0, 0);
+    touch_report("4"); pump(200);
     reset();
     ok = !give(left(1, 0)); ok &= !give(left(6, 7)); ok &= !give(left(2, 0)); pump(20);
     check("a click and drag with one finger is left alone", ok && !downs);
-    contacts(NULL, NULL, 3, 0, 0);
+    touch_report("444");
     e = left(1, 0); e.at.x = 650; ok = !give(e); ok &= !give(left(6, 7)); ok &= !give(left(2, 0)); pump(20);
     check("three-finger drag of macOS over another window is left alone", ok && !downs);
+
+    /* right after a pan the fingers of that pan are still among the contacts */
+#define DRAG(result) do { ok = give(left(1, 0)); ok &= give(left(6, 7)); ok &= give(left(2, 0)); pump(30); ok = ok == (result) && downs == (result); } while (0)
+    pump(200); reset(); touch_report("66444"); DRAG(1);
+    check("three fingers right after a pan: turns", ok);
+    pump(200); reset(); touch_report("444"); pump(100); touch_report("44"); DRAG(1);
+    check("three fingers, one just lifted: turns", ok);
+    pump(200); reset(); touch_report("664"); DRAG(0);
+    check("one finger right after a pan: a normal click", ok);
+    touch_report("444"); pump(300); touch_report("4"); reset(); DRAG(0);
+    check("a click some time after three fingers is a normal click", ok);
+    touch_report("444"); touch_report(""); pump(300); reset(); DRAG(0);
+    check("the mouse some time after three fingers is a normal click", ok);
+    pump(200);
+    touch_report("444");
 
     /* a file has just been opened: its view has had no message yet that Solid Edge passes on */
     {
@@ -444,7 +473,7 @@ int main(int argc, char **argv)
         for (i = 0; i < 10; i++) ok &= give(left(6, 7));
         ok &= give(left(2, 0)); pump(40);
         check("a view that has just opened: the first three-finger drag turns", ok && downs == 1 && ups == 1 && up_x == 40 + 70);
-        contacts(NULL, NULL, 0, 0, 0);
+        touch_report("");
         DestroyWindow(fresh);
         fresh = child(L"Jupiter 3D View", NULL, 0, 100, 50, 400, 300);
         reset();
@@ -491,8 +520,8 @@ int main(int argc, char **argv)
         sheet_level = 100;
         SendMessageW(sheet, WM_MOUSEWHEEL, MAKEWPARAM(0, 120), 0);
         check("draft: the wheel of a mouse zooms as before", sheet_level == 125 && sheet_plain == 1 && sheet_at.x == 1);
-        contacts(NULL, NULL, 3, 0, 0);
-        e = left(1, 0); AT(e, sheet); ok = !give(e); ok &= !give(left(2, 0)); contacts(NULL, NULL, 0, 0, 0);
+        touch_report("444");
+        e = left(1, 0); AT(e, sheet); ok = !give(e); ok &= !give(left(2, 0)); touch_report("");
         check("draft: three fingers are left to macOS", ok);
         check("nothing of this reached the 3D view", !downs && camera.zoom == 1);
     }

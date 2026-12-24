@@ -43,8 +43,10 @@ were 8.5 ms before the frame, between two reports. In the test this brings the u
 (about 25 ms, see [ui-idle.md](ui-idle.md)) waits until the fingers rest.
 
 With macOS's three-finger drag on, the left button goes down before the touches arrive as events. So the number of fingers comes from
-macOS's MultitouchSupport library, as in the Middle Click app; that needs no permission. If exactly three are down over a 3D view, that
-press, the drag and the release are kept from Windows.
+macOS's MultitouchSupport library, as in the Middle Click app; that needs no permission. If at least three touch over a 3D view, that
+press, the drag and the release are kept from Windows. The library also reports fingers that hover or were just lifted, for
+example those of a pan a moment ago, so only contacts that touch count. The press can arrive late, so it is compared with the time at
+which three fingers last touched. A press that goes to Windows with more than one contact leaves a line in `logs/start.log`.
 
 A 3D view is recognised by its window class. Waiting until `view.dvx` asks about a message of the window made the first gesture after
 opening a file go to Windows, where a three-finger drag draws a selection box.

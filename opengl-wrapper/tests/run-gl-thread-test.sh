@@ -23,7 +23,7 @@ if diff <(grep -E '^[0-9]+ ' pictures0.txt | tr -d '\r') <(grep -E '^[0-9]+ ' pi
 else
   echo "different pictures: $(grep -c '^>' different.txt)"; rc=1
 fi
-for part in windows threads memory exit exit-busy exit-kept; do
+for part in windows threads memory names exit exit-busy exit-kept; do
   echo "$part"
   MEMDC_GL_THREAD=1 "$WINE" gl_thread_life_test.exe $part </dev/null || rc=1
 done

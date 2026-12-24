@@ -174,6 +174,14 @@ static void ui_pad_relay(void)
     LONG id = ui_pad.asked;
 
     ui_pad_clock();
+    if (ui_pad.missed != ui_pad.missed_told)
+    {
+        ui_pad.missed_told = ui_pad.missed;
+        if (ui_pad.missed_told <= 200)      /* also without MEMDC_GL_TRACE_UI: rare, and hard to repeat */
+            fprintf(stderr, "ui   trackpad: a press went to Windows with %ld contacts, %ld touching, three fingers %ld ms ago, %s\n",
+                    ui_pad.missed_contacts, ui_pad.missed_touching, ui_pad.missed_ms, ui_pad.missed_over == -1 ? "so not a three-finger drag" :
+                    ui_pad.missed_over == -2 ? "window under the pointer not known in time" : "not over a 3D view");
+    }
     if (id != ui_pad.answered)
     {
         POINT p = { ui_pad.x, ui_pad.y };

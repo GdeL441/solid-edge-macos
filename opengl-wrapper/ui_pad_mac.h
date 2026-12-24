@@ -39,8 +39,9 @@ struct ui_pad_mac
     void *(UI_UNIX *variable)(void *, const char *);
     intptr_t (UI_UNIX *variableOffset)(void *);
     void *(UI_UNIX *dlopen)(const char *, int);
+    uint64_t (UI_UNIX *clock)(int);
 };
-#define UI_PAD_NAMES 14                     /* members of ui_pad_mac */
+#define UI_PAD_NAMES 15                     /* members of ui_pad_mac */
 
 enum { S_TYPE, S_PHASE, S_MOMENTUM, S_PRECISE, S_DX, S_DY, S_MAG, S_FLAGS, S_CGEVENT, S_BUTTONS, S_WINDOW, S_TIME, S_CONTENT,
        S_SUBVIEWS, S_SETTOUCH, S_COUNT, S_AT, S_TOUCHES, S_ALL, S_RESTING, S_NORM, S_DEVICE,
@@ -83,6 +84,9 @@ struct ui_pad_state
     intptr_t absolute;                      /* offset of WineApplicationController's forceNextMouseMoveAbsolute, or 0 */
     volatile LONG contacts, frames;         /* fingers on the trackpad, reports about them */
     LONG frames_seen;
+    volatile LONG touching;                 /* how many of the contacts really touch */
+    volatile double three_from, three_until; /* when three or more last touched, in the time of the events */
+    volatile LONG missed, missed_told, missed_contacts, missed_touching, missed_ms, missed_over;    /* for the log */
 
     /* between the threads */
     volatile LONG asked, answered, over;

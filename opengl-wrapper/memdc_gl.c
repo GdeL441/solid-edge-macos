@@ -9417,6 +9417,7 @@ BOOL WINAPI wglShareLists(HGLRC a, HGLRC b)
     if (at_process_exit("wglShareLists")) return TRUE;
     struct ctx *ca = find_ctx(a), *cb = find_ctx(b);
     BOOL ok = r_ShareLists(a, b);
+    InterlockedExchange(&glt.names_lost, 1);
     TRACE("wglShareLists(%p%s, %p%s) -> %s\n", a, ca ? " memory DC" : "", b, cb ? " memory DC" : "",
           ok ? "OK" : "FAILED");
     return ok;

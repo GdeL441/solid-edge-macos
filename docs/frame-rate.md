@@ -41,8 +41,15 @@ later than before. How it works and what is copied is described at the top of th
   queue and 2.8 ms this way (`gl_thread_life_test.exe memory`).
 - Measured in Solid Edge, median per frame before and after: part with about 1,200 draws 10.5 to 9.1 ms (95 to 110 per second),
   largest model with about 2,500 draws 16.9 to 12.7 ms (59 to 79 per second). About 280 questions per frame (`glGetIntegerv`,
-  `glIsTexture`, `glIsEnabled`, `glIsList`, `glGetDoublev`) still make Solid Edge wait for the queue, 4.9 and 8.4 ms per frame: the
-  next thing to look at.
+  `glIsTexture`, `glIsEnabled`, `glIsList`, `glGetDoublev`) still made Solid Edge wait for the queue.
+- Without WineMetalGL's statistics the part takes 8.4 ms (120 per second) and the largest model 10.5 ms at best, of which 6.2 ms is
+  waiting; OpenGL itself needs 8.2 ms. 4.0 of those 6.2 ms go to `glIsTexture`, asked 87 times and always answered with yes.
+- So `gl_thread.h` remembers which textures and display lists exist, until they are deleted, and `GL_MAX_CLIP_PLANES`
+  (`glt_names`). "No" is never remembered. A call from another thread, a deleted context, `wglShareLists` and drawing without the
+  queue empty the table. `MEMDC_GL_THREAD_ANSWERS=0` always asks. Test: `gl_thread_life_test.exe names`. In the artificial test
+  above with 89 such questions, a frame went from 11.4 to 9.7 ms. In Solid Edge
+  this alone gains nothing yet: 130 questions per frame are answered at once, but the same 6 ms of waiting for the largest model
+  moved to the next question, `glGetIntegerv(GL_MAX_LIGHTS)`, 27 times per frame.
 
 ## Measuring
 

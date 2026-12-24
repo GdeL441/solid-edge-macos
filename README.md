@@ -152,7 +152,8 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_SAMPLES_FIX=0` | Pass on anti-aliasing levels the GPU does not have (assembly previews are then saved as plain magenta) |
 | `MEMDC_GL_NEW_WINDOW_FILL=0` | Do not fill a new OpenGL window with the window color (it can then show magenta until Solid Edge draws in it) |
 | `MEMDC_GL_THREAD=0` | OpenGL runs in between Solid Edge's own work again, not next to it on a second thread ([docs/frame-rate.md](docs/frame-rate.md)) |
-| `MEMDC_GL_THREAD_LOG=1` | Writes what that thread did per 120 frames to `logs/start.log` |
+| `MEMDC_GL_THREAD_ANSWERS=0` | Solid Edge's questions whether a texture or display list exists always go to OpenGL, and wait for that thread |
+| `MEMDC_GL_THREAD_LOG=1` | Writes what that thread did per 120 frames to `logs/start.log`; `2` also lists what Solid Edge waited for |
 | `MEMDC_GL_QUERY_CACHE=0` | Asks WineMetalGL which vertex buffer is bound before each draw, not the wrapper's memory |
 | `MEMDC_GL_KEEP_FRAMES=<n>` | Keep the picture in the window after the first n presents at each window size (default 16, 0 = off; a part that opens can then flash magenta) |
 
