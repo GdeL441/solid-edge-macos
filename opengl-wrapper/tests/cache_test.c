@@ -3,6 +3,7 @@
  *  - depth copied into the window right after a present, as Solid Edge does before it draws a selection
  *  - an anti-aliased framebuffer read back as Solid Edge does for the preview it saves in a file
  *  - a new window that nothing was drawn in yet
+ *  - a new window presented again without drawing, as Solid Edge does when it opens a part
  *  - the reused texture for glDrawPixels (MEMDC_GL_FAST_DRAWPIX) with state set that glDrawPixels must ignore
  * No Solid Edge needed: tests/run-cache-test.sh */
 #include <windows.h>
@@ -187,6 +188,42 @@ static void check_new_window(HDC old_dc, HGLRC rc, const PIXELFORMATDESCRIPTOR *
     DestroyWindow(wnd);
 }
 
+static void check_presents(HDC old_dc, HGLRC rc, const PIXELFORMATDESCRIPTOR *pfd)
+{
+    HWND wnd = CreateWindowA("STATIC", "presents", WS_POPUP | WS_VISIBLE, 420, 260, 320, 240, NULL, NULL, NULL, NULL);
+    HDC dc = GetDC(wnd);
+    int size, i, wrong = 0, first = 0;
+    GLubyte got[4], bad[4] = { 0 };
+    GLenum error;
+    while (glGetError()) {}
+    wglSetPixelFormat(dc, wglChoosePixelFormat(dc, pfd), pfd);
+    wglMakeCurrent(dc, rc);
+    for (size = 0; size < 2; size++)
+    {
+        if (size) SetWindowPos(wnd, NULL, 0, 0, 360, 280, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        glViewport(0, 0, size ? 360 : 320, size ? 280 : 240);
+        glClearColor(0.2f, 0.4f, 0.6f, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        for (i = 1; i <= 8; i++)
+        {
+            wglSwapBuffers(dc);
+            glReadPixels(100, 100, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+            if (got[0] == 51 && got[1] == 102 && got[2] == 153) continue;
+            if (!wrong++) { first = size * 8 + i; memcpy(bad, got, 4); }
+        }
+    }
+    error = glGetError();
+    failures += wrong || error;
+    printf("%s  picture kept after a present: %d of 16 wrong", wrong || error ? "FAIL" : "ok  ", wrong);
+    if (wrong) printf(", first at present %d: %d,%d,%d (expected 51,102,153)", first, bad[0], bad[1], bad[2]);
+    printf(", error %#x\n", error);
+    glClearColor(0, 0, 0, 0);
+    wglMakeCurrent(old_dc, rc);
+    glViewport(0, 0, 400, 300);
+    ReleaseDC(wnd, dc);
+    DestroyWindow(wnd);
+}
+
 static void check_drawpixels(const char *what)
 {
     static DWORD src[TILE * TILE], got[TILE * TILE];
@@ -310,6 +347,7 @@ int main(void)
     }
 
     check_new_window(dc, rc, &pfd);
+    check_presents(dc, rc, &pfd);
 
     glDisable(GL_DEPTH_TEST);
     glRasterPos2f(-0.5f, -0.5f);

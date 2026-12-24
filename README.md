@@ -141,6 +141,7 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_DEPTH_COPY_FIX=0` | Do not keep depth that is copied into the window right after a present (a new selection then shows hidden faces and edges) |
 | `MEMDC_GL_SAMPLES_FIX=0` | Pass on anti-aliasing levels the GPU does not have (assembly previews are then saved as plain magenta) |
 | `MEMDC_GL_NEW_WINDOW_FILL=0` | Do not fill a new OpenGL window with the window color (it can then show magenta until Solid Edge draws in it) |
+| `MEMDC_GL_KEEP_FRAMES=<n>` | Keep the picture in the window after the first n presents at each window size (default 16, 0 = off; a part that opens can then flash magenta) |
 
 `./opengl-wrapper/tests/run-memdc-speed.sh` compares the bitmap transfers without starting Solid Edge.
 `./opengl-wrapper/tests/run-cache-test.sh` checks the depth cache, the depth copied for a selection, the anti-aliased preview and the fast `glDrawPixels`, `./d2d1-build/tests/run-svg-test.sh` the SVG icons.

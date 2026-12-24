@@ -286,6 +286,7 @@ static BOOL depth_cache = TRUE;
 static BOOL depth_copy_fix = TRUE;
 static BOOL samples_fix = TRUE;
 static BOOL new_window_fill = TRUE;
+static int keep_frames = 16;
 static int wmgl_coalesce_ms = 4;
 static volatile LONG perf_front_msg, perf_front_timer;   /* delayed front presents: after the message, by the timer */
 static volatile LONGLONG perf_front_wait_qpc, perf_front_wait_max;
@@ -8970,23 +8971,29 @@ static void wmgl_ensure_vsync_off(HWND glw)
     }
 }
 
+/* The caller saves and restores the color buffer and scissor state. */
+static void wmgl_clear_to_window_color(void)
+{
+    COLORREF c = GetSysColor(COLOR_WINDOW);
+    r_glDisable(0x0C11 /* GL_SCISSOR_TEST */);
+    r_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    r_glClearColor(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, 1.0f);
+    r_glClear(GL_COLOR_BUFFER_BIT);
+}
+
 /* WineMetalGL does not initialize the picture of a new window. On Apple GPUs that shows as magenta when the window is
  * presented before Solid Edge has drawn in it. Fill it once with the window color. */
 static void wmgl_fill_new_window(HWND wnd)
 {
     static const WCHAR filled[] = L"memdc_gl_filled";
     struct gl_scale_state *st = cur_glstate();
-    COLORREF c = GetSysColor(COLOR_WINDOW);
     GLint fbo = 0;
     if (!new_window_fill || (st && st->list_mode) || GetPropW(wnd, filled)) return;
     r_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &fbo);
     if (fbo) return;
     SetPropW(wnd, filled, (HANDLE)1);
     r_glPushAttrib(GL_COLOR_BUFFER_BIT | GL_SCISSOR_BIT);
-    r_glDisable(0x0C11 /* GL_SCISSOR_TEST */);
-    r_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    r_glClearColor(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, 1.0f);
-    r_glClear(GL_COLOR_BUFFER_BIT);
+    wmgl_clear_to_window_color();
     r_glPopAttrib();
     TRACE("New OpenGL window %p filled\n", wnd);
 }
@@ -9242,10 +9249,73 @@ static void perf_tick(void)
     }
 }
 
+/* With vsync off, a WineMetalGL present exchanges the window's picture with one of three spare textures. Those start
+ * unwritten, which Apple GPUs show as magenta. Solid Edge expects the picture to stay: after opening a part it presents
+ * again without drawing. So the first presents at each window size put the picture back. Later presents do not, to
+ * save the two copies: by then Solid Edge draws each frame. */
+static BOOL wmgl_keep_frame(HWND wnd, int *w, int *h)
+{
+    static const WCHAR prop[] = L"memdc_gl_kept";   /* width, height and number of presents, 16 bits each */
+    struct gl_scale_state *st = cur_glstate();
+    ULONG_PTR seen, size;
+    RECT rc;
+    if (!keep_frames || !is_wmgl || wmgl_vsync || !wnd || (st && st->list_mode)) return FALSE;
+    if (!GetClientRect(wnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return FALSE;
+    *w = rc.right;
+    *h = rc.bottom;
+    size = (ULONG_PTR)(rc.right & 0xffff) << 32 | (ULONG_PTR)(rc.bottom & 0xffff) << 16;
+    seen = (ULONG_PTR)GetPropW(wnd, prop);
+    if ((seen & ~(ULONG_PTR)0xffff) != size) seen = size;
+    if ((int)(seen & 0xffff) >= keep_frames) return FALSE;
+    SetPropW(wnd, prop, (HANDLE)(seen + 1));
+    return TRUE;
+}
+
+static BOOL wmgl_swap(HDC dc)
+{
+    GLint draw_fbo = 0, read_fbo = 0, old_tex = 0, samples = 0;
+    GLuint tex = 0, fbo = 0;
+    int w, h;
+    BOOL ret;
+    if (!r_GetCurrentDC || r_GetCurrentDC() != dc || !wmgl_keep_frame(WindowFromDC(dc), &w, &h) || !xfer_ready())
+        return r_SwapBuffers(dc);
+    r_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &draw_fbo);
+    r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &read_fbo);
+    if (draw_fbo) xf.BindFramebuffer(GL_DRAW_FRAMEBUFFER_, 0);
+    if (read_fbo) xf.BindFramebuffer(GL_READ_FRAMEBUFFER_, 0);
+    r_glGetIntegerv(0x80A9 /* GL_SAMPLES */, &samples);
+    if (samples <= 1)   /* an anti-aliased window keeps its own buffer in a present */
+    {
+        r_glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &old_tex);
+        xf.GenTextures(1, &tex);
+        r_glBindTexture(GL_TEXTURE_2D, tex);
+        r_glCopyTexImage2D(GL_TEXTURE_2D, 0, 0x8058 /* GL_RGBA8 */, 0, 0, w, h, 0);
+        r_glBindTexture(GL_TEXTURE_2D, old_tex);
+    }
+    ret = r_SwapBuffers(dc);
+    if (tex)
+    {
+        r_glPushAttrib(GL_COLOR_BUFFER_BIT | GL_SCISSOR_BIT);
+        wmgl_clear_to_window_color();   /* the present may have changed the size */
+        xf.GenFramebuffers(1, &fbo);
+        xf.BindFramebuffer(GL_READ_FRAMEBUFFER_, fbo);
+        xf.FramebufferTexture2D(GL_READ_FRAMEBUFFER_, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, GL_TEXTURE_2D, tex, 0);
+        if (xf.CheckFramebufferStatus(GL_READ_FRAMEBUFFER_) == 0x8CD5 /* GL_FRAMEBUFFER_COMPLETE */)
+            xf.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        r_glPopAttrib();
+        xf.BindFramebuffer(GL_READ_FRAMEBUFFER_, read_fbo);
+        xf.DeleteFramebuffers(1, &fbo);
+        xf.DeleteTextures(1, &tex);
+    }
+    else if (read_fbo) xf.BindFramebuffer(GL_READ_FRAMEBUFFER_, read_fbo);
+    if (draw_fbo) xf.BindFramebuffer(GL_DRAW_FRAMEBUFFER_, draw_fbo);
+    return ret;
+}
+
 static LARGE_INTEGER last_wmgl_swap;
 static BOOL trace_swap(HDC dc)
 {
-    BOOL ret = r_SwapBuffers(dc);
+    BOOL ret = wmgl_swap(dc);
     if (ui_trace.on) ui_trace_present();
     return ret;
 }
@@ -10162,6 +10232,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         const char *dcf = getenv("MEMDC_GL_DEPTH_COPY_FIX");
         const char *spf = getenv("MEMDC_GL_SAMPLES_FIX");
         const char *nwf = getenv("MEMDC_GL_NEW_WINDOW_FILL");
+        const char *kfr = getenv("MEMDC_GL_KEEP_FRAMES");
         const char *wcms = getenv("MEMDC_GL_WMGL_COALESCE_MS");
         const char *hl = getenv("MEMDC_GL_HANGLOG");
         const char *dl = getenv("MEMDC_GL_DEBUG_LAYERED");
@@ -10212,6 +10283,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         depth_copy_fix = !(dcf && *dcf == '0');
         samples_fix = !(spf && *spf == '0');
         new_window_fill = !(nwf && *nwf == '0');
+        if (kfr && *kfr) keep_frames = min(max(atoi(kfr), 0), 0xffff);
         if (wcms && *wcms)
         {
             int ms = atoi(wcms);
