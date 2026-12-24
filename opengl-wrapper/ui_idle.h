@@ -95,6 +95,7 @@ static BOOL WINAPI ui_idle_PeekMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi, 
         return FALSE;
     }
     ret = ui_idle.PeekMessageW(msg, hwnd, lo, hi, flags);
+    if (ui_trace.on) ui_trace_done(!ret);
     ui_idle.empty = ret ? NULL : caller;
     ui_idle.looked = ui_idle_now();
     return ret;
@@ -106,6 +107,7 @@ static BOOL WINAPI ui_idle_GetMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi)
     if (GetCurrentThreadId() == ui_idle.tid)
     {
         ui_idle.empty = NULL;
+        if (ui_trace.on) ui_trace_done(FALSE);
         if (ui_idle_waiting) ui_idle_waiting();
         while (ui_idle.owed && !hwnd && !lo && !hi && ui_idle_function(__builtin_return_address(0)) == ui_idle.owed)
         {
@@ -131,6 +133,7 @@ static BOOL WINAPI ui_idle_GetMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi)
         LONGLONG since = ui_trace_wait_begin();
         BOOL ret = ui_idle.GetMessageW(msg, hwnd, lo, hi);
         ui_trace_wait_end(since);
+        if (ret && msg && ret != -1) ui_trace_got(msg);
         return ret;
     }
     return ui_idle.GetMessageW(msg, hwnd, lo, hi);

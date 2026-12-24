@@ -4752,6 +4752,7 @@ void APIENTRY glScissor(GLint x, GLint y, GLsizei w, GLsizei h)
 
 void APIENTRY glGetIntegerv(GLenum pname, GLint *params)
 {
+    if (ui_trace.on) ui_trace_gl("glGetIntegerv", __builtin_return_address(0));
     r_glGetIntegerv(pname, params);
     if (params && is_scaled_ctx())
     {
@@ -5153,6 +5154,7 @@ restore:
 
 void APIENTRY glBindTexture(GLenum target, GLuint tex)
 {
+    if (ui_trace.on) ui_trace_gl("glBindTexture", __builtin_return_address(0));
     if (vp_scale_half || readpix_cache || fast_hilite)
     {
         struct gl_scale_state *st = cur_glstate();
@@ -5505,6 +5507,7 @@ static BOOL readpixels_bgr_fast(GLint x, GLint y, GLsizei w, GLsizei h, void *pi
 
 void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *pixels)
 {
+    if (ui_trace.on) ui_trace_gl("glReadPixels", __builtin_return_address(0));
     struct gl_scale_state *st;
     BOOL use_fast_bgr = (format == GL_BGR && type == GL_UNSIGNED_BYTE);
     if (fast_hilite && is_wmgl && !current_md() && x == 0 && y == 0 && w >= 64 && h >= 64 &&
@@ -5864,6 +5867,7 @@ static void (APIENTRY *r_glDisable)(GLenum);
 
 void APIENTRY glLogicOp(GLenum op)
 {
+    if (ui_trace.on) ui_trace_gl("glLogicOp", __builtin_return_address(0));
     static unsigned n;
     if (!debug) { r_glLogicOp(op); return; }
     counters[C_LOGICOP]++;
@@ -5890,6 +5894,7 @@ static void invalidate_tracked_gl_state(void)
 
 void APIENTRY glEnable(GLenum cap)
 {
+    if (ui_trace.on) ui_trace_gl("glEnable", __builtin_return_address(0));
     struct gl_scale_state *st = cur_glstate();
     if (st && st->rcs && st->list_mode != GL_COMPILE)
     {
@@ -5909,6 +5914,7 @@ void APIENTRY glEnable(GLenum cap)
 
 void APIENTRY glDisable(GLenum cap)
 {
+    if (ui_trace.on) ui_trace_gl("glDisable", __builtin_return_address(0));
     struct gl_scale_state *st = cur_glstate();
     if (st && st->rcs && st->list_mode != GL_COMPILE)
     {
@@ -6014,6 +6020,7 @@ static int ist_hudcamera(void *ret)
 
 void APIENTRY glClear(GLbitfield mask)
 {
+    if (ui_trace.on) ui_trace_gl("glClear", __builtin_return_address(0));
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
@@ -6023,6 +6030,7 @@ void APIENTRY glClear(GLbitfield mask)
 
 void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
 {
+    if (ui_trace.on) ui_trace_gl("glDrawArrays", __builtin_return_address(0));
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
@@ -6032,6 +6040,7 @@ void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
 
 void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices)
 {
+    if (ui_trace.on) ui_trace_gl("glDrawElements", __builtin_return_address(0));
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
@@ -6131,6 +6140,7 @@ void APIENTRY glBitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yor
 
 void APIENTRY glBegin(GLenum mode)
 {
+    if (ui_trace.on) ui_trace_gl("glBegin", __builtin_return_address(0));
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
     else rpix_mark_draw_dirty();
@@ -6155,6 +6165,7 @@ void APIENTRY glBegin(GLenum mode)
 
 void APIENTRY glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type)
 {
+    if (ui_trace.on) ui_trace_gl("glCopyPixels", __builtin_return_address(0));
     struct gl_scale_state *st;
     struct memdc *md = current_md();
     if (md) memdc_mark_dirty(md);
@@ -6533,6 +6544,7 @@ static BOOL drawpixels_tex_fast(GLsizei w, GLsizei h, GLenum format, GLenum type
 
 void APIENTRY glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels)
 {
+    if (ui_trace.on) ui_trace_gl("glDrawPixels", __builtin_return_address(0));
     struct memdc *md = current_md();
     BOOL fast_ok = FALSE;
     if (md) memdc_mark_dirty(md);
@@ -6597,6 +6609,7 @@ static void resync_draw_buffer(void)
 
 void APIENTRY glDrawBuffer(GLenum b)
 {
+    if (ui_trace.on) ui_trace_gl("glDrawBuffer", __builtin_return_address(0));
     struct gl_scale_state *st = cur_glstate();
     if (st && st->list_mode)
     {
@@ -6622,6 +6635,7 @@ void APIENTRY glDrawBuffer(GLenum b)
 
 void APIENTRY glNewList(GLuint list, GLenum mode)
 {
+    if (ui_trace.on) ui_trace_gl("glNewList", __builtin_return_address(0));
     struct gl_scale_state *st = cur_glstate();
     r_glNewList(list, mode);
     if (st) st->list_mode = mode;
@@ -6629,6 +6643,7 @@ void APIENTRY glNewList(GLuint list, GLenum mode)
 
 void APIENTRY glEndList(void)
 {
+    if (ui_trace.on) ui_trace_gl("glEndList", __builtin_return_address(0));
     struct gl_scale_state *st = cur_glstate();
     r_glEndList();
     if (st) st->list_mode = 0;
@@ -6637,6 +6652,7 @@ void APIENTRY glEndList(void)
 /* GL_COLOR_BUFFER_BIT saves and restores the draw buffer. */
 void APIENTRY glPushAttrib(GLbitfield mask)
 {
+    if (ui_trace.on) ui_trace_gl("glPushAttrib", __builtin_return_address(0));
     struct gl_scale_state *st = cur_glstate();
     struct rc_state *rcs = st ? st->rcs : NULL;
     r_glPushAttrib(mask);
@@ -6653,6 +6669,7 @@ void APIENTRY glPushAttrib(GLbitfield mask)
 
 void APIENTRY glPopAttrib(void)
 {
+    if (ui_trace.on) ui_trace_gl("glPopAttrib", __builtin_return_address(0));
     struct gl_scale_state *st = cur_glstate();
     struct rc_state *rcs = st ? st->rcs : NULL;
     GLenum b;
@@ -6690,6 +6707,7 @@ void APIENTRY glPopAttrib(void)
 
 void APIENTRY glReadBuffer(GLenum b)
 {
+    if (ui_trace.on) ui_trace_gl("glReadBuffer", __builtin_return_address(0));
     static unsigned n;
     struct gl_scale_state *st = cur_glstate();
     if (st && st->rcs && !st->read_fbo && st->list_mode != GL_COMPILE)
@@ -9065,6 +9083,7 @@ static void wmgl_fill_new_window(HWND wnd)
 
 BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC rc)
 {
+    if (ui_trace.on) ui_trace_gl("wglMakeCurrent", __builtin_return_address(0));
     static int all_hooks_done;
     if (at_process_exit("wglMakeCurrent")) return TRUE;
     if (rc) track_exit_thread();
@@ -9694,6 +9713,7 @@ static void wmgl_present_or_flush(BOOL want_finish)
 
 void APIENTRY glFlush(void)
 {
+    if (ui_trace.on) ui_trace_gl("glFlush", __builtin_return_address(0));
     struct memdc *md;
     if (at_process_exit("glFlush")) return;
     if (perf) { InterlockedIncrement(&perf_flush); perf_tick(); }
@@ -9723,6 +9743,7 @@ void APIENTRY glFlush(void)
 
 void APIENTRY glFinish(void)
 {
+    if (ui_trace.on) ui_trace_gl("glFinish", __builtin_return_address(0));
     struct memdc *md;
     LARGE_INTEGER t0, t1;
     if (at_process_exit("glFinish")) return;
@@ -10341,6 +10362,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ui_tools.onscreen = !(osf && *osf == '0');
         ui_tools.log = ui_bar.log = ui_hole.log = ui_trace.on;
         ui_trace_in_box = is_in_view_box;
+        ui_trace_calls = ui_calls_loop;
         if (hod && *hod) ui_hole.ms = atoi(hod);
         ui_bar.on = !(blt && *blt == '0');
         ui_idle_waiting = ui_bar_idle;

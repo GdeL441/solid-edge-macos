@@ -18,6 +18,8 @@
 #define UI_TRACE_FRAMES    60
 #define UI_TRACE_STACKS    512
 #define UI_TRACE_DEPTH     8
+#define UI_TRACE_GAPS      4
+#define UI_TRACE_WORK_MS   15.0   /* work on a message outside its dispatch from here on gets a line */
 
 static struct
 {
@@ -28,6 +30,13 @@ static struct
     struct { LONGLONG t0; LONG presents; double last_present; } msg[UI_TRACE_DEPTH];
     LONGLONG idle_since, waited, last_event;
     LONG quiet_moves;
+    LONGLONG got, key;                  /* when the main loop took its current message, the last key from the queue */
+    long got_age;
+    UINT got_msg;
+    char got_cls[48];
+    struct { LONGLONG t; const char *name; } gl;     /* the last OpenGL call seen */
+    struct { double ms; const char *from, *to; void *pc; } gap[UI_TRACE_GAPS];
+    LONG gl_calls;
     DWORD stacks[UI_TRACE_STACKS];
     int n_stacks;
     char buf[1 << 16];
@@ -170,10 +179,108 @@ static void ui_trace_wait_end(LONGLONG since)
     if (since) ui_trace.waited += ui_trace_now() - since;
 }
 
+static void (*ui_trace_calls)(BOOL start);  /* ui_trace_calls.h: count from here on, write what was counted */
+
+static BOOL ui_trace_is_key(UINT m) { return m == WM_KEYDOWN || m == WM_KEYUP || m == WM_CHAR; }
+
+/* The main loop took this message from the queue. Much of the work on a key happens before it is dispatched, if it is. */
+static void ui_trace_got(const MSG *msg)
+{
+    if (!ui_trace_here() || ui_trace.depth) return;
+    ui_trace.got = ui_trace_now();
+    ui_trace.got_msg = msg->message;
+    ui_trace.got_age = (long)(GetTickCount() - msg->time);
+    ui_trace.got_cls[0] = 0;
+    if (ui_trace_is_key(msg->message))
+    {
+        ui_trace.key = ui_trace.got;
+        if (msg->hwnd) GetClassNameA(msg->hwnd, ui_trace.got_cls, sizeof(ui_trace.got_cls));
+    }
+    if (ui_trace_calls) ui_trace_calls(TRUE);
+}
+
+/* It is done with it. empty: and nothing else is waiting, so what the key changed has been painted. */
+static void ui_trace_done(BOOL empty)
+{
+    LONGLONG now;
+    double took;
+
+    if (!ui_trace_here() || ui_trace.depth) return;
+    if (ui_trace.got)
+    {
+        now = ui_trace_now();
+        took = ui_trace_ms(now - ui_trace.got);
+        if (ui_trace_is_key(ui_trace.got_msg) || took >= UI_TRACE_WORK_MS)
+        {
+            if (ui_trace_calls && took >= UI_TRACE_WORK_MS) ui_trace_calls(FALSE);
+            ui_trace_line();
+            ui_trace_text("handled %04x %s in %.1f age %ld\n", ui_trace.got_msg, ui_trace.got_cls, took, ui_trace.got_age);
+        }
+        ui_trace.got = 0;
+    }
+    if (empty && ui_trace.key)
+    {
+        ui_trace_line();
+        ui_trace_text("all painted %.1f after the key was taken\n", ui_trace_ms(ui_trace_now() - ui_trace.key));
+        ui_trace.key = 0;
+    }
+}
+
+/* Between two presents: the longest stretches from one OpenGL call to the next. */
+static void ui_trace_gl(const char *name, void *pc)
+{
+    LONGLONG now;
+    double ms;
+    int i, k;
+
+    if (!ui_trace_here()) return;
+    now = ui_trace_now();
+    ui_trace.gl_calls++;
+    if (ui_trace.gl.t && (ms = ui_trace_ms(now - ui_trace.gl.t)) >= 0.5)
+        for (i = 0; i < UI_TRACE_GAPS; i++)
+            if (ms > ui_trace.gap[i].ms)
+            {
+                for (k = UI_TRACE_GAPS - 1; k > i; k--) ui_trace.gap[k] = ui_trace.gap[k - 1];
+                ui_trace.gap[i].ms = ms;
+                ui_trace.gap[i].from = ui_trace.gl.name;
+                ui_trace.gap[i].to = name;
+                ui_trace.gap[i].pc = pc;
+                break;
+            }
+    ui_trace.gl.t = now;
+    ui_trace.gl.name = name;
+}
+
+static void ui_trace_gl_report(void)
+{
+    int i;
+    if (ui_trace.gap[0].ms > 0)
+    {
+        ui_trace_line();
+        ui_trace_text("  drawing, %ld calls, longest:", ui_trace.gl_calls);
+        for (i = 0; i < UI_TRACE_GAPS && ui_trace.gap[i].ms > 0; i++)
+        {
+            char path[MAX_PATH] = "?";
+            HMODULE mod = NULL;
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (const WCHAR *)ui_trace.gap[i].pc, &mod) && mod)
+                GetModuleFileNameA(mod, path, sizeof(path));
+            ui_trace_text(" %s to %s %.1f (%.40s+%llx);", ui_trace.gap[i].from, ui_trace.gap[i].to, ui_trace.gap[i].ms,
+                          strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path,
+                          (unsigned long long)((BYTE *)ui_trace.gap[i].pc - (BYTE *)mod));
+        }
+        ui_trace_text("\n");
+    }
+    memset(ui_trace.gap, 0, sizeof(ui_trace.gap));
+    ui_trace.gl_calls = 0;
+}
+
 static void ui_trace_present(void)
 {
     int d;
     if (!ui_trace_here()) return;
+    ui_trace_gl("present", __builtin_return_address(0));
+    ui_trace_gl_report();
     if (ui_trace.depth && ui_trace.depth <= UI_TRACE_DEPTH)
     {
         d = ui_trace.depth - 1;

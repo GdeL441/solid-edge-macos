@@ -61,7 +61,7 @@ static struct
 
 static BOOL ui_call_begin(void)
 {
-    if (!ui_trace_here() || !ui_trace.depth || ui_calls.depth >= UI_CALLS_DEPTH) return FALSE;
+    if (!ui_trace_here() || !(ui_trace.depth || ui_trace.got) || ui_calls.depth >= UI_CALLS_DEPTH) return FALSE;
     ui_calls.open[ui_calls.depth].inside = 0;
     ui_calls.open[ui_calls.depth++].t0 = ui_trace_now();
     return TRUE;
@@ -95,16 +95,14 @@ static void ui_call_end(int k, HWND hwnd, UINT detail)
 /* before and after a message on the main level */
 static void ui_calls_reset(void)
 {
-    if (!ui_trace_here() || ui_trace.depth != 1) return;
+    if (!ui_trace_here() || ui_trace.depth != 1 || ui_trace.got) return;     /* got: already counting */
     memset(ui_calls.c, 0, sizeof(ui_calls.c));
     ui_calls.depth = 0;
 }
 
-static void ui_calls_report(void)
+static void ui_calls_write(void)
 {
     int k;
-    if (!ui_trace_here() || ui_trace.depth != 1 ||
-        ui_trace_ms(ui_trace_now() - ui_trace.msg[0].t0) < UI_CALLS_LONG_MS) return;
     ui_trace_line();
     ui_trace_text("calls (number, ms alone, ms with calls inside):");
     for (k = 0; k < UI_CALL_COUNT; k++)
@@ -112,6 +110,21 @@ static void ui_calls_report(void)
             ui_trace_text(" %s %ld %.1f %.1f;", ui_call_names[k], ui_calls.c[k].n, ui_trace_ms(ui_calls.c[k].self),
                           ui_trace_ms(ui_calls.c[k].all));
     ui_trace_text("\n");
+}
+
+static void ui_calls_report(void)
+{
+    if (!ui_trace_here() || ui_trace.depth != 1 || ui_trace.got ||
+        ui_trace_ms(ui_trace_now() - ui_trace.msg[0].t0) < UI_CALLS_LONG_MS) return;
+    ui_calls_write();
+}
+
+/* the same for a message on its whole way through the main loop */
+static void ui_calls_loop(BOOL start)
+{
+    if (!start) { ui_calls_write(); return; }
+    memset(ui_calls.c, 0, sizeof(ui_calls.c));
+    ui_calls.depth = 0;
 }
 
 #define X(name, dll, ret, params, args, hwnd, detail) \

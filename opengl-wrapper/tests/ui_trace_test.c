@@ -83,6 +83,29 @@ int main(void)
     { MSG m2 = { h, WM_APP + 2 }; ui_trace_begin(&m2); ui_calls_reset(); DispatchMessageW(&m2); DispatchMessageW(&m2);
       ui_calls_report(); ui_trace_end(&m2); }
     CHECK(count("calls (") == 1 && count("SendMessageW 2 ") == 1);
+    {
+        /* a key on its way through the main loop, handled before it is dispatched */
+        MSG key = { h, WM_CHAR, '7', 0, GetTickCount(), { 0, 0 } };
+        int calls = count("calls (");
+        ui_trace_calls = ui_calls_loop;
+        ui_trace_got(&key);
+        SendMessageW(h, WM_APP, 0, 0);
+        ui_trace_done(FALSE);
+        CHECK(count("handled 0102 plain in ") == 1 && count("calls (") == calls + 1 && !count("all painted"));
+        ui_trace_done(TRUE);
+        CHECK(count("all painted") == 1 && count("handled") == 1);
+        key.message = WM_TIMER;
+        ui_trace_got(&key);
+        ui_trace_done(TRUE);
+        CHECK(count("handled") == 1 && count("all painted") == 1);   /* quick, and no key */
+        ui_trace_gl("glA", NULL);
+        ui_trace_present();
+        ui_trace_gl("glA", main);
+        Sleep(5);
+        ui_trace_gl("glB", main);
+        ui_trace_present();
+        CHECK(count("drawing, 3 calls, longest: glA to glB ") == 1);
+    }
     for (i = 0; i < 2000; i++) ui_trace_present();
     CHECK(ui_trace.len < (int)sizeof(ui_trace.buf));
     printf("ui_trace: %d failed\n", failures);

@@ -64,3 +64,5 @@ Off by default. Writes `ui` lines to `logs/start.log` for the UI thread: each me
 picture, how long it had waited in the queue, windows created or shown meanwhile, and idle work between messages. `@7` is a
 call stack, printed in full once. A `calls` line sums up the window and text calls of a message of 30 ms or more. Nothing is suspended or sampled. Key presses appear without the key.
 `box` lines give each time a child window of the 3D view shows, hides, moves or changes its size.
+`handled` is the whole way of a key through the main loop, `all painted` the time until nothing was left to do after it.
+`drawing` lines name the longest stretches between two OpenGL calls before a present.
