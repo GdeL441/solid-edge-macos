@@ -51,7 +51,7 @@ never shows white. The box to type a size (`SEActionHandlePanel`) is such a chil
 quarter of a second, and again each time it moved or changed its size. The wrapper shortens the wait to 15 ms. It changes one
 pointer in the memory of `winemetalgl.so`, no file; a version that looks different is left alone. With the timeline on, the log
 says `boxes over the 3D view show after 15 ms instead of 250` when it worked. `MEMDC_GL_HOLE_DELAY=250` switches it off.
-**Not tried in Solid Edge yet.**
+Tried in Solid Edge on the Mac: the size box opens much quicker.
 
 ## Not solved by this
 
