@@ -105,12 +105,17 @@ Export Units=Inch     ; Inch or Millimeter
 **Measured** with these values: a file of 50 x 25 x 70 opened as 1270 x 635 x 1778 mm, and a 56.35 mm part was written as
 2.219. 3MF is written in millimetres.
 
-`apply-config.sh` sets both to `Millimeter` once per prefix (state token `stl=mm-v1`), and only where the value is still
-`Inch`. The original stays beside it as `SESTL.ini.orig`. A unit chosen later is not overwritten. Files saved in inches
-before the change will open 25.4 times too small.
+The comment in the installed file is wrong for opening. **Read in `SE3DTransOptions.dll`:** `Import Units` is compared with
+`Inches`, `Millimeters` and `Meters`, and any other name, `Millimeter` too, counts as inches. `Export Units` is compared with
+`Inch` and `Millimeter`.
 
-**Not tested:** opening or saving an STL in Solid Edge with the new values. The step itself was tested on copies of the file:
-only the two values change, and a changed or missing file is left alone.
+`apply-config.sh` sets `Import Units=Millimeters` and `Export Units=Millimeter` once per prefix (state token `stl=mm-v2`),
+and only where the value is still `Inch`. The original stays beside it as `SESTL.ini.orig`. A unit chosen later is not
+overwritten. Files saved in inches before the change will open 25.4 times too small. The first version (`stl=mm-v1`) wrote
+`Millimeter` for opening too, so files still opened in inches; the script corrects that value.
+
+**Not tested:** opening or saving an STL in Solid Edge with these values. The comparison was checked by running that function
+of the DLL on its own with each name, and the script step on copies of the file.
 
 **Inferred:** inches are Siemens' default on Windows too, as the file has the date of the installation files.
 `Translators/SEEC/SESTL.ini`, by its folder name the copy for the Teamcenter client, is unchanged.

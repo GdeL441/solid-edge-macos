@@ -46,7 +46,7 @@ PD="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Program"
 KS_BIN="$WINEPREFIX/drive_c/Program Files/KeyShot Studio/bin"
 [ -f "$KS_BIN/keyshot.exe" ] && STATE="${STATE};ksinst=1"
 STL_INI="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Preferences/Translators/SESTL.ini"
-[ -f "$STL_INI" ] && STATE="${STATE};stl=mm-v1"
+[ -f "$STL_INI" ] && STATE="${STATE};stl=mm-v2"
 
 # Prevent Wine's automatic wineboot --init on existing .NET 4.8 prefixes after a Wine runtime upgrade:
 # wineboot's 32-bit Wow64Install pass hangs indefinitely under .NET 4.8 (see install.sh).
@@ -244,16 +244,24 @@ PY=(python3)
 
 # STL files in millimetres instead of inches, for opening and saving (docs/file-import.md). Only once per prefix and only where
 # the value is still "Inch", so a unit chosen later stays. The original is kept as SESTL.ini.orig.
+# Opening needs the plural "Millimeters": Solid Edge reads any name it doesn't know, "Millimeter" too, as inches. Saving needs
+# the singular. mm-v1 wrote the singular for both, which is corrected here.
 case "$OLD_STATE" in
-  *";stl="*) ;;
+  *";stl=mm-v2"*) ;;
   *)
+    STL_FROM=new
+    case "$OLD_STATE" in *";stl=mm-v1"*) STL_FROM=mm-v1 ;; esac
     if [ -f "$STL_INI" ]; then
-      "${PY[@]}" -I - "$STL_INI" <<'PY' || echo "Warning: could not set the STL unit to millimetres" >&2
+      "${PY[@]}" -I - "$STL_INI" "$STL_FROM" <<'PY' || echo "Warning: could not set the STL unit to millimetres" >&2
 import os, re, shutil, sys
 
 path = sys.argv[1]
 old = open(path, "rb").read()
-new = re.sub(rb"(?m)^((?:Import|Export) Units=)Inch(?=[ \t\r]*$)", rb"\1Millimeter", old)
+if sys.argv[2] == "mm-v1":
+    new = re.sub(rb"(?m)^(Import Units=)Millimeter(?=[ \t\r]*$)", rb"\1Millimeters", old)
+else:
+    new = re.sub(rb"(?m)^(Import Units=)Inch(?=[ \t\r]*$)", rb"\1Millimeters", old)
+    new = re.sub(rb"(?m)^(Export Units=)Inch(?=[ \t\r]*$)", rb"\1Millimeter", new)
 if new != old:
     if not os.path.exists(path + ".orig"):
         shutil.copy2(path, path + ".orig")
