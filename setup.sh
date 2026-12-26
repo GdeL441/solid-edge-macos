@@ -273,7 +273,7 @@ fi
 ok "Wine Gecko ready"
 
 # ---------------------------------------------------------------- 5. Custom DLLs & helper tools (built from source)
-step "Build custom DLLs (d2d1.dll, opengl32.dll) and init-se-printer.exe"
+step "Build custom DLLs (d2d1.dll, opengl32.dll, dwrite.dll) and init-se-printer.exe"
 needs_build() { # needs_build <target> <source...>
   local target="$1"; shift
   [ "$REBUILD" = 1 ] || [ ! -f "$target" ] && return 0
@@ -284,7 +284,7 @@ needs_build() { # needs_build <target> <source...>
   return 1
 }
 BUILD_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/se-build.XXXXXX")"
-PID_D2D1=""; PID_GL=""; PID_PRN=""
+PID_D2D1=""; PID_GL=""; PID_KSF=""; PID_PRN=""
 if needs_build d2d1-build/out/d2d1.dll d2d1-build/build.sh d2d1-build/patches/*.patch; then
   D2D1_ARGS=()
   [ "$REBUILD" = 1 ] && D2D1_ARGS+=(--clean)
@@ -295,6 +295,10 @@ if [ ! -f opengl-wrapper/out/wmgl_opengl32.dll ] || \
    needs_build opengl-wrapper/out/opengl32.dll opengl-wrapper/build.sh opengl-wrapper/gen-def.py opengl-wrapper/*.c; then
   ./opengl-wrapper/build.sh >"$BUILD_LOG_DIR/opengl.log" 2>&1 &
   PID_GL=$!
+fi
+if needs_build keyshot-fonts/out/dwrite.dll keyshot-fonts/build.sh keyshot-fonts/dwrite.c; then
+  ./keyshot-fonts/build.sh >"$BUILD_LOG_DIR/dwrite.log" 2>&1 &
+  PID_KSF=$!
 fi
 if needs_build tools/init-se-printer.exe tools/init-se-printer.c; then
   PRN_CC=(x86_64-w64-mingw32-gcc)
@@ -316,6 +320,11 @@ if [ -n "$PID_GL" ]; then
   echo "    --- opengl32.dll build ---"
   cat "$BUILD_LOG_DIR/opengl.log"
 fi
+if [ -n "$PID_KSF" ]; then
+  wait "$PID_KSF" || BUILD_RC=1
+  echo "    --- dwrite.dll (KeyShot) build ---"
+  cat "$BUILD_LOG_DIR/dwrite.log"
+fi
 if [ -n "$PID_PRN" ]; then
   wait "$PID_PRN" || BUILD_RC=1
   echo "    --- init-se-printer.exe build ---"
@@ -323,6 +332,7 @@ if [ -n "$PID_PRN" ]; then
 fi
 rm -rf "$BUILD_LOG_DIR"
 [ "$BUILD_RC" = 0 ] || fail "One or more custom binary builds failed (see output above)."
+./app/build-dock-name.sh || echo "    Warning: app/build-dock-name.sh failed - the Dock may show \"wine\"." >&2
 ok "Custom binaries ready"
 
 # ---------------------------------------------------------------- 6. Install Solid Edge

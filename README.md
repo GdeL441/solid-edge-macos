@@ -89,6 +89,7 @@ Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D vi
 | Magenta flash when a part opens, magenta assembly previews | New WineMetalGL windows start without a picture; Solid Edge asks for more anti-aliasing samples than the GPU has | Fill new windows, keep the picture after the first presents, limit the sample count | `opengl-wrapper/memdc_gl.c` |
 | Late hover highlight, slow size box, late digits, flickering command bar | Timers that restart at each mouse move, toolbar refreshes, and repeated layouts on the UI thread; WineMetalGL shows boxes over the 3D view after 250 ms | Replacements in `opengl-wrapper/ui_*.h` | [docs/ui-idle.md](docs/ui-idle.md) |
 | Tiny text in the "Type to find tools" list | Wine's autocomplete gets no font from the rich edit box | The list uses the text size of its box | [docs/ui-idle.md](docs/ui-idle.md) |
+| Uneven letter spacing in KeyShot | Wine fits letters to the pixel grid before Qt's 2.5x enlargement | `dwrite.dll` next to `keyshot.exe` draws them at their final size | [docs/keyshot-fonts.md](docs/keyshot-fonts.md) |
 | Exit hang (`Edge.exe` stays alive) | Static destructors call GL after `ExitProcess` stops worker threads | FLS + `RtlDllShutdownInProgress` guard (`MEMDC_GL_EXIT=1`) | [docs/exit-hang.md](docs/exit-hang.md) |
 | Selected buttons in command bars solid blue | Wine's theme (`aero.msstyles`) paints pressed buttons `#2979FF` with white text | Recolour that picture in the prefix's copy: `#CCE4F7`, border `#005499`, black text, as on Windows | `apply-config.sh` |
 | Slow startup (~50 s) / ConcRT spin-wait | Wine builtin `concrt140.dll` livelocks Codejock `parallel_for`; native `concrt140.dll` deadlocks `NtFlushProcessWriteBuffers` under Rosetta 2; Codejock `AllocBitmap` grows icon atlas by +1 slot | Native `concrt140=native,builtin` for `Edge.exe`, serialized `NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grow `AllocBitmap` hook (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, warm `wineserver` (`SE_WINESERVER_PERSIST=300`) | `opengl-wrapper/memdc_gl.c`, `apply-config.sh` |
@@ -139,6 +140,7 @@ Edit `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdg
 | `SE_USER_NAME` | `""` | Full name stored in Solid Edge document properties (`Owner`, `RegisteredOwner`, `Options-UserInfo`); prompted during setup if blank |
 | `SE_ORGANIZATION` | `""` | Organization/university stored in Solid Edge metadata (`Company`, `RegisteredOrganization`); optional, prompted during setup if blank |
 | `SE_WINESERVER_PERSIST` | `300` | Seconds to keep `wineserver` warm after closing Solid Edge for faster relaunches (`0` = disabled) |
+| `SE_DOCK_NAME` | `1` | Show "Solid Edge 2026" and "KeyShot" in the Dock, menu bar and app switcher (`0` = the Dock shows "wine") |
 | `SE_DEBUG` | `0` | Set to `1` to enable `MEMDC_GL_DEBUG=1` and Wine error logging (`WINEDEBUG=-all,err+all`) in `start.log` |
 
 Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by default; the table shows the value that turns one off or changes it):
@@ -200,9 +202,10 @@ Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed
 | `install.sh` | Prefix setup (.NET 4.8, Windows 11, Mac keys, Mullion, custom `d2d1.dll`, WebView2, VC++ 2022, Solid Edge, KeyShot) |
 | `env.sh`, `config.conf`, `apply-config.sh`, `start.sh` | Shared MetalSharp 17.0 environment, user config, idempotent prefix sync, and launcher |
 | `install-fonts.sh`, `install-webview2.sh`, `install-keyshot.sh`, `set-standard.sh` | Modular installers for Selawik fonts, WebView2 Runtime, KeyShot Studio 2025.1, and default templates |
-| `build-dmg.sh`, `app/` | App bundle builder, native Cocoa open-document delegate (`SolidEdge2026.m`), `launcher.sh`, `wait-window.js`, `uninstall.sh`, `create-icon.sh`, `anonymize-prefix.py` |
+| `build-dmg.sh`, `app/` | App bundle builder, native Cocoa open-document delegate (`SolidEdge2026.m`), `launcher.sh`, `wait-window.js`, `uninstall.sh`, `create-icon.sh`, `anonymize-prefix.py`, `dock-name.c` + `build-dock-name.sh` + `loader-names.sh` (names in the Dock) |
 | `opengl-wrapper/` | `opengl32.dll` wrapper in front of `wmgl_opengl32.dll` (WineMetalGL 4.9.1): `memdc_gl.c`, `gl_thread.h` (OpenGL thread), `ui_*.h` (interface speed), `ui_pad*` (trackpad), `bufregion.c`, `font_outlines.c`, tests |
 | `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0010, icon test |
+| `keyshot-fonts/` | `dwrite.dll` for KeyShot (even letter spacing), test |
 | `bench/run.sh` | Automated 3D orbit & command responsiveness benchmark (logs to `docs/performance-log.md`) |
 | `mcp/` | MCP server (`solidedge_mcp.py`), persistent C# COM bridge (`bridge/sebridge.cs`), and capture/input helper (`capture/`) |
 | `tools/` | `init-se-printer.c` (1200 DPI PDF printer setup), `setrace.c`, `stackscan.c`, `seauto.cs`, `tlbdump.cs` |

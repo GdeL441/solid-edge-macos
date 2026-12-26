@@ -67,7 +67,11 @@ chmod +x "$APP/Contents/Resources/apply-config.sh"
 mkdir -p "$APP/Contents/Resources/dlls"
 [ -f "$SE_ROOT/opengl-wrapper/out/opengl32.dll" ] && cp "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "$APP/Contents/Resources/dlls/opengl32.dll"
 [ -f "$SE_ROOT/d2d1-build/out/d2d1.dll" ] && cp "$SE_ROOT/d2d1-build/out/d2d1.dll" "$APP/Contents/Resources/dlls/d2d1.dll"
+[ -f "$SE_ROOT/keyshot-fonts/out/dwrite.dll" ] && cp "$SE_ROOT/keyshot-fonts/out/dwrite.dll" "$APP/Contents/Resources/dlls/dwrite.dll"
 [ -f "$SE_ROOT/tools/init-se-printer.exe" ] && cp "$SE_ROOT/tools/init-se-printer.exe" "$APP/Contents/Resources/init-se-printer.exe"
+"$SE_ROOT/app/build-dock-name.sh" || echo "Warning: app/build-dock-name.sh failed - the Dock may show \"wine\"." >&2
+[ -f "$SE_ROOT/app/out/dock-name.dylib" ] && cp "$SE_ROOT/app/out/dock-name.dylib" "$APP/Contents/Resources/dock-name.dylib"
+cp "$SE_ROOT/app/loader-names.sh" "$APP/Contents/Resources/loader-names.sh"
 if [ ! -f "$WINEPREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko/xul.dll" ] && [ -f "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" ]; then
   cp "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" "$APP/Contents/Resources/wine-gecko-2.47.4-x86_64.msi"
 fi

@@ -17,6 +17,7 @@ d2d1-build/work/
 *.def
 opengl-wrapper/out/
 d2d1-build/out/
+app/out/
 # Runtime leftovers
 logs/
 *.log

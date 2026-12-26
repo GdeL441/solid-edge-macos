@@ -40,7 +40,11 @@
     for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
         NSString *bid = app.bundleIdentifier ?: @"";
         NSString *name = app.localizedName ?: @"";
-        if ([bid isEqualToString:@"org.winehq.wine"] ||
+        // Wine's loader has no bundle ID, and dock-name.c gives it the name of the program. Not only the name: this app has it too.
+        NSString *path = app.executableURL.path ?: @"";
+        if ([path hasSuffix:@"/x86_64-unix/Solid Edge 2026"] ||
+            ([path hasSuffix:@"/x86_64-unix/wine"] && [name isEqualToString:@"Solid Edge 2026"]) ||
+            [bid isEqualToString:@"org.winehq.wine"] ||
             [bid isEqualToString:@"com.metalsharp.wine.x86_64"] ||
             [name caseInsensitiveCompare:@"wine"] == NSOrderedSame) {
             if (app.activationPolicy == NSApplicationActivationPolicyRegular) {

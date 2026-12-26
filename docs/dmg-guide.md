@@ -45,7 +45,7 @@ After `./setup.sh` has finished and `./start.sh` launches cleanly:
 
 `build-dmg.sh`:
 1. Stops Wine and runs `./apply-config.sh` so the prefix carries the latest DLLs, Selawik fonts, Gecko 2.47.4, PDF printer, KeyShot configuration, and Retina defaults.
-2. Compiles `app/SolidEdge2026.m` (native Cocoa delegate that handles Finder `odoc` double-click events cleanly).
+2. Compiles `app/SolidEdge2026.m` (native Cocoa delegate that handles Finder `odoc` double-click events cleanly) and copies `dock-name.dylib` (names of Solid Edge and KeyShot in the Dock, built from `app/dock-name.c`) and `loader-names.sh` (makes copies of the Wine loader with those names at launch) to `Contents/Resources`.
 3. Clones `runtime/MetalSharp-Wine-x86_64.app` and `prefix/` via APFS copy-on-write (`cp -cR`).
 4. Strips temp files, caches, WebView2/Gecko user profiles, MRU lists, `KeyshotProcesses.txt`, Mac paths, hostnames, and personal identifiers (including the builder's configured name and organization) via `app/anonymize-prefix.py` (aborts if any residual personal data is found). `config.conf.default` also ships with blank `SE_USER_NAME` and `SE_ORGANIZATION`.
 5. Writes `build-id.txt` and builds the DMG (`DMG_FORMAT=ULFO` by default; `ULMO` for smaller/slower LZMA).

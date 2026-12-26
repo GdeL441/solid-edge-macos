@@ -28,7 +28,7 @@ USER_NAME="${SE_USER_NAME:-}"
 USER_ORG="${SE_ORGANIZATION:-}"
 SAFE_USER="${USER_NAME//[;$'\r\n']/}"
 SAFE_ORG="${USER_ORG//[;$'\r\n']/}"
-STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v3;notch=y;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;buttons=v1;import=v1;ks=v5;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
+STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v3;notch=y;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;buttons=v1;import=v1;ks=v6;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
 [ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -69,6 +69,10 @@ CUSTOM_D2D1_SRC=""
 for cand in "$SE_ROOT/d2d1-build/out/d2d1.dll" "${SE_APP_RESOURCES:-}/dlls/d2d1.dll"; do
   [ -f "$cand" ] && { CUSTOM_D2D1_SRC="$cand"; break; }
 done
+KS_DWRITE_SRC=""
+for cand in "$SE_ROOT/keyshot-fonts/out/dwrite.dll" "${SE_APP_RESOURCES:-}/dlls/dwrite.dll"; do
+  [ -f "$cand" ] && { KS_DWRITE_SRC="$cand"; break; }
+done
 BACKEND_GL_SRC="$MS_CONTENTS/lib/winemetalgl/x86_64-windows/opengl32.dll"
 WMGL_DLL_SRC="$WINE_LIB/x86_64-windows/winemetalgl.dll"
 
@@ -95,6 +99,7 @@ fi
 if [ -f "$KS_BIN/keyshot.exe" ]; then
   if [ -f "$KS_BIN/mesaogl32.dll" ] || [ -f "$KS_BIN/libgallium_wgl.dll" ] || [ -f "$KS_BIN/libglapi.dll" ] || \
      [ ! -f "$KS_BIN/opengl32.dll" ] || { [ -f "$BACKEND_GL_SRC" ] && ! cmp -s "$BACKEND_GL_SRC" "$KS_BIN/opengl32.dll"; } || \
+     { [ -n "$KS_DWRITE_SRC" ] && ! cmp -s "$KS_DWRITE_SRC" "$KS_BIN/dwrite.dll"; } || \
      ! grep -qs 'fontengine=directwrite' "$KS_BIN/qt.conf" 2>/dev/null; then
     NEED_APPLY=1
   fi
@@ -171,6 +176,10 @@ if [ -f "$KS_BIN/keyshot.exe" ]; then
   rm -f "$KS_BIN/mesaogl32.dll" "$KS_BIN/libgallium_wgl.dll" "$KS_BIN/libglapi.dll"
   if [ -f "$BACKEND_GL_SRC" ]; then
     cmp -s "$BACKEND_GL_SRC" "$KS_BIN/opengl32.dll" || cp -f "$BACKEND_GL_SRC" "$KS_BIN/opengl32.dll"
+  fi
+  # Even letter spacing at SE_KEYSHOT_SCALE (docs/keyshot-fonts.md).
+  if [ -n "$KS_DWRITE_SRC" ]; then
+    cmp -s "$KS_DWRITE_SRC" "$KS_BIN/dwrite.dll" || cp -f "$KS_DWRITE_SRC" "$KS_BIN/dwrite.dll"
   fi
   # Use Qt's native DirectWrite engine for fractional subpixel positioning and OpenType GPOS kerning at HiDPI.
   cat > "$KS_BIN/qt.conf" <<'QTCONF'
@@ -635,6 +644,7 @@ with open(out_reg, "w", encoding="utf-16") as f:
         f.write("\r\n[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\keyshot.exe\\DllOverrides]\r\n")
         f.write('"opengl32"="native,builtin"\r\n')
         f.write('"winemetalgl"="builtin"\r\n')
+        f.write('"dwrite"="native,builtin"\r\n')
         # Bypass NVIDIA CUDA/OptiX probes so KeyShot selects AVX2 CPU path tracing immediately.
         f.write('"nvcuda"=""\r\n')
         f.write('"nvoptix"=""\r\n')

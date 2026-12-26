@@ -75,4 +75,12 @@ if [ -f "$SE_LOGS/start.log" ]; then
   unset _LOG_SZ
 fi
 echo "msync: ${SE_MSYNC_STATUS:-active} ($WINE_BIN)" >>"$SE_LOGS/start.log"
+# "Solid Edge 2026" and "KeyShot" in the Dock instead of "wine" (app/dock-name.c). Last, so that only Wine gets the library.
+if [ "${SE_DOCK_NAME:-1}" != 0 ]; then
+  "$SE_ROOT/app/build-dock-name.sh" || echo "Note: app/build-dock-name.sh failed - the Dock may show \"wine\"." >&2
+  if [ -f "$SE_ROOT/app/out/dock-name.dylib" ]; then
+    "$SE_ROOT/app/loader-names.sh" "${MS_CONTENTS%/Contents}" || echo "Note: app/loader-names.sh failed - the Dock may show \"wine\"." >&2
+    export DYLD_INSERT_LIBRARIES="$SE_ROOT/app/out/dock-name.dylib${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
+  fi
+fi
 exec "$WINE" "$SE_EXE" "$@" >>"$SE_LOGS/start.log" 2>&1

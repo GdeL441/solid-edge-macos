@@ -388,6 +388,7 @@ elif [ "$NEED_SETUP" = 1 ]; then
             "$PREFIX/drive_c/Program Files/KeyShot Studio/bin/libgallium_wgl.dll" \
             "$PREFIX/drive_c/Program Files/KeyShot Studio/bin/libglapi.dll"
       for ksf in "drive_c/Program Files/KeyShot Studio/bin/opengl32.dll" \
+                 "drive_c/Program Files/KeyShot Studio/bin/dwrite.dll" \
                  "drive_c/Program Files/KeyShot Studio/bin/qt.conf"; do
         if [ -f "$SRC_DIR/prefix/$ksf" ] && ! cmp -s "$SRC_DIR/prefix/$ksf" "$PREFIX/$ksf"; then
           cp "$SRC_DIR/prefix/$ksf" "$PREFIX/$ksf"
@@ -560,6 +561,17 @@ fi
 [ -n "${SE_SETUP_ONLY:-}" ] && { echo "Set up ($MODE)."; exit 0; }
 unset SE_MODE SE_SETUP_ONLY
 
+# "Solid Edge 2026" and "KeyShot" in the Dock instead of "wine" (dock-name.c). Called just before Wine starts Solid Edge.
+use_dock_name() {
+  local lib="$RES/dock-name.dylib"
+  if [ "${SE_DOCK_NAME:-1}" != 0 ] && [ -f "$lib" ]; then
+    bash "$RES/loader-names.sh" "$MS_APP" || echo "Note: loader-names.sh failed - the Dock may show \"wine\"."
+    # Wine would not start if macOS blocked a quarantined library.
+    xattr -d com.apple.quarantine "$lib" 2>/dev/null || true
+    export DYLD_INSERT_LIBRARIES="$lib${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
+  fi
+}
+
 EDGE="$PREFIX/drive_c/$(cat "$RES/edge-path.txt")"
 cd "$(dirname "$EDGE")"
 WINE_ARGS=()
@@ -577,6 +589,7 @@ for arg in "$@"; do
 done
 if [ "${#WINE_ARGS[@]}" -gt 0 ] && { [ "$OPEN_EXISTING" = 1 ] || pgrep -qf 'Program[/\\]Edge\.exe' 2>/dev/null; }; then
   echo "Opening in running Solid Edge: ${WINE_ARGS[*]}"
+  use_dock_name
   if [ "${#RAW_FILES[@]}" -gt 0 ]; then
     for rf in "${RAW_FILES[@]}"; do
       case "$rf" in
@@ -596,4 +609,5 @@ if [ "${SE_WINESERVER_PERSIST:-0}" -gt 0 ] 2>/dev/null; then
 fi
 echo "msync: ${SE_MSYNC_STATUS:-active} ($WINE_BIN)"
 step "Starting MetalSharp Wine 17.0 and loading Solid Edge ..."
+use_dock_name
 exec "$WINE_BIN/wine" "$EDGE" ${WINE_ARGS[@]+"${WINE_ARGS[@]}"}
