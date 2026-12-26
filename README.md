@@ -10,7 +10,7 @@ Based on [cryinkfly/Solid-Edge-on-Linux](https://codeberg.org/cryinkfly/Solid-Ed
 Solid Edge 2026 (Windows, x86_64)
  ├─ UI (Direct2D / SVG) ─► custom d2d1.dll (Wine 11.21 + nanosvg + shared D3D device + caches/pools)
  │                           └─► Mullion / DXMT (D3D10/11/DXGI) ──► Apple Metal
- ├─ 3D Viewport (OpenGL) ► opengl32.dll (opengl-wrapper)
+ ├─ 3D Viewport (OpenGL) ► opengl32.dll (opengl-wrapper, OpenGL on its own thread, trackpad gestures)
  │                           └─► wmgl_opengl32.dll (WineMetalGL 4.9.1) ──► Apple Metal
  ├─ Enhanced Tooltips ───► Wine Gecko 2.47.4 (mshtml)
  ├─ Start Page ──────────► Microsoft Edge WebView2 Runtime (Wine builtin D3D)
@@ -62,7 +62,16 @@ Useful `./setup.sh` flags:
 
 ## Status & Fixes
 
-Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D viewport at full 2× Retina, ViewCube with labels, selection rectangle, hover highlighting, 2D Draft, sketch close + Profile Error Assistant, multi-tab MDI overlap isolation, Enhanced Tooltips, `View.SaveAsImage`, 1200 DPI PDF export, ISO Metric templates, KeyShot Studio 2025.1, Mac keyboard (`Cmd` = `Ctrl`, right `Option` = `Alt`), and macOS folder links (`Documents`, `Desktop`, `Downloads`, drive `Z:` = `/`).
+Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D viewport at full 2× Retina, ViewCube with labels, selection rectangle, hover highlighting, 2D Draft, sketch close + Profile Error Assistant, multi-tab MDI overlap isolation, Enhanced Tooltips, `View.SaveAsImage`, 1200 DPI PDF export, ISO Metric templates, KeyShot Studio 2025.1, MacBook trackpad gestures, importing STEP, Creo, STL and other CAD files, Mac keyboard (`Cmd` = `Ctrl`, right `Option` = `Alt`), and macOS folder links (`Documents`, `Desktop`, `Downloads`, drive `Z:` = `/`).
+
+**Trackpad** (3D views and drafts, [docs/trackpad.md](docs/trackpad.md)): two fingers pan, a pinch zooms at the pointer, three fingers turn the model (3D only), and `Option` + two fingers turns it too. An external mouse works as before.
+
+**File types** ([docs/file-import.md](docs/file-import.md)): STEP, Creo, Parasolid, IGES, SAT, JT, STL, OBJ, IFC, PLMXML, DWG and DXF files open. STL files are read in millimetres; saving is set to millimetres too, but that has not been tried in Solid Edge yet.
+
+**Known limits:**
+- 3MF and DGN files do not open (3MF can be saved). Saving as CATIA V4/V5 or DSTV is refused by the license.
+- An STL comes in as one single face, so its faces and edges cannot be picked for measuring. Use a STEP file for that.
+- Opening SolidWorks, Inventor, Revit, NX and CATIA files has not been tested.
 
 | Issue | Root cause | Fix | Docs |
 |---|---|---|---|
@@ -74,6 +83,12 @@ Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D vi
 | Image export / thumbnails blank | WGL backends omit `PFD_DRAW_TO_BITMAP` | Hidden helper window + `glReadPixels` copy-back in `opengl-wrapper` | `opengl-wrapper/` |
 | "Close Sketch" does nothing | Wine's `OleSetMenuDescriptor` returns `E_FAIL` on redundant unhook | `MEMDC_GL_OLEMENU=fix` in `opengl-wrapper` | [docs/close-sketch.md](docs/close-sketch.md) |
 | Opening STEP / Creo files fails with "Template Not Found" | Wine's `StgOpenStorageOnILockBytes` returns `STG_E_INVALIDHEADER` for files that are not Solid Edge documents, so the import never starts | Solid Edge setting `UseILockByte=0` (uses `StgOpenStorage`) in `apply-config.sh` | [docs/file-import.md](docs/file-import.md) |
+| STL files open 25.4 times too large | Solid Edge's own default unit for STL is inches | Millimetres for opening and saving in `SESTL.ini`, set once by `apply-config.sh` (a unit chosen later stays) | [docs/file-import.md](docs/file-import.md#5-stl-unit) |
+| A selection shows hidden faces and edges | WineMetalGL drops the depth of the 3D view at each present | Depth is saved before a present and put back when needed (`MEMDC_GL_KEEP_DEPTH`, `MEMDC_GL_DEPTH_COPY_FIX`) | `opengl-wrapper/memdc_gl.c` |
+| ViewCube ignores the mouse in a sketch | The part's view is missing from the table in which `view.dvx` looks up a view's parent | The wrapper adds the entry | [docs/selection-rect-and-viewcube.md](docs/selection-rect-and-viewcube.md) |
+| Magenta flash when a part opens, magenta assembly previews | New WineMetalGL windows start without a picture; Solid Edge asks for more anti-aliasing samples than the GPU has | Fill new windows, keep the picture after the first presents, limit the sample count | `opengl-wrapper/memdc_gl.c` |
+| Late hover highlight, slow size box, late digits, flickering command bar | Timers that restart at each mouse move, toolbar refreshes, and repeated layouts on the UI thread; WineMetalGL shows boxes over the 3D view after 250 ms | Replacements in `opengl-wrapper/ui_*.h` | [docs/ui-idle.md](docs/ui-idle.md) |
+| Tiny text in the "Type to find tools" list | Wine's autocomplete gets no font from the rich edit box | The list uses the text size of its box | [docs/ui-idle.md](docs/ui-idle.md) |
 | Exit hang (`Edge.exe` stays alive) | Static destructors call GL after `ExitProcess` stops worker threads | FLS + `RtlDllShutdownInProgress` guard (`MEMDC_GL_EXIT=1`) | [docs/exit-hang.md](docs/exit-hang.md) |
 | Selected buttons in command bars solid blue | Wine's theme (`aero.msstyles`) paints pressed buttons `#2979FF` with white text | Recolour that picture in the prefix's copy: `#CCE4F7`, border `#005499`, black text, as on Windows | `apply-config.sh` |
 | Slow startup (~50 s) / ConcRT spin-wait | Wine builtin `concrt140.dll` livelocks Codejock `parallel_for`; native `concrt140.dll` deadlocks `NtFlushProcessWriteBuffers` under Rosetta 2; Codejock `AllocBitmap` grows icon atlas by +1 slot | Native `concrt140=native,builtin` for `Edge.exe`, serialized `NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grow `AllocBitmap` hook (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, warm `wineserver` (`SE_WINESERVER_PERSIST=300`) | `opengl-wrapper/memdc_gl.c`, `apply-config.sh` |
@@ -83,14 +98,23 @@ Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D vi
 
 ## Performance & Enabled Optimizations
 
-Benchmark on Apple M4 Pro (full 2× Retina UI at `192` DPI + full 2× Retina 3D viewport, `block.par`, 3 × 36-step 10° orbits via `./bench/run.sh`, see [docs/performance-log.md](docs/performance-log.md)):
+Frame rates while the model moves, measured in Solid Edge on an Apple M4 Pro with a 120 Hz display, at full 2× Retina (24 December 2026, see [docs/frame-rate.md](docs/frame-rate.md)):
 
-- **MetalSharp Wine 17.0 (current):** **27.33 ms median / 28.65 ms p95**, `413.31 ms` command round-trip, clean quit in `4.15 s` (previous MetalSharp 11.0 baseline: `417.1 ms`).
+| Model | Before | Now |
+|---|---|---|
+| JigSaw sample (about 1,200 draws per frame) | about 75 fps | **120 fps** |
+| Large assembly (about 2,300 to 2,500 draws per frame) | 54 to 62 fps | **mostly 85 to 90 fps**, 108 at best |
+
+The number of parts and faces in view sets the frame rate, not the resolution: the time goes into describing a frame, not into the GPU.
+
+The scripted benchmark `./bench/run.sh` measures something else: the time per 10° step of an orbit, driven from outside Solid Edge. Its last recorded run (20 December 2026, `block.par`) took **27.8 ms** per step (median), against 417.1 ms with MetalSharp Wine 11.0. It has not been repeated since the changes above. All runs are in [docs/performance-log.md](docs/performance-log.md).
 
 All of the following optimizations are enabled automatically by default:
 - **MSync (`WINEMSYNC=1`):** Mach-semaphore thread synchronization built into MetalSharp Wine 17.0.
 - **Mullion (`DXMT`) + persistent shader cache:** `MULLION_SHADER_CACHE_PATH` points to `drive_c/windows/temp/metal-cache`. (Mullion does not read `MTL_SHADER_CACHE_PATH` or `DXMT_METAL_CACHE_PATH`. Its message "Failed to set Metal cache path, fallback to system default" is about a separate path that it builds itself, and is harmless.)
 - **WineMetalGL 4.9.1:** Direct OpenGL → Apple Metal rendering with `WINEMETALGL_EMULATE_MODES=0` and `WINEMETALGL_EXTENSIONS_LENGTH=0`.
+- **OpenGL on its own thread:** Solid Edge describes the next frame while WineMetalGL still draws (`MEMDC_GL_THREAD`), and the wrapper answers frequent questions about OpenGL's state from memory (`MEMDC_GL_QUERY_CACHE`, `MEMDC_GL_THREAD_ANSWERS`). Drafts stay on the UI thread, where they are faster.
+- **Faster interface ([docs/ui-idle.md](docs/ui-idle.md)):** highlights while the mouse moves, a size box and typed digits that show at once, fewer toolbar refreshes and command bar layouts, quick window messages in sketches, and a tooltip page and the start page's browser loaded ahead of time.
 - **`opengl-wrapper` fast paths:** Window-DC `glFinish()` → `glFlush()` (`SE_FAST_FINISH=1`), `lazy_memdc`, `readpix_cache`, `fast_bgr`, `wmgl_coalesce`, `colorkey_fix`, shadow suppression, and zero-overhead active cover reconciliation.
 - **Custom `d2d1.dll` (patches 0001–0010):** nanosvg support, shared per-thread D3D10 device, 2048-entry / 128 MB hash-indexed zero-copy SVG raster LRU cache (4 MB max entry), CPU WIC SVG fast-path, 128-entry / 64 MB WIC GPU pool with idle staging reclamation, lazy staging readback, 16-entry / 64 MB `BindDC` pool, deferred WIC state flush, and pooled target clear.
 - **Crisp 2× Retina UI & fonts:** Native macOS `RetinaMode`, `UseNotchArea=y` plus maximized `EngineFrame` border alignment (`MEMDC_GL_MAXFRAME_FIX=1`, so maximized windows fill the exact macOS work area directly below the menu bar on notched MacBooks), Microsoft **Selawik** (plus DirectWrite/WebView2 `Segoe UI` and `Calibri` TTF aliases generated from Selawik), ClearType smoothing, and `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
@@ -117,7 +141,7 @@ Edit `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdg
 | `SE_WINESERVER_PERSIST` | `300` | Seconds to keep `wineserver` warm after closing Solid Edge for faster relaunches (`0` = disabled) |
 | `SE_DEBUG` | `0` | Set to `1` to enable `MEMDC_GL_DEBUG=1` and Wine error logging (`WINEDEBUG=-all,err+all`) in `start.log` |
 
-Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by default, `0` turns one off):
+Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by default; the table shows the value that turns one off or changes it):
 
 | Variable | Effect |
 |---|---|
@@ -139,6 +163,9 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_BAR_LATER=0` | Lay out the command bar before the box for a size opens, not after |
 | `MEMDC_GL_TRACKPAD=0` | No trackpad gestures in 3D views and drafts (two fingers pan, pinch zooms, three fingers turn; [docs/trackpad.md](docs/trackpad.md)) |
 | `MEMDC_GL_TRACKPAD_TWO`, `MEMDC_GL_TRACKPAD_THREE` | What two and three fingers do: `pan`, `turn` or `0` |
+| `MEMDC_GL_PANEL_HOLD=0` | Let the command bar paint each step when a group of options comes or goes (it then flickers) |
+| `MEMDC_GL_SUGGEST_FONT=0` | Leave the "Type to find tools" list in Wine's small font |
+| `MEMDC_GL_TRACE_UI=1` | Write a timeline of the UI thread to `logs/start.log`, to find out what is slow ([docs/ui-idle.md](docs/ui-idle.md)) |
 | `MEMDC_GL_ONSCREEN_FIX=0` | Let Solid Edge rebuild the command bar window for each group of buttons, as it does by itself with a menu bar and a Dock |
 | `MEMDC_GL_FAST_APPBAR=0` | Disable fast-returning `SHAppBarMessage(ABM_GETSTATE/ABM_GETAUTOHIDEBAR)` in `ToolkitPro` |
 | `MEMDC_GL_FAST_HILITE=0` | Disable GPU stencil→`GL_TEXTURE_RECTANGLE` transfer and same-size `glCopyTexImage2D` reuse for 3D hover highlights (`2` forces it for any caller) |
@@ -174,7 +201,7 @@ Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed
 | `env.sh`, `config.conf`, `apply-config.sh`, `start.sh` | Shared MetalSharp 17.0 environment, user config, idempotent prefix sync, and launcher |
 | `install-fonts.sh`, `install-webview2.sh`, `install-keyshot.sh`, `set-standard.sh` | Modular installers for Selawik fonts, WebView2 Runtime, KeyShot Studio 2025.1, and default templates |
 | `build-dmg.sh`, `app/` | App bundle builder, native Cocoa open-document delegate (`SolidEdge2026.m`), `launcher.sh`, `wait-window.js`, `uninstall.sh`, `create-icon.sh`, `anonymize-prefix.py` |
-| `opengl-wrapper/` | `opengl32.dll` wrapper in front of `wmgl_opengl32.dll` (WineMetalGL 4.9.1) + `bufregion.c`, `font_outlines.c`, tests |
+| `opengl-wrapper/` | `opengl32.dll` wrapper in front of `wmgl_opengl32.dll` (WineMetalGL 4.9.1): `memdc_gl.c`, `gl_thread.h` (OpenGL thread), `ui_*.h` (interface speed), `ui_pad*` (trackpad), `bufregion.c`, `font_outlines.c`, tests |
 | `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0010, icon test |
 | `bench/run.sh` | Automated 3D orbit & command responsiveness benchmark (logs to `docs/performance-log.md`) |
 | `mcp/` | MCP server (`solidedge_mcp.py`), persistent C# COM bridge (`bridge/sebridge.cs`), and capture/input helper (`capture/`) |
@@ -185,7 +212,7 @@ Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed
 ## App Bundle, DMG, Tests & MCP
 
 - **App / DMG details:** See [docs/dmg-guide.md](docs/dmg-guide.md) (Installed vs. Portable modes, anonymization, uninstalling).
-- **OpenGL wrapper test suite:** `./opengl-wrapper/tests/run-memdc-test.sh`
+- **OpenGL wrapper tests** (in `opengl-wrapper/tests/`): `run-memdc-test.sh` (drawing into bitmaps), `run-gl-thread-test.sh` (OpenGL thread), `run-query-test.sh` (answers from memory), `run-ui-idle-test.sh` (interface and trackpad), `run-ui-web-test.sh` (start page browser)
 - **Performance benchmark:** `./bench/run.sh <label>`
 - **MCP server (AI automation):** See [mcp/README.md](mcp/README.md).
 

@@ -114,7 +114,11 @@ and only where the value is still `Inch`. The original stays beside it as `SESTL
 overwritten. Files saved in inches before the change will open 25.4 times too small. The first version (`stl=mm-v1`) wrote
 `Millimeter` for opening too, so files still opened in inches; the script corrects that value.
 
-**Not tested:** opening or saving an STL in Solid Edge with these values. The comparison was checked by running that function
+**Confirmed in Solid Edge:** an STL opens at its normal size. It comes in as one single face, which is
+[how Solid Edge treats a mesh](https://blogs.sw.siemens.com/solidedge/dealing-with-mesh-bodies-in-solid-edge/), so separate
+faces and edges can't be picked for measuring. Use a STEP file for that.
+
+**Not tested:** saving an STL in Solid Edge with these values. The comparison was checked by running that function
 of the DLL on its own with each name, and the script step on copies of the file.
 
 **Inferred:** inches are Siemens' default on Windows too, as the file has the date of the installation files.
