@@ -34,7 +34,8 @@ fi
 step "Ensure latest patches, custom DLLs, fonts, and Retina config are applied to prefix"
 "$WINESERVER" -k 2>/dev/null || true
 "$WINESERVER" -w 2>/dev/null || true
-"$SE_ROOT/apply-config.sh"
+# KeyShot's GPU mode stays out: it needs files made from KeyShot on each Mac (docs/keyshot-gpu.md). ./start.sh switches it on again here.
+SE_KEYSHOT_GPU=0 "$SE_ROOT/apply-config.sh"
 
 step "Stop Wine so the prefix is idle"
 "$WINESERVER" -k 2>/dev/null || true

@@ -28,7 +28,7 @@ USER_NAME="${SE_USER_NAME:-}"
 USER_ORG="${SE_ORGANIZATION:-}"
 SAFE_USER="${USER_NAME//[;$'\r\n']/}"
 SAFE_ORG="${USER_ORG//[;$'\r\n']/}"
-STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v3;notch=y;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;buttons=v1;import=v1;ks=v6;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
+STATE="runtime=ms17;retina=${RETINA_UI};dpi=${DPI};fonts=selawik-v3;notch=y;ui=snappy-v17;pdf=v5;uprof=v1;boot=v1;buttons=v1;import=v1;ks=v7;ksscale=${KEYSHOT_SCALE};profile=${PERF_PROFILE};tier1=default;std=${SE_STANDARD:-ISO Metric};owner=${SAFE_USER};org=${SAFE_ORG}"
 [ "$ENHANCED_TOOLTIPS" != "1" ] && STATE="${STATE};ett=${ENHANCED_TOOLTIPS}"
 [ -n "${SE_GECKO_SCALE:-}" ] && STATE="${STATE};geckoscale=${SE_GECKO_SCALE}"
 STAMP="$WINEPREFIX/.se-config-state"
@@ -45,6 +45,26 @@ WINE_LIB="$MS_CONTENTS/lib/wine"
 PD="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Program"
 KS_BIN="$WINEPREFIX/drive_c/Program Files/KeyShot Studio/bin"
 [ -f "$KS_BIN/keyshot.exe" ] && STATE="${STATE};ksinst=1"
+# KeyShot's GPU mode (docs/keyshot-gpu.md): stand-ins for NVIDIA's libraries, only from this folder, not in the app. They belong in
+# Wine's own folder; nvcuda and nvoptix also in system32, where Wine looks for a file before it uses its own.
+ks_gpu_files() { # file in keyshot-gpu/out|where it goes
+  local f
+  for f in cudart64_12 curand64_10 nvcuda nvoptix OpenImageDenoise; do echo "$f.dll|$WINE_LIB/x86_64-windows/$f.dll"; done
+  for f in nvcuda nvoptix; do echo "$f.dll|$WINEPREFIX/drive_c/windows/system32/$f.dll"; done
+}
+ks_gpu_ours() { [ -f "$1" ] && head -c 128 "$1" | grep -qa 'se-keyshot-gpu'; } # has the mark that build.sh puts in
+KS_GPU_DIR=""
+if [ "${SE_KEYSHOT_GPU:-1}" = "1" ] && [ -f "$KS_BIN/keyshot.exe" ] && [ -x "$SE_ROOT/keyshot-gpu/prepare.sh" ] && \
+   "$SE_ROOT/keyshot-gpu/prepare.sh" "$KS_BIN"; then # prepare.sh says why when it cannot work here
+  KS_GPU_DIR="$SE_ROOT/keyshot-gpu/out"
+  while IFS='|' read -r f dst; do
+    if [ -e "$dst" ] && ! ks_gpu_ours "$dst"; then
+      echo "KeyShot GPU mode stays off: $dst is there already and is not from keyshot-gpu." >&2
+      KS_GPU_DIR=""
+    fi
+  done < <(ks_gpu_files)
+fi
+STATE="${STATE};ksgpu=${KS_GPU_DIR:-0}"
 STL_INI="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Preferences/Translators/SESTL.ini"
 [ -f "$STL_INI" ] && STATE="${STATE};stl=mm-v2"
 
@@ -104,6 +124,13 @@ if [ -f "$KS_BIN/keyshot.exe" ]; then
     NEED_APPLY=1
   fi
 fi
+while IFS='|' read -r f dst; do
+  if [ -n "$KS_GPU_DIR" ]; then
+    cmp -s "$KS_GPU_DIR/$f" "$dst" || NEED_APPLY=1
+  elif ks_gpu_ours "$dst"; then
+    NEED_APPLY=1
+  fi
+done < <(ks_gpu_files)
 for f in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
   [ -f "$MS_CONTENTS/lib/dxmt/x86_64-windows/$f" ] && ! cmp -s "$MS_CONTENTS/lib/dxmt/x86_64-windows/$f" "$WINEPREFIX/drive_c/windows/system32/$f" && NEED_APPLY=1
   [ -f "$MS_CONTENTS/lib/dxmt/i386-windows/$f" ] && ! cmp -s "$MS_CONTENTS/lib/dxmt/i386-windows/$f" "$WINEPREFIX/drive_c/windows/syswow64/$f" && NEED_APPLY=1
@@ -187,6 +214,15 @@ if [ -f "$KS_BIN/keyshot.exe" ]; then
 WindowsArguments = fontengine=directwrite
 QTCONF
 fi
+
+# KeyShot's GPU mode on or off.
+while IFS='|' read -r f dst; do
+  if [ -n "$KS_GPU_DIR" ]; then
+    cmp -s "$KS_GPU_DIR/$f" "$dst" || { cp -f "$KS_GPU_DIR/$f" "$dst.new" && mv -f "$dst.new" "$dst"; }
+  elif ks_gpu_ours "$dst"; then
+    rm -f "$dst"
+  fi
+done < <(ks_gpu_files)
 
 # Sync Mullion (D3D10/D3D11/DXGI -> Metal) DLLs for Direct2D SVG rasterization.
 for f in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
@@ -329,7 +365,7 @@ if done:
 PY
 fi
 
-"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$PERF_PROFILE" "$WINEPREFIX" "${SE_STANDARD:-ISO Metric}" "$KEYSHOT_SCALE" "$USER_NAME" "$USER_ORG" "$OLD_STATE" <<'PY'
+"${PY[@]}" -I - "$DPI" "$MAC_RETINA" "$FONTS_DIR" "$REG_TMP" "$REVERT_TIER1" "$PERF_PROFILE" "$WINEPREFIX" "${SE_STANDARD:-ISO Metric}" "$KEYSHOT_SCALE" "$USER_NAME" "$USER_ORG" "$OLD_STATE" "$KS_GPU_DIR" <<'PY'
 import glob, os, struct, sys
 
 dpi = int(sys.argv[1])
@@ -344,6 +380,7 @@ ks_scale = sys.argv[9]
 user_name = sys.argv[10].strip()
 user_org = sys.argv[11].strip()
 old_state = sys.argv[12]
+ks_gpu_dir = sys.argv[13]
 
 def reg_escape(s):
     return s.replace("\\", "\\\\").replace('"', '\\"')
@@ -645,9 +682,16 @@ with open(out_reg, "w", encoding="utf-16") as f:
         f.write('"opengl32"="native,builtin"\r\n')
         f.write('"winemetalgl"="builtin"\r\n')
         f.write('"dwrite"="native,builtin"\r\n')
-        # Bypass NVIDIA CUDA/OptiX probes so KeyShot selects AVX2 CPU path tracing immediately.
-        f.write('"nvcuda"=""\r\n')
-        f.write('"nvoptix"=""\r\n')
+        if ks_gpu_dir:
+            # GPU mode: our stand-ins for NVIDIA's CUDA and OptiX (docs/keyshot-gpu.md), for keyshot.exe only.
+            for lib in ("nvcuda", "nvoptix", "cudart64_12", "curand64_10", "OpenImageDenoise"):
+                f.write(f'"{lib}"="builtin"\r\n')
+        else:
+            # Bypass NVIDIA CUDA/OptiX probes so KeyShot selects AVX2 CPU path tracing immediately.
+            f.write('"nvcuda"=""\r\n')
+            f.write('"nvoptix"=""\r\n')
+            for lib in ("cudart64_12", "curand64_10", "OpenImageDenoise"):
+                f.write(f'"{lib}"=-\r\n')
 
         for hive in ("HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER"):
             f.write(f"\r\n[{hive}\\SOFTWARE\\Luxion]\r\n")
@@ -681,6 +725,13 @@ with open(out_reg, "w", encoding="utf-16") as f:
     f.write('"dxgi"="native,builtin"\r\n')
     f.write('"winemetal"="native,builtin"\r\n')
     f.write('"winemenubuilder.exe"=""\r\n')
+    for lib in ("nvcuda", "nvoptix"):  # with GPU mode on, all programs but keyshot.exe still find no NVIDIA card
+        f.write(f'"{lib}"=""\r\n' if ks_gpu_dir else f'"{lib}"=-\r\n')
+    if ks_gpu_dir:
+        f.write("\r\n[HKEY_CURRENT_USER\\Software\\KeyShotGpu]\r\n")
+        f.write(f'"KSGPU_DIR"="{reg_escape(ks_gpu_dir)}"\r\n')
+    else:
+        f.write("\r\n[-HKEY_CURRENT_USER\\Software\\KeyShotGpu]\r\n")
 
     f.write("\r\n[HKEY_CURRENT_USER\\Software\\Siemens\\Solid Edge\\Version 226\\ContextToolbar]\r\n")
     f.write('"SEFadingContextToolbar"=dword:00000000\r\n')

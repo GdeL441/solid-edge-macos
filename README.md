@@ -121,7 +121,7 @@ All of the following optimizations are enabled automatically by default:
 - **Crisp 2× Retina UI & fonts:** Native macOS `RetinaMode`, `UseNotchArea=y` plus maximized `EngineFrame` border alignment (`MEMDC_GL_MAXFRAME_FIX=1`, so maximized windows fill the exact macOS work area directly below the menu bar on notched MacBooks), Microsoft **Selawik** (plus DirectWrite/WebView2 `Segoe UI` and `Calibri` TTF aliases generated from Selawik), ClearType smoothing, and `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
 - **Snappy Win32 UI:** `MenuShowDelay=0`, `DragFullWindows=0`, disabled menu/combo animations, `SEFadingContextToolbar=0`, `ENABLE_QUICKBAR_TRANSLUCENCY=0`, threaded MRU thumbnails, instant radial menu flash, and `EnableLocatePerformanceFix=1`.
 - **Startup optimizations:** Scoped native Microsoft `concrt140.dll` for `Edge.exe`, serialized `ntdll!NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grown Codejock ribbon icon atlas (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, disabled Product Excellence telemetry, and persistent warm `wineserver` (`SE_WINESERVER_PERSIST=300`).
-- **KeyShot Studio 2025.1:** Direct WineMetalGL 4.9.1 (no CAD wrapper), Qt `fontengine=directwrite`, HiDPI scaling (`SE_KEYSHOT_SCALE=2.5`), disabled CUDA/OptiX probe delays, and disabled auto-update checks.
+- **KeyShot Studio 2025.1:** Direct WineMetalGL 4.9.1 (no CAD wrapper), Qt `fontengine=directwrite`, HiDPI scaling (`SE_KEYSHOT_SCALE=2.5`), rendering on the Mac's GPU ([docs/keyshot-gpu.md](docs/keyshot-gpu.md)), and disabled auto-update checks.
 
 ## Configuration (`config.conf`)
 
@@ -137,6 +137,7 @@ Edit `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdg
 | `SE_STANDARD` | `"ISO Metric"` | Default drafting/drawing template standard (`ISO Metric`, `DIN Metric`, `ANSI Inch`, etc.) |
 | `SE_INSTALL_KEYSHOT` | `1` | Install bundled KeyShot Studio 2025.1 during setup |
 | `SE_KEYSHOT_SCALE` | `2.5` | KeyShot Qt HiDPI scale factor when `SE_RETINA_UI=1` |
+| `SE_KEYSHOT_GPU` | `1` | KeyShot renders and denoises on the Mac's GPU, not in the installed app ([docs/keyshot-gpu.md](docs/keyshot-gpu.md)); `0` = CPU only |
 | `SE_USER_NAME` | `""` | Full name stored in Solid Edge document properties (`Owner`, `RegisteredOwner`, `Options-UserInfo`); prompted during setup if blank |
 | `SE_ORGANIZATION` | `""` | Organization/university stored in Solid Edge metadata (`Company`, `RegisteredOrganization`); optional, prompted during setup if blank |
 | `SE_WINESERVER_PERSIST` | `300` | Seconds to keep `wineserver` warm after closing Solid Edge for faster relaunches (`0` = disabled) |

@@ -18,6 +18,7 @@ d2d1-build/work/
 opengl-wrapper/out/
 d2d1-build/out/
 app/out/
+keyshot-gpu/out/
 # Runtime leftovers
 logs/
 *.log

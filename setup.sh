@@ -26,6 +26,10 @@ METALSHARP_SHA256="90d4d326346b6c9e8c1d094860b0e2b20d32c6ca48a918bf9761c71550833
 GECKO_MSI="wine-gecko-2.47.4-x86_64.msi"
 GECKO_URL="https://dl.winehq.org/wine/wine-gecko/2.47.4/${GECKO_MSI}"
 GECKO_SHA256="e590b7d988a32d6aa4cf1d8aa3aa3d33766fdd4cf4c89c2dcc2095ecb28d066f"
+# Intel's Open Image Denoise (Apache 2.0) for KeyShot's GPU mode (docs/keyshot-gpu.md)
+OIDN_TGZ="oidn-2.5.0.arm64.macos.tar.gz"
+OIDN_URL="https://github.com/RenderKit/oidn/releases/download/v2.5.0/${OIDN_TGZ}"
+OIDN_SHA256="586142ec125de0bf5b01d3cc4c76985d4fafb0fc91e9f6562e32f3b669f86be5"
 SIEMENS_URL="https://resources.sw.siemens.com/en-US/download-solid-edge-community-edition"
 
 APP=0; DMG=0; REBUILD=0; CLEAN=0; LAUNCH=0; MODE=""
@@ -272,6 +276,27 @@ if [ "$GECKO_ACTUAL_SHA" != "$GECKO_SHA256" ]; then
 fi
 ok "Wine Gecko ready"
 
+# KeyShot's GPU mode: optional, so nothing here stops the setup. Without Intel's denoiser KeyShot uses its own.
+KS_GPU=0
+if [ "$(uname -m)" = arm64 ] && [ "${SE_INSTALL_KEYSHOT:-1}" = 1 ] && [ "$(bash -c 'source ./env.sh; echo "$SE_KEYSHOT_GPU"')" = 1 ]; then KS_GPU=1; fi
+OIDN_DIR="keyshot-gpu/out/oidn"
+if [ "$KS_GPU" = 1 ] && [ "$(cat "$OIDN_DIR/.sha256" 2>/dev/null || true)" != "$OIDN_SHA256" ]; then
+  if ! download "$OIDN_URL" "downloads/$OIDN_TGZ"; then
+    echo "    Warning: could not download Intel Open Image Denoise - KeyShot will denoise on the CPU. Run ./setup.sh again to retry." >&2
+  elif [ "$(shasum -a 256 "downloads/$OIDN_TGZ" | awk '{print $1}')" != "$OIDN_SHA256" ]; then
+    mv -f "downloads/$OIDN_TGZ" "downloads/$OIDN_TGZ.bad"
+    echo "    Warning: checksum mismatch for $OIDN_TGZ (moved to downloads/$OIDN_TGZ.bad) - KeyShot will denoise on the CPU." >&2
+  else
+    rm -rf "$OIDN_DIR" "$OIDN_DIR.new"; mkdir -p "$OIDN_DIR.new"
+    if tar -xzf "downloads/$OIDN_TGZ" -C "$OIDN_DIR.new" --strip-components 1; then
+      echo "$OIDN_SHA256" >"$OIDN_DIR.new/.sha256"; mv "$OIDN_DIR.new" "$OIDN_DIR"
+      ok "Intel Open Image Denoise 2.5.0 ready"
+    else
+      rm -rf "$OIDN_DIR.new"; echo "    Warning: could not unpack $OIDN_TGZ - KeyShot will denoise on the CPU." >&2
+    fi
+  fi
+fi
+
 # ---------------------------------------------------------------- 5. Custom DLLs & helper tools (built from source)
 step "Build custom DLLs (d2d1.dll, opengl32.dll, dwrite.dll) and init-se-printer.exe"
 needs_build() { # needs_build <target> <source...>
@@ -284,7 +309,7 @@ needs_build() { # needs_build <target> <source...>
   return 1
 }
 BUILD_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/se-build.XXXXXX")"
-PID_D2D1=""; PID_GL=""; PID_KSF=""; PID_PRN=""
+PID_D2D1=""; PID_GL=""; PID_KSF=""; PID_KSG=""; PID_PRN=""
 if needs_build d2d1-build/out/d2d1.dll d2d1-build/build.sh d2d1-build/patches/*.patch; then
   D2D1_ARGS=()
   [ "$REBUILD" = 1 ] && D2D1_ARGS+=(--clean)
@@ -299,6 +324,11 @@ fi
 if needs_build keyshot-fonts/out/dwrite.dll keyshot-fonts/build.sh keyshot-fonts/dwrite.c; then
   ./keyshot-fonts/build.sh >"$BUILD_LOG_DIR/dwrite.log" 2>&1 &
   PID_KSF=$!
+fi
+if [ "$KS_GPU" = 1 ] && { needs_build keyshot-gpu/out/cudart64_12.dll keyshot-gpu/build.sh keyshot-gpu/src/*.* || \
+   { [ -f "$OIDN_DIR/.sha256" ] && [ ! -f keyshot-gpu/out/ksgpu-denoise ]; }; }; then
+  ./keyshot-gpu/build.sh >"$BUILD_LOG_DIR/ksgpu.log" 2>&1 &
+  PID_KSG=$!
 fi
 if needs_build tools/init-se-printer.exe tools/init-se-printer.c; then
   PRN_CC=(x86_64-w64-mingw32-gcc)
@@ -324,6 +354,11 @@ if [ -n "$PID_KSF" ]; then
   wait "$PID_KSF" || BUILD_RC=1
   echo "    --- dwrite.dll (KeyShot) build ---"
   cat "$BUILD_LOG_DIR/dwrite.log"
+fi
+if [ -n "$PID_KSG" ]; then
+  wait "$PID_KSG" || echo "    Warning: the build for KeyShot's GPU mode failed - KeyShot will render on the CPU." >&2
+  echo "    --- KeyShot GPU mode build ---"
+  cat "$BUILD_LOG_DIR/ksgpu.log"
 fi
 if [ -n "$PID_PRN" ]; then
   wait "$PID_PRN" || BUILD_RC=1
