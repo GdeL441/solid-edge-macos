@@ -445,6 +445,7 @@ _OVR_RETINA_VP="${SE_RETINA_VIEWPORT-}"
 _OVR_FAST_FINISH="${SE_FAST_FINISH-}"
 _OVR_STANDARD="${SE_STANDARD-}"
 _OVR_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE-}"
+_OVR_KEYSHOT_GPU="${SE_KEYSHOT_GPU-}"
 _OVR_USER_NAME="${SE_USER_NAME-}"
 _OVR_ORGANIZATION="${SE_ORGANIZATION-}"
 _OVR_WINESERVER_PERSIST="${SE_WINESERVER_PERSIST-}"
@@ -461,6 +462,7 @@ fi
 [ -n "$_OVR_FAST_FINISH" ] && SE_FAST_FINISH="$_OVR_FAST_FINISH"
 [ -n "$_OVR_STANDARD" ] && SE_STANDARD="$_OVR_STANDARD"
 [ -n "$_OVR_KEYSHOT_SCALE" ] && SE_KEYSHOT_SCALE="$_OVR_KEYSHOT_SCALE"
+[ -n "$_OVR_KEYSHOT_GPU" ] && SE_KEYSHOT_GPU="$_OVR_KEYSHOT_GPU"
 [ -n "$_OVR_USER_NAME" ] && SE_USER_NAME="$_OVR_USER_NAME"
 [ -n "$_OVR_ORGANIZATION" ] && SE_ORGANIZATION="$_OVR_ORGANIZATION"
 [ -n "$_OVR_WINESERVER_PERSIST" ] && SE_WINESERVER_PERSIST="$_OVR_WINESERVER_PERSIST"
@@ -494,6 +496,7 @@ fi
 apply_win_user_profile "$PREFIX" "$(find_profile "$PREFIX")" "$SE_USER_NAME"
 
 export SE_KEYSHOT_SCALE="${SE_KEYSHOT_SCALE:-2.5}"
+export SE_KEYSHOT_GPU="${SE_KEYSHOT_GPU:-1}"
 export SE_WINESERVER_PERSIST="${SE_WINESERVER_PERSIST:-300}"
 export SE_PERF_PROFILE="${SE_PERF_PROFILE:-quality}"
 case "$SE_PERF_PROFILE" in
@@ -504,7 +507,7 @@ case "$SE_PERF_PROFILE" in
     [ -z "${SE_DPI:-}" ] && SE_DPI=144
     ;;
 esac
-unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_STANDARD _OVR_KEYSHOT_SCALE _OVR_USER_NAME _OVR_ORGANIZATION _OVR_WINESERVER_PERSIST _OVR_DEBUG PROMPT_USER_NAME PROMPT_USER_ORG
+unset _OVR_PERF_PROFILE _OVR_RETINA_UI _OVR_DPI _OVR_RETINA_VP _OVR_FAST_FINISH _OVR_STANDARD _OVR_KEYSHOT_SCALE _OVR_KEYSHOT_GPU _OVR_USER_NAME _OVR_ORGANIZATION _OVR_WINESERVER_PERSIST _OVR_DEBUG PROMPT_USER_NAME PROMPT_USER_ORG
 
 export SE_RETINA_UI="${SE_RETINA_UI:-1}"
 export SE_DPI="${SE_DPI:-192}"
@@ -554,9 +557,39 @@ export MEMDC_GL_RETINA_UI="${MEMDC_GL_RETINA_UI:-$SE_RETINA_UI}"
 export MEMDC_GL_RETINA_VIEWPORT="${MEMDC_GL_RETINA_VIEWPORT:-$SE_RETINA_VIEWPORT}"
 export FREETYPE_PROPERTIES="${FREETYPE_PROPERTIES:-truetype:interpreter-version=40}"
 
+# KeyShot's GPU mode (docs/keyshot-gpu.md). The app has only our own files. What is translated from the installed KeyShot goes into
+# a copy of them next to the Windows drive, never into the app. Any problem here means: KeyShot renders on the CPU.
+KS_GPU_FILES="$RES/keyshot-gpu-files"
+KS_GPU_WORK="$WORK_DIR/keyshot-gpu"
+copy_keyshot_gpu() {
+  if [ -f "$KS_GPU_WORK/build-id.txt" ] && [ "$(read_line "$KS_GPU_WORK/build-id.txt")" = "$BUILD_ID" ]; then return 0; fi
+  rm -rf "$KS_GPU_WORK.tmp"
+  cp -cR "$KS_GPU_FILES" "$KS_GPU_WORK.tmp" 2>/dev/null || { rm -rf "$KS_GPU_WORK.tmp"; cp -R "$KS_GPU_FILES" "$KS_GPU_WORK.tmp"; } || return 1
+  # still good after most updates: prepare.sh compares what they were made from
+  if [ -d "$KS_GPU_WORK/out/programs" ]; then mv "$KS_GPU_WORK/out/programs" "$KS_GPU_WORK.tmp/out/programs" || return 1; fi
+  echo "$BUILD_ID" > "$KS_GPU_WORK.tmp/build-id.txt" || return 1
+  rm -rf "$KS_GPU_WORK" && mv "$KS_GPU_WORK.tmp" "$KS_GPU_WORK"
+}
+KS_GPU_STEP=0
+if [ "$OPEN_EXISTING" = 0 ] && [ "$SE_KEYSHOT_GPU" = 1 ] && [ -d "$KS_GPU_FILES" ] && \
+   [ -f "$PREFIX/drive_c/Program Files/KeyShot Studio/bin/keyshot.exe" ] && \
+   ! pgrep -qf 'KeyShot Studio[/\\]bin[/\\]keyshot\.exe'; then
+  if xattr -r "$KS_GPU_FILES" 2>/dev/null | grep -q 'com\.apple\.quarantine'; then
+    # macOS would block the libraries, with a warning in the middle of KeyShot's start
+    echo "KeyShot GPU mode stays off: macOS has put the app's files in quarantine (downloaded or sent from another Mac)."
+  elif copy_keyshot_gpu; then
+    export SE_KEYSHOT_GPU_HOME="$KS_GPU_WORK"
+    if [ ! -f "$KS_GPU_WORK/out/programs/source.txt" ]; then KS_GPU_STEP=1; step "Preparing KeyShot for the Mac's GPU (once)"; fi
+  else
+    echo "KeyShot GPU mode stays off: could not copy its files to $KS_GPU_WORK."
+  fi
+fi
+
 if [ "$OPEN_EXISTING" = 0 ] && [ -x "$RES/apply-config.sh" ]; then
   WINE="$WINE_BIN/wine" WINESERVER="$WINE_BIN/wineserver" SE_APP_RESOURCES="$RES" "$RES/apply-config.sh"
 fi
+if [ "$KS_GPU_STEP" = 1 ]; then done_step; fi
+unset SE_KEYSHOT_GPU_HOME
 
 [ -n "${SE_SETUP_ONLY:-}" ] && { echo "Set up ($MODE)."; exit 0; }
 unset SE_MODE SE_SETUP_ONLY

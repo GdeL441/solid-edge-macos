@@ -56,7 +56,7 @@ for f in cudart64_12 curand64_10 nvcuda nvoptix OpenImageDenoise; do
 done
 
 clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -fobjc-arc -fvisibility=hidden -dynamiclib "$SRC/ksgpu_mac.m" \
-  -framework Foundation -framework Metal -o "$OUT/libksgpu.dylib"
+  -framework Foundation -weak_framework Metal -o "$OUT/libksgpu.dylib"
 if [ -d "$DEST/oidn/lib" ]; then
   clang -arch arm64 -mmacosx-version-min=15.0 -O2 -Wall -fobjc-arc -I "$DEST/oidn/include" "$SRC/denoise-helper.m" -L "$DEST/oidn/lib" \
     -lOpenImageDenoise -Wl,-rpath,@executable_path/oidn/lib -framework Metal -framework Foundation -o "$OUT/ksgpu-denoise"
@@ -64,6 +64,8 @@ else
   rm -f "$DEST/ksgpu-denoise"
   echo "Intel's Open Image Denoise is not in $DEST/oidn - KeyShot will denoise with its own library on the CPU." >&2
 fi
+
+for f in libksgpu.dylib ksgpu-denoise; do if [ -f "$OUT/$f" ]; then codesign -f -s - "$OUT/$f" 2>/dev/null; fi; done
 
 # moved, not copied over: a KeyShot that is open keeps the files it has. cudart64_12.dll comes last: setup.sh looks at its date
 for f in libksgpu.dylib ksgpu-denoise curand64_10.dll nvcuda.dll nvoptix.dll OpenImageDenoise.dll cudart64_12.dll; do

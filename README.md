@@ -15,6 +15,7 @@ Solid Edge 2026 (Windows, x86_64)
  ├─ Enhanced Tooltips ───► Wine Gecko 2.47.4 (mshtml)
  ├─ Start Page ──────────► Microsoft Edge WebView2 Runtime (Wine builtin D3D)
  ├─ Rendering (optional) ► KeyShot Studio 2025.1 (WineMetalGL 4.9.1 + DirectWrite HiDPI)
+ │                           └─► GPU mode: keyshot-gpu (stand-ins for CUDA + OptiX) ──► Apple Metal
  └─ Runtime ─────────────► MetalSharp Wine 17.0 (Wine 12.0-rc1 + MSync via Rosetta 2)
 ```
 
@@ -30,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/GdeL441/solid-edge-macos/main/insta
 
 1. Installs Homebrew and Rosetta 2 if needed (prompts once for your Mac password).
 2. Opens the free Siemens Community Edition download page and waits until `Solid_Edge_Community_2026_….zip` finishes downloading into `~/Downloads`.
-3. Downloads **MetalSharp Wine 17.0** (SHA-256 verified) and **Wine Gecko 2.47.4**, builds `d2d1.dll`, `opengl32.dll`, and `init-se-printer.exe` from source with `mingw-w64`, installs Solid Edge 2026 (+ KeyShot Studio 2025.1 by default), creates `/Applications/Solid Edge 2026.app`, cleans up build files, and launches Solid Edge.
+3. Downloads **MetalSharp Wine 17.0** (SHA-256 verified) and **Wine Gecko 2.47.4**, builds `d2d1.dll`, `opengl32.dll`, `dwrite.dll` (for KeyShot), and `init-se-printer.exe` from source with `mingw-w64`, installs Solid Edge 2026 (+ KeyShot Studio 2025.1 by default), creates `/Applications/Solid Edge 2026.app`, cleans up build files, and launches Solid Edge.
 
 ### Manual setup (development)
 
@@ -46,13 +47,13 @@ Useful `./setup.sh` flags:
 - `--installed` / `--portable` — imply `--app` and skip the prompt
 - `--name <name>` / `--org <org>` — set full name and organization for document metadata (otherwise prompted during setup)
 - `--dmg` — build `dist/SolidEdge2026-macOS.dmg` for your other Macs (**do not redistribute publicly**)
-- `--rebuild` — force rebuilding `d2d1.dll`, `opengl32.dll`, and `init-se-printer.exe` from source
+- `--rebuild` — force rebuilding `d2d1.dll`, `opengl32.dll`, `dwrite.dll`, KeyShot's GPU libraries, and `init-se-printer.exe` from source
 - `--clean` — after `--app`, remove temporary build/installer files
 - `--launch` — launch Solid Edge when finished
 
 ## Requirements
 
-- **Apple Silicon Mac** (M1–M4) running macOS 15 or newer (tested on M4 Pro, macOS 27.3)
+- **Apple Silicon Mac** (M1 or newer) running macOS 15 or newer. Tested only on an M4 Pro with 48 GB and macOS 27.3.1; other M chips and macOS 15 and 26 should work, but have not been tested. Intel Macs do not work.
 - **Rosetta 2** (installed automatically if absent)
 - **Homebrew** with `winetricks` and `mingw-w64` (installed automatically by `setup.sh`)
 - **Free Siemens account** to download Solid Edge 2026 Community Edition (~5 GB)
@@ -90,6 +91,9 @@ Working: installation, launch, ribbon with full SVG icons, GPU-accelerated 3D vi
 | Late hover highlight, slow size box, late digits, flickering command bar | Timers that restart at each mouse move, toolbar refreshes, and repeated layouts on the UI thread; WineMetalGL shows boxes over the 3D view after 250 ms | Replacements in `opengl-wrapper/ui_*.h` | [docs/ui-idle.md](docs/ui-idle.md) |
 | Tiny text in the "Type to find tools" list | Wine's autocomplete gets no font from the rich edit box | The list uses the text size of its box | [docs/ui-idle.md](docs/ui-idle.md) |
 | Uneven letter spacing in KeyShot | Wine fits letters to the pixel grid before Qt's 2.5x enlargement | `dwrite.dll` next to `keyshot.exe` draws them at their final size | [docs/keyshot-fonts.md](docs/keyshot-fonts.md) |
+| KeyShot's text in another font (Tahoma) when it is started from a terminal with another language than US English | Wine answers "Selawik Light" where the registry says "Selawik", and Qt does not find that font | The same `dwrite.dll` gives Qt the registry's name | [docs/keyshot-fonts.md](docs/keyshot-fonts.md#wrong-font-outside-us-english) |
+| KeyShot's menu bar cut off or an empty band after a new window size, a portrait picture or full screen | Wine and macOS keep different sizes for the window | `dwrite.dll` keeps the two equal and the window on the screen; `app/dock-name.c` moves the drawing along | [docs/keyshot-window.md](docs/keyshot-window.md) |
+| White beside KeyShot's window while it is resized, light line along its menus | macOS and Wine fill new parts with the Mac's white window colour | Dark grey with KeyShot's dark theme (`app/dock-name.c`) | [docs/keyshot-window.md](docs/keyshot-window.md#white-beside-the-window-during-a-drag-light-line-along-menus) |
 | Exit hang (`Edge.exe` stays alive) | Static destructors call GL after `ExitProcess` stops worker threads | FLS + `RtlDllShutdownInProgress` guard (`MEMDC_GL_EXIT=1`) | [docs/exit-hang.md](docs/exit-hang.md) |
 | Selected buttons in command bars solid blue | Wine's theme (`aero.msstyles`) paints pressed buttons `#2979FF` with white text | Recolour that picture in the prefix's copy: `#CCE4F7`, border `#005499`, black text, as on Windows | `apply-config.sh` |
 | Slow startup (~50 s) / ConcRT spin-wait | Wine builtin `concrt140.dll` livelocks Codejock `parallel_for`; native `concrt140.dll` deadlocks `NtFlushProcessWriteBuffers` under Rosetta 2; Codejock `AllocBitmap` grows icon atlas by +1 slot | Native `concrt140=native,builtin` for `Edge.exe`, serialized `NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grow `AllocBitmap` hook (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, warm `wineserver` (`SE_WINESERVER_PERSIST=300`) | `opengl-wrapper/memdc_gl.c`, `apply-config.sh` |
@@ -121,7 +125,24 @@ All of the following optimizations are enabled automatically by default:
 - **Crisp 2× Retina UI & fonts:** Native macOS `RetinaMode`, `UseNotchArea=y` plus maximized `EngineFrame` border alignment (`MEMDC_GL_MAXFRAME_FIX=1`, so maximized windows fill the exact macOS work area directly below the menu bar on notched MacBooks), Microsoft **Selawik** (plus DirectWrite/WebView2 `Segoe UI` and `Calibri` TTF aliases generated from Selawik), ClearType smoothing, and `FREETYPE_PROPERTIES="truetype:interpreter-version=40"`.
 - **Snappy Win32 UI:** `MenuShowDelay=0`, `DragFullWindows=0`, disabled menu/combo animations, `SEFadingContextToolbar=0`, `ENABLE_QUICKBAR_TRANSLUCENCY=0`, threaded MRU thumbnails, instant radial menu flash, and `EnableLocatePerformanceFix=1`.
 - **Startup optimizations:** Scoped native Microsoft `concrt140.dll` for `Edge.exe`, serialized `ntdll!NtFlushProcessWriteBuffers` (`MEMDC_GL_FLUSH_WB=1`), chunk-grown Codejock ribbon icon atlas (`MEMDC_GL_XTP_ATLAS=1`), disabled `winemenubuilder.exe`, disabled Product Excellence telemetry, and persistent warm `wineserver` (`SE_WINESERVER_PERSIST=300`).
-- **KeyShot Studio 2025.1:** Direct WineMetalGL 4.9.1 (no CAD wrapper), Qt `fontengine=directwrite`, HiDPI scaling (`SE_KEYSHOT_SCALE=2.5`), rendering on the Mac's GPU ([docs/keyshot-gpu.md](docs/keyshot-gpu.md)), and disabled auto-update checks.
+- **KeyShot Studio 2025.1:** Direct WineMetalGL 4.9.1 (no CAD wrapper), Qt `fontengine=directwrite`, HiDPI scaling (`SE_KEYSHOT_SCALE=2.5`), rendering on the Mac's GPU (next section), and disabled auto-update checks.
+
+## KeyShot on the GPU
+
+KeyShot renders on a GPU only through NVIDIA's CUDA and OptiX. This project replaces those libraries with its own, which do the work with Apple's Metal. KeyShot shows its **GPU** button, and the 3D view, renders and **Denoise** run on the Mac's GPU.
+
+| Measured on an M4 Pro, small assembly | Time |
+|---|---|
+| One pass (one sample per pixel) at 1920 × 1080 | 34 ms |
+| Render at 7680 × 4320 with 64 samples, without Denoise | 45 s (earlier version; the latest has not been measured) |
+
+- **Switch:** on by default. Add `SE_KEYSHOT_GPU=0` to `config.conf` to render on the CPU only.
+- **KeyShot version:** only 2025.1 (14.0.1.2), the one that comes with Solid Edge 2026.
+- **Mac:** the same as for the rest of this project. M1 and M2 have no ray tracing hardware (it starts with M3), so expect them to be clearly slower.
+- **Limits:** no motion blur, and of several materials within one shape only the first is used.
+- **App in `/Applications`:** GPU mode works there too. The first start after an install or update takes about 10 seconds longer. If the DMG reached another Mac by download or AirDrop, macOS puts its files in quarantine, and KeyShot renders on the CPU there.
+
+If GPU mode cannot work on a Mac, it stays off, `./apply-config.sh` (or the app's `start.log`) says why, and KeyShot renders on the CPU. Details, all limits and tests: [docs/keyshot-gpu.md](docs/keyshot-gpu.md).
 
 ## Configuration (`config.conf`)
 
@@ -137,11 +158,11 @@ Edit `config.conf` (for `./start.sh`) or `~/Library/Application Support/SolidEdg
 | `SE_STANDARD` | `"ISO Metric"` | Default drafting/drawing template standard (`ISO Metric`, `DIN Metric`, `ANSI Inch`, etc.) |
 | `SE_INSTALL_KEYSHOT` | `1` | Install bundled KeyShot Studio 2025.1 during setup |
 | `SE_KEYSHOT_SCALE` | `2.5` | KeyShot Qt HiDPI scale factor when `SE_RETINA_UI=1` |
-| `SE_KEYSHOT_GPU` | `1` | KeyShot renders and denoises on the Mac's GPU, not in the installed app ([docs/keyshot-gpu.md](docs/keyshot-gpu.md)); `0` = CPU only |
+| `SE_KEYSHOT_GPU` | `1` | KeyShot renders and denoises on the Mac's GPU ([docs/keyshot-gpu.md](docs/keyshot-gpu.md)); `0` = CPU only |
 | `SE_USER_NAME` | `""` | Full name stored in Solid Edge document properties (`Owner`, `RegisteredOwner`, `Options-UserInfo`); prompted during setup if blank |
 | `SE_ORGANIZATION` | `""` | Organization/university stored in Solid Edge metadata (`Company`, `RegisteredOrganization`); optional, prompted during setup if blank |
 | `SE_WINESERVER_PERSIST` | `300` | Seconds to keep `wineserver` warm after closing Solid Edge for faster relaunches (`0` = disabled) |
-| `SE_DOCK_NAME` | `1` | Show "Solid Edge 2026" and "KeyShot" in the Dock, menu bar and app switcher (`0` = the Dock shows "wine") |
+| `SE_DOCK_NAME` | `1` | Show "Solid Edge 2026" and "KeyShot" in the Dock, menu bar and app switcher (`0` = the Dock shows "wine", and KeyShot's dark background and a part of its window fix are off) |
 | `SE_DEBUG` | `0` | Set to `1` to enable `MEMDC_GL_DEBUG=1` and Wine error logging (`WINEDEBUG=-all,err+all`) in `start.log` |
 
 Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by default; the table shows the value that turns one off or changes it):
@@ -189,6 +210,15 @@ Wrapper switches for tests, set in front of `./start.sh` (all fixes are on by de
 | `MEMDC_GL_QUERY_CACHE=0` | Asks WineMetalGL which vertex buffer is bound before each draw, not the wrapper's memory |
 | `MEMDC_GL_KEEP_FRAMES=<n>` | Keep the picture in the window after the first n presents at each window size (default 16, 0 = off; a part that opens can then flash magenta) |
 
+KeyShot switches for tests, also set in front of `./start.sh` (they do not work from `config.conf`):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SE_KS_FONTNAME` | on | `0` = leave the font name to Wine ([docs/keyshot-fonts.md](docs/keyshot-fonts.md)) |
+| `SE_KS_WINDOW` | on | `0` = do not keep the sizes of KeyShot's window equal ([docs/keyshot-window.md](docs/keyshot-window.md)) |
+| `SE_KS_BACKGROUND` | on | `0` = white background while resizing, also with KeyShot's dark theme |
+| `SE_KS_SIZELOG` | off | `/full/path/sizes.log` = write every size of KeyShot's windows to that file |
+
 `./opengl-wrapper/tests/run-memdc-speed.sh` compares the bitmap transfers without starting Solid Edge.
 `./opengl-wrapper/tests/run-cache-test.sh` checks the depth cache, the depth copied for a selection and kept after a present, the anti-aliased preview and the fast `glDrawPixels`, `./d2d1-build/tests/run-svg-test.sh` the SVG icons.
 
@@ -203,10 +233,11 @@ Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed
 | `install.sh` | Prefix setup (.NET 4.8, Windows 11, Mac keys, Mullion, custom `d2d1.dll`, WebView2, VC++ 2022, Solid Edge, KeyShot) |
 | `env.sh`, `config.conf`, `apply-config.sh`, `start.sh` | Shared MetalSharp 17.0 environment, user config, idempotent prefix sync, and launcher |
 | `install-fonts.sh`, `install-webview2.sh`, `install-keyshot.sh`, `set-standard.sh` | Modular installers for Selawik fonts, WebView2 Runtime, KeyShot Studio 2025.1, and default templates |
-| `build-dmg.sh`, `app/` | App bundle builder, native Cocoa open-document delegate (`SolidEdge2026.m`), `launcher.sh`, `wait-window.js`, `uninstall.sh`, `create-icon.sh`, `anonymize-prefix.py`, `dock-name.c` + `build-dock-name.sh` + `loader-names.sh` (names in the Dock) |
+| `build-dmg.sh`, `app/` | App bundle builder, native Cocoa open-document delegate (`SolidEdge2026.m`), `launcher.sh`, `wait-window.js`, `uninstall.sh`, `create-icon.sh`, `anonymize-prefix.py`, `dock-name.c` + `build-dock-name.sh` + `loader-names.sh` (names in the Dock, KeyShot's background and window) |
 | `opengl-wrapper/` | `opengl32.dll` wrapper in front of `wmgl_opengl32.dll` (WineMetalGL 4.9.1): `memdc_gl.c`, `gl_thread.h` (OpenGL thread), `ui_*.h` (interface speed), `ui_pad*` (trackpad), `bufregion.c`, `font_outlines.c`, tests |
 | `d2d1-build/` | Custom Wine 11.21 `d2d1.dll` build script + patches 0002–0010, icon test |
-| `keyshot-fonts/` | `dwrite.dll` for KeyShot (even letter spacing), test |
+| `keyshot-fonts/` | `dwrite.dll` for KeyShot (even letter spacing, font name, window size), tests |
+| `keyshot-gpu/` | KeyShot on the Mac's GPU: stand-ins for CUDA, OptiX and Open Image Denoise (`src/`), translator to Metal (`translate/`), test, tools |
 | `bench/run.sh` | Automated 3D orbit & command responsiveness benchmark (logs to `docs/performance-log.md`) |
 | `mcp/` | MCP server (`solidedge_mcp.py`), persistent C# COM bridge (`bridge/sebridge.cs`), and capture/input helper (`capture/`) |
 | `tools/` | `init-se-printer.c` (1200 DPI PDF printer setup), `setrace.c`, `stackscan.c`, `seauto.cs`, `tlbdump.cs` |
@@ -223,5 +254,5 @@ Run `./apply-config.sh` after upgrading or changing DLLs (with Solid Edge closed
 ## Legal & Credits
 
 - **Do not redistribute built DMGs publicly** — they contain Siemens Solid Edge and your personal Community license file.
-- Built on [MetalSharp Wine](https://github.com/metalsharp/MetalSharp-Wine) (Wine `12.0-rc1`, MSync, Mullion, WineMetalGL `4.9.1`), [Wine](https://www.winehq.org/), [nanosvg](https://github.com/memononen/nanosvg), [Selawik](https://github.com/microsoft/Selawik), [JustNotesa/solid-edge-wine-fixes](https://github.com/JustNotesa/solid-edge-wine-fixes), and [cryinkfly/Solid-Edge-on-Linux](https://codeberg.org/cryinkfly/Solid-Edge-on-Linux).
-- Solid Edge is a trademark of Siemens. Not affiliated with Siemens, Microsoft, or Apple.
+- Built on [MetalSharp Wine](https://github.com/metalsharp/MetalSharp-Wine) (Wine `12.0-rc1`, MSync, Mullion, WineMetalGL `4.9.1`), [Wine](https://www.winehq.org/), [nanosvg](https://github.com/memononen/nanosvg), [Selawik](https://github.com/microsoft/Selawik), [Intel Open Image Denoise](https://www.openimagedenoise.org/), [JustNotesa/solid-edge-wine-fixes](https://github.com/JustNotesa/solid-edge-wine-fixes), and [cryinkfly/Solid-Edge-on-Linux](https://codeberg.org/cryinkfly/Solid-Edge-on-Linux).
+- Solid Edge is a trademark of Siemens. KeyShot is a trademark of Luxion. Not affiliated with Siemens, Luxion, NVIDIA, Intel, Microsoft, or Apple.

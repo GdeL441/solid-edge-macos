@@ -21,6 +21,7 @@ The app bundle is built **small** (launcher, Cocoa open-document delegate, wait 
 | MetalSharp Wine 17.0 | `Contents/Resources/MetalSharp-Wine-x86_64.app` | `Contents/Resources/MetalSharp-Wine-x86_64.app` |
 | Windows prefix & settings | `~/Library/Application Support/SolidEdge2026/prefix` | `Contents/Resources/content/prefix` |
 | `config.conf`, `start.log`, `status.txt` | `~/Library/Application Support/SolidEdge2026/` | `Contents/Resources/content/` |
+| KeyShot's GPU programs, translated on this Mac | `~/Library/Application Support/SolidEdge2026/keyshot-gpu` | `Contents/Resources/content/keyshot-gpu` |
 | Updating the app | Settings are preserved; Wine and graphics DLLs are updated | Resets the prefix |
 | Uninstalling | `Uninstall Solid Edge.app` next to the app | Delete the app |
 
@@ -45,10 +46,11 @@ After `./setup.sh` has finished and `./start.sh` launches cleanly:
 
 `build-dmg.sh`:
 1. Stops Wine and runs `./apply-config.sh` so the prefix carries the latest DLLs, Selawik fonts, Gecko 2.47.4, PDF printer, KeyShot configuration, and Retina defaults.
-2. Compiles `app/SolidEdge2026.m` (native Cocoa delegate that handles Finder `odoc` double-click events cleanly) and copies `dock-name.dylib` (names of Solid Edge and KeyShot in the Dock, built from `app/dock-name.c`) and `loader-names.sh` (makes copies of the Wine loader with those names at launch) to `Contents/Resources`.
+2. Compiles `app/SolidEdge2026.m` (native Cocoa delegate that handles Finder `odoc` double-click events cleanly) and copies `dock-name.dylib` (names of Solid Edge and KeyShot in the Dock, and KeyShot's dark background and window fix, built from `app/dock-name.c`), `dwrite.dll` (KeyShot's letters and window size) and `loader-names.sh` (makes copies of the Wine loader with those names at launch) to `Contents/Resources`.
 3. Clones `runtime/MetalSharp-Wine-x86_64.app` and `prefix/` via APFS copy-on-write (`cp -cR`).
 4. Strips temp files, caches, WebView2/Gecko user profiles, MRU lists, `KeyshotProcesses.txt`, Mac paths, hostnames, and personal identifiers (including the builder's configured name and organization) via `app/anonymize-prefix.py` (aborts if any residual personal data is found). `config.conf.default` also ships with blank `SE_USER_NAME` and `SE_ORGANIZATION`.
-5. Writes `build-id.txt` and builds the DMG (`DMG_FORMAT=ULFO` by default; `ULMO` for smaller/slower LZMA).
+5. Packs KeyShot's GPU mode ([keyshot-gpu.md](keyshot-gpu.md)) without anything made from KeyShot, and stops if such a file is found. The launcher translates KeyShot's GPU programs on each Mac, into the data folder.
+6. Writes `build-id.txt` and builds the DMG (`DMG_FORMAT=ULFO` by default; `ULMO` for smaller/slower LZMA).
 
 ## 4. Using the DMG on Another Mac
 
@@ -73,6 +75,7 @@ Solid Edge 2026 (Windows, x86_64)
  ├─ Tooltips: mshtml ────► Wine Gecko 2.47.4
  ├─ Start Page: WebView2 ► Microsoft Edge WebView2 Runtime
  ├─ Rendering: KeyShot ──► KeyShot Studio 2025.1 (WineMetalGL 4.9.1 + DirectWrite HiDPI)
+ │                           └─► GPU mode: keyshot-gpu (stand-ins for CUDA + OptiX) ──► Apple Metal
  └─ Runtime: MetalSharp Wine 17.0 (Wine 12.0-rc1 + MSync under Rosetta 2)
 ```
 

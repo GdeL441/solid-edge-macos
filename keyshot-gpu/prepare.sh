@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Translates the GPU programs of the installed KeyShot for Metal, into out/programs (about 10 seconds, once). They stay on this Mac:
-# KeyShot's licence does not allow passing them on, so out/ is not in git and not in the app or DMG.
+# KeyShot's licence does not allow passing them on, so they are not in git, the app or the DMG. In the app, the launcher runs this in a
+# copy of the folder next to the Windows drive.
 #   prepare.sh <KeyShot Studio/bin>
 # Ends with 0 when KeyShot can render on the GPU. Otherwise it says why not, and apply-config.sh leaves the GPU off.
 set -euo pipefail
@@ -11,7 +12,7 @@ no() { echo "KeyShot GPU mode stays off: $*" >&2; exit 1; }
 [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] || no "it needs an Apple Silicon Mac."
 [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ] || no "it needs macOS 15 or newer."
 for f in libksgpu.dylib cudart64_12.dll curand64_10.dll nvcuda.dll nvoptix.dll OpenImageDenoise.dll; do
-  [ -f "$OUT/$f" ] || no "$f is missing. Run ./keyshot-gpu/build.sh (or ./setup.sh)."
+  [ -f "$OUT/$f" ] || no "$f is missing in $OUT. In the project folder, ./setup.sh builds it."
 done
 if printf %s "$OUT" | LC_ALL=C grep -q '[^ -~]'; then no "the path of this folder has letters outside plain ASCII: $OUT"; fi
 
@@ -29,7 +30,9 @@ cmp -s "$KS/OpenImageDenoise.dll" "$OUT/ksgpu-own-oidn.dll" || cp -f "$KS/OpenIm
 [ "$(cat "$OUT/programs/source.txt" 2>/dev/null || true)" = "$SUMS" ] && exit 0
 echo "Translating KeyShot's GPU programs for Metal (once, about 10 seconds) ..."
 rm -rf "$OUT/programs.new"
-python3 -I "$T/ptx2msl.py" --luxoptix "$KS/luxoptix.so" "$OUT/programs.new" "$KS/luxtextures2.so" >"$OUT/translate.log" 2>&1 \
+# The app's launcher runs under Rosetta, where Apple's python3 does not start
+PY=(python3); [ -d /Library/Apple/usr/libexec/oah ] && PY=(arch -arm64 python3)
+"${PY[@]}" -I "$T/ptx2msl.py" --luxoptix "$KS/luxoptix.so" "$OUT/programs.new" "$KS/luxtextures2.so" >"$OUT/translate.log" 2>&1 \
   || no "the translation failed, see $OUT/translate.log"
 printf '%s\n' "$SUMS" >"$OUT/programs.new/source.txt"
 rm -rf "$OUT/programs"; mv "$OUT/programs.new" "$OUT/programs"

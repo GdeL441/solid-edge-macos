@@ -8,7 +8,7 @@
 #   ./setup.sh --name NAME  full name for Solid Edge document properties (prompted if blank)
 #   ./setup.sh --org ORG    organization/university for Solid Edge metadata (optional, prompted if blank)
 #   ./setup.sh --dmg        also build a DMG for your other Macs (do not redistribute publicly!)
-#   ./setup.sh --rebuild    rebuild custom DLLs (d2d1.dll, opengl32.dll) and init-se-printer.exe from source
+#   ./setup.sh --rebuild    rebuild custom DLLs (d2d1.dll, opengl32.dll, KeyShot's dwrite.dll and GPU libraries) and init-se-printer.exe from source
 #   ./setup.sh --clean      after --app, delete build files (installer copy, runtimes, prefix; app remains)
 #   ./setup.sh --launch     launch the app or Solid Edge at the end
 #
@@ -317,7 +317,7 @@ if needs_build d2d1-build/out/d2d1.dll d2d1-build/build.sh d2d1-build/patches/*.
   PID_D2D1=$!
 fi
 if [ ! -f opengl-wrapper/out/wmgl_opengl32.dll ] || \
-   needs_build opengl-wrapper/out/opengl32.dll opengl-wrapper/build.sh opengl-wrapper/gen-def.py opengl-wrapper/*.c; then
+   needs_build opengl-wrapper/out/opengl32.dll opengl-wrapper/build.sh opengl-wrapper/gen-def.py opengl-wrapper/*.c opengl-wrapper/*.h; then
   ./opengl-wrapper/build.sh >"$BUILD_LOG_DIR/opengl.log" 2>&1 &
   PID_GL=$!
 fi

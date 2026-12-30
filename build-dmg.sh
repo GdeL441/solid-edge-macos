@@ -31,10 +31,30 @@ if pgrep -qf 'Program[/\\]Edge\.exe' || pgrep -qf 'KeyShot Studio[/\\]bin[/\\]ke
   exit 1
 fi
 
+step "Check that our libraries are built and not older than their source"
+newer() { # newer <built file> <source...>: true when it is there and no source is newer
+  local t="$1" s; shift
+  [ -f "$t" ] || return 1
+  for s in "$@"; do if [ "$s" -nt "$t" ]; then return 1; fi; done
+}
+cd "$SE_ROOT"
+newer keyshot-fonts/out/dwrite.dll keyshot-fonts/build.sh keyshot-fonts/dwrite.c || ./keyshot-fonts/build.sh \
+  || { echo "keyshot-fonts/build.sh failed - the app would lack KeyShot's font and window fixes." >&2; exit 1; }
+./app/build-dock-name.sh || { echo "app/build-dock-name.sh failed - the app would lack the Dock names and KeyShot's window fix." >&2; exit 1; }
+ks_gpu_built() { newer keyshot-gpu/out/cudart64_12.dll keyshot-gpu/build.sh keyshot-gpu/src/*.*; }
+if [ "$SE_KEYSHOT_GPU" = 1 ] && [ -f "$WINEPREFIX/drive_c/Program Files/KeyShot Studio/bin/keyshot.exe" ] && ! ks_gpu_built; then
+  ./keyshot-gpu/build.sh || { echo "keyshot-gpu/build.sh failed - KeyShot would render on the CPU in the app." >&2; exit 1; }
+fi
+# Not built here: these two were tested as they are, and a rebuild takes long (d2d1). ./setup.sh rebuilds them when needed.
+for f in opengl-wrapper/out/opengl32.dll d2d1-build/out/d2d1.dll; do
+  [ -f "$f" ] || { echo "$f is missing - run ./setup.sh first." >&2; exit 1; }
+done
+
 step "Ensure latest patches, custom DLLs, fonts, and Retina config are applied to prefix"
 "$WINESERVER" -k 2>/dev/null || true
 "$WINESERVER" -w 2>/dev/null || true
-# KeyShot's GPU mode stays out: it needs files made from KeyShot on each Mac (docs/keyshot-gpu.md). ./start.sh switches it on again here.
+# GPU mode off while the prefix is copied: it is set up on each Mac, by the app's launcher (docs/keyshot-gpu.md). ./start.sh switches it
+# on again here.
 SE_KEYSHOT_GPU=0 "$SE_ROOT/apply-config.sh"
 
 step "Stop Wine so the prefix is idle"
@@ -66,13 +86,32 @@ PY
 cp "$SE_ROOT/apply-config.sh" "$APP/Contents/Resources/apply-config.sh"
 chmod +x "$APP/Contents/Resources/apply-config.sh"
 mkdir -p "$APP/Contents/Resources/dlls"
-[ -f "$SE_ROOT/opengl-wrapper/out/opengl32.dll" ] && cp "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "$APP/Contents/Resources/dlls/opengl32.dll"
-[ -f "$SE_ROOT/d2d1-build/out/d2d1.dll" ] && cp "$SE_ROOT/d2d1-build/out/d2d1.dll" "$APP/Contents/Resources/dlls/d2d1.dll"
-[ -f "$SE_ROOT/keyshot-fonts/out/dwrite.dll" ] && cp "$SE_ROOT/keyshot-fonts/out/dwrite.dll" "$APP/Contents/Resources/dlls/dwrite.dll"
+cp "$SE_ROOT/opengl-wrapper/out/opengl32.dll" "$APP/Contents/Resources/dlls/opengl32.dll"
+cp "$SE_ROOT/d2d1-build/out/d2d1.dll" "$APP/Contents/Resources/dlls/d2d1.dll"
+cp "$SE_ROOT/keyshot-fonts/out/dwrite.dll" "$APP/Contents/Resources/dlls/dwrite.dll"
 [ -f "$SE_ROOT/tools/init-se-printer.exe" ] && cp "$SE_ROOT/tools/init-se-printer.exe" "$APP/Contents/Resources/init-se-printer.exe"
-"$SE_ROOT/app/build-dock-name.sh" || echo "Warning: app/build-dock-name.sh failed - the Dock may show \"wine\"." >&2
-[ -f "$SE_ROOT/app/out/dock-name.dylib" ] && cp "$SE_ROOT/app/out/dock-name.dylib" "$APP/Contents/Resources/dock-name.dylib"
+cp "$SE_ROOT/app/out/dock-name.dylib" "$APP/Contents/Resources/dock-name.dylib"
 cp "$SE_ROOT/app/loader-names.sh" "$APP/Contents/Resources/loader-names.sh"
+# KeyShot's GPU mode: our libraries, the translator and Intel's denoiser with its licences. Nothing made from KeyShot (checked below).
+G="$SE_ROOT/keyshot-gpu"; GD="$APP/Contents/Resources/keyshot-gpu-files"
+if ks_gpu_built; then
+  mkdir -p "$GD/out" "$GD/translate"
+  cp "$G/prepare.sh" "$GD/"
+  cp "$G/translate/ptx2msl.py" "$G/translate/runtime.h.metal" "$G/translate/launch.metal" "$GD/translate/"
+  for f in cudart64_12 curand64_10 nvcuda nvoptix OpenImageDenoise; do cp "$G/out/$f.dll" "$GD/out/"; done
+  cp "$G/out/libksgpu.dylib" "$GD/out/"
+  if [ -f "$G/out/ksgpu-denoise" ] && [ -d "$G/out/oidn/lib" ]; then
+    cp "$G/out/ksgpu-denoise" "$GD/out/"
+    mkdir -p "$GD/out/oidn/lib" "$GD/out/oidn/doc"
+    cp -R "$G/out/oidn/lib/"*.dylib "$GD/out/oidn/lib/"
+    cp "$G/out/oidn/doc/LICENSE.txt" "$G/out/oidn/doc/"third-party-programs*.txt "$GD/out/oidn/doc/"
+  fi
+  while IFS= read -r f; do
+    codesign --verify --strict "$f" || { echo "Not signed correctly: $f - run ./keyshot-gpu/build.sh." >&2; exit 1; }
+  done < <(find "$GD/out" -type f \( -name '*.dylib' -o -name ksgpu-denoise \))
+else
+  echo "Warning: keyshot-gpu is not built or older than its source (./setup.sh) - KeyShot renders on the CPU in this app." >&2
+fi
 if [ ! -f "$WINEPREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko/xul.dll" ] && [ -f "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" ]; then
   cp "$SE_ROOT/runtime/gecko/wine-gecko-2.47.4-x86_64.msi" "$APP/Contents/Resources/wine-gecko-2.47.4-x86_64.msi"
 fi
@@ -118,6 +157,22 @@ step "Strip personal data (username, hostname, recent files lists, Mac paths, br
 python3 -I "$SE_ROOT/app/anonymize-prefix.py" "$P" "$U" user \
   || { echo "Aborted: personal data in prefix (see above) - extend app/anonymize-prefix.py." >&2; exit 1; }
 echo "user" > "$APP/Contents/Resources/prefix-user.txt"
+
+step "Check that nothing made from KeyShot is packed (its licence does not allow passing that on)"
+# KeyShot itself is part of the Windows drive, like Solid Edge. This is about our GPU mode: programs taken out of KeyShot or translated
+# from them, its denoiser library under our name, saved passes and logs.
+KS_REF="$P/drive_c/Program Files/KeyShot Studio"
+FOUND="$(find "$APP" "$CONTENT" -path "$KS_REF" -prune -o \( -iname '*.ptx' -o -iname '*.metal' -o -iname '*.ksc' \
+  -o -name 'globals.bin' -o -name 'times-*.txt' -o -name 'translate.log' -o -name 'ksgpu-own-oidn.dll' -o -name 'programs' \) -print \
+  | grep -vxF -e "$GD/translate/runtime.h.metal" -e "$GD/translate/launch.metal" || true)"
+[ -d "$GD" ] && FOUND="$FOUND$(grep -rlaE 'NVIDIA NVVM Compiler|^\.address_size 64' "$GD" || true)"
+for f in "$CONTENT/MetalSharp-Wine-x86_64.app/Contents/lib/wine/x86_64-windows" "$P/drive_c/windows/system32"; do
+  for l in cudart64_12 curand64_10 nvcuda nvoptix OpenImageDenoise; do
+    if [ -f "$f/$l.dll" ] && head -c 128 "$f/$l.dll" | grep -qa 'se-keyshot-gpu'; then FOUND="$FOUND $f/$l.dll"; fi
+  done
+done
+if grep -qa 'KeyShotGpu' "$P/user.reg"; then FOUND="$FOUND KeyShotGpu in $P/user.reg"; fi
+[ -z "$FOUND" ] || { printf 'Aborted: these must not be in the app or DMG:\n%s\n' "$FOUND" >&2; exit 1; }
 
 # Write size sidecars (avoids full source traversal on mounted DMGs during first launch) and build ID last.
 du -sk "$CONTENT/MetalSharp-Wine-x86_64.app" | cut -f1 > "$CONTENT/MetalSharp-Wine-x86_64.app.size-kb"

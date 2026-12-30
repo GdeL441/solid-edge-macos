@@ -45,7 +45,7 @@ WINE_LIB="$MS_CONTENTS/lib/wine"
 PD="$WINEPREFIX/drive_c/Program Files/Siemens/Solid Edge 2026/Program"
 KS_BIN="$WINEPREFIX/drive_c/Program Files/KeyShot Studio/bin"
 [ -f "$KS_BIN/keyshot.exe" ] && STATE="${STATE};ksinst=1"
-# KeyShot's GPU mode (docs/keyshot-gpu.md): stand-ins for NVIDIA's libraries, only from this folder, not in the app. They belong in
+# KeyShot's GPU mode (docs/keyshot-gpu.md): stand-ins for NVIDIA's libraries. They belong in
 # Wine's own folder; nvcuda and nvoptix also in system32, where Wine looks for a file before it uses its own.
 ks_gpu_files() { # file in keyshot-gpu/out|where it goes
   local f
@@ -53,10 +53,11 @@ ks_gpu_files() { # file in keyshot-gpu/out|where it goes
   for f in nvcuda nvoptix; do echo "$f.dll|$WINEPREFIX/drive_c/windows/system32/$f.dll"; done
 }
 ks_gpu_ours() { [ -f "$1" ] && head -c 128 "$1" | grep -qa 'se-keyshot-gpu'; } # has the mark that build.sh puts in
+KS_GPU_HOME="${SE_KEYSHOT_GPU_HOME:-$SE_ROOT/keyshot-gpu}" # the app's launcher sets it: a folder of the user, not in the app
 KS_GPU_DIR=""
-if [ "${SE_KEYSHOT_GPU:-1}" = "1" ] && [ -f "$KS_BIN/keyshot.exe" ] && [ -x "$SE_ROOT/keyshot-gpu/prepare.sh" ] && \
-   "$SE_ROOT/keyshot-gpu/prepare.sh" "$KS_BIN"; then # prepare.sh says why when it cannot work here
-  KS_GPU_DIR="$SE_ROOT/keyshot-gpu/out"
+if [ "${SE_KEYSHOT_GPU:-1}" = "1" ] && [ -f "$KS_BIN/keyshot.exe" ] && [ -x "$KS_GPU_HOME/prepare.sh" ] && \
+   "$KS_GPU_HOME/prepare.sh" "$KS_BIN"; then # prepare.sh says why when it cannot work here
+  KS_GPU_DIR="$KS_GPU_HOME/out"
   while IFS='|' read -r f dst; do
     if [ -e "$dst" ] && ! ks_gpu_ours "$dst"; then
       echo "KeyShot GPU mode stays off: $dst is there already and is not from keyshot-gpu." >&2

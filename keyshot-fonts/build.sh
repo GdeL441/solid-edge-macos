@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds dwrite.dll for KeyShot (even letter spacing on Retina screens, see docs/keyshot-fonts.md) with mingw-w64.
+# Builds dwrite.dll for KeyShot (letters: docs/keyshot-fonts.md, resizing: docs/keyshot-window.md) with mingw-w64.
 #   ./build.sh
 # Prerequisite: brew install mingw-w64   (provides x86_64-w64-mingw32-gcc)
 set -euo pipefail
